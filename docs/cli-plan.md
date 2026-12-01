@@ -54,7 +54,8 @@ From the market research (Nov 2026):
 
 ### 1.3 Principles
 
-1. **Local only.** No server of ours, no account with us, nothing phones home.
+1. **Local first.** Everything works with no server of ours and no account with us. Nothing contacts a server the
+   user did not configure, and there is no telemetry. Optional sync and hosted pieces: `docs/sync-plan.md`.
 2. **One binary, one data dir.** `~/.local/share/addition/` (XDG; macOS: `~/Library/Application Support/addition`), overridable with `ADDITION_HOME`.
 3. **Agent-first output.** Tool commands print JSON on stdout; errors print a JSON envelope on stderr with a stable exit code. Never interactive unless a human is at a TTY.
 4. **Tokens never leave the vault in plaintext.** Not in stdout, logs, errors, or `--debug` output. No `addition token print` command. Agents get API access through `addition call`, not raw tokens.
@@ -452,12 +453,10 @@ design, the milestones (M7c, U0–U6) and the rules it changes are in `docs/ui-p
 
 ### Phase 4 — "All my machines" → `v0.4.0`
 
-- `addition vault export/import` (encrypted bundle, age-style passphrase).
-- Sync design, decided at that point. Leading options:
-  (a) encrypted vault file synced via git / Syncthing, with refresh-token
-  rotation conflicts handled by re-reading and re-consenting, or
-  (b) a "home" device that holds the tokens, with other devices calling it over
-  Tailscale.
+Export/import, end-to-end encrypted sync through a ciphertext-only mailbox, a broker for machines that should hold
+no credentials, then optional hosted pieces. Design, milestones (S0–S2b, H1, H2) and rule changes are in
+`docs/sync-plan.md`. S0 (export/import) ships before the UI track's U0.
+
 - WhatsApp research: Business Cloud API vs the unofficial (whatsmeow)
   route, and its ToS risk.
 
@@ -515,3 +514,8 @@ plus `effect:` tags on tools (used from Phase 2, cheap to add now).
     hash-chained, never a token) before it is sent, and a call whose record cannot be written is not sent. The log is
     readable only by a human at a terminal, in the CLI and the UI. This replaces the "no paths or queries in the
     audit" rule for the call log (invariant 11 changes with milestone U1).
+15. **Sync and hosting (2026-12-01):** `docs/sync-plan.md`. Layers S0 export/import → S1 end-to-end encrypted sync
+    through a mailbox that stores only ciphertext → S2 a broker on the user's own machine → hosted mailbox (H1) and
+    hosted broker (H2), opt-in and last. Export, import and pairing are human-only. Rotating refresh tokens get a
+    single owner device. This replaces "no hosted service ever" with "nothing hosted is required, and anything hosted
+    that can read tokens is opt-in".

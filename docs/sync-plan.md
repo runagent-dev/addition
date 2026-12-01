@@ -1,0 +1,284 @@
+# Addition Sync — Direction & Build Plan
+
+> Status: **accepted 2026-12-01.** Replaces the Phase 4 sketch in `docs/cli-plan.md`; where the two differ on export,
+> sync, the broker or hosted services, this file wins. It answers `docs/ui-plan.md` §13's open "remote plan".
+
+---
+
+## 1. The problem
+
+One person, several machines: a laptop, a few servers, short-lived boxes. Today each one needs its own
+`addition init`, its own Google OAuth client import and its own connections. A token created once (a ClickUp or
+GitHub API key shown a single time) lives on one machine only. Losing that machine, or reinstalling it, loses it.
+
+The goal: **connect once, use it everywhere, and still owe nobody your tokens.**
+
+## 2. The shape: three layers, one rule
+
+**Rule:** a server stores only data it cannot read, unless the user deliberately runs it in a mode where it can
+(the broker, S2, which is always the user's own choice of host).
+
+| Layer | What it is | Trust |
+|---|---|---|
+| **S0 Export / import** | `addition vault export` writes a passphrase-sealed bundle; `addition vault import` reads it. | None. You carry the file. |
+| **S1 Encrypted sync** | Every device keeps a full vault. Changes travel as sealed, signed operations through a *mailbox* that stores ciphertext only. | The mailbox learns nothing. A new device needs approval from an existing one or the recovery key. |
+| **S2 Broker** | `addition serve` on an always-on machine. Thin clients `addition remote login` and their calls run on the broker. Tokens never reach the client. | The broker can decrypt. It is yours, or ours only under H2. |
+
+Hosted pieces come last and stay optional:
+
+- **H1 hosted mailbox:** the S1 mailbox run by us. Ciphertext only, so it keeps the local-first promise.
+- **H2 hosted broker:** S2 run by us. The only mode where we could read tokens. Opt-in, with its own gate (§8).
+
+What Addition is **not**: a Doppler-style secret server that holds plaintext and hands it out. Pure peer-to-peer is
+not enough either. A closed laptop cannot serve its keys, so peers need a store-and-forward point. The mailbox is
+that point, and it can be a folder, a bucket, one of your servers or H1.
+
+## 3. Decisions
+
+| # | Decision |
+|---|---|
+| 1 | Layers ship in order S0 → S1 → S2 → H1 → H2. Every feature works with no server of ours. |
+| 2 | S0 ships first, before U0. |
+| 3 | A mailbox never sees plaintext: not tokens, client secrets, aliases, identities, provider names or scopes. |
+| 4 | One vault format and one protocol for self-hosted and hosted. Moving between them is enrolling and removing devices. |
+| 5 | Export, import, pairing, approval and device removal are human-only (terminal on stdin, as `docs/ui-plan.md` §5). An agent can use synced accounts but cannot move the vault. |
+| 6 | Providers whose refresh tokens rotate get a single owner. They are never refreshed freely on every replica (§6.5). |
+| 7 | The call log and audit log stay on the device that wrote them. |
+| 8 | Removing a device rotates the group key and lists the credentials that device has seen, with how to rotate each at its provider. Removal alone does not take back what a device already read. |
+
+## 4. S0 — export and import
+
+```bash
+addition vault export -o vault.addb              # all of it
+addition vault export --only gmail:work,clickup:main -o some.addb
+addition vault export -o - | ssh box 'umask 077; cat > vault.addb'
+addition vault import vault.addb                  # on the other machine, at a terminal
+```
+
+- **Contents:** OAuth clients (with secrets), accounts, credentials (refresh tokens, API tokens), account defaults.
+  **Not** included: `pending_auth`, `audit_log`, the call log, device settings, the master key.
+- **Passphrase:** by default addition generates one (128 bits, base32 in groups, e.g. `7KQ2-MX4P-…`) and shows it
+  once on the terminal (`/dev/tty`). `--passphrase` prompts for your own instead: at least 16 characters, asked
+  twice. Never taken from argv, env or a file.
+- **Format:** a small header (magic, format version, KDF parameters, salt, creation time, item counts) and one
+  AES-256-GCM payload in the vault's wire format (`base64(iv || tag || ciphertext)`), keyed by Argon2id over the
+  passphrase (`golang.org/x/crypto/argon2`), with the whole header as AAD. A fixture
+  (`shared/test-fixtures/vault_bundle.yaml`) pins it like `crypto_interop.yaml` pins the vault.
+- **Import** opens the bundle, then re-seals every secret under the target vault's master key and row AAD. A vault
+  that does not exist yet is created first (`addition init` defaults). Conflicts are checked before anything is
+  written, and the import is one transaction:
+  - same app and alias already present → refused with the list (exit 2), unless `--skip-existing` or `--replace`;
+  - same identity root with a different OAuth client → refused unless `--replace`.
+- **Rotating providers:** a credential whose refresh token rotates is exported only with `--move`. Once the bundle is
+  fully written, the source account is marked `moved` (exit 3 with a hint) so two machines never spend the same
+  refresh token. Without `--move` those accounts are skipped and listed.
+- **Human-only:** both commands exit 6 `human-only` without a terminal on stdin. A bundle is plaintext tokens behind a
+  passphrase, so an agent must not be able to mint one.
+- **Output:** with `-o <file>` the JSON summary goes to stdout as usual (counts, skipped, conflicts, never a secret or
+  passphrase). With `-o -` the bundle goes to stdout and the summary to the terminal. The file is created 0600 and
+  never overwritten without `--force`.
+- **Audit:** `vault-export` and `vault-import` rows with counts only.
+
+S0 is also the answer to "an API key shown once": keep an export of the vault somewhere safe, and a reinstall is one
+import.
+
+## 5. S1 — encrypted sync
+
+### 5.1 Pieces
+
+```
+ device A (laptop)            mailbox (ciphertext only)             device B (server)
+ addition.db ──push ops──▶  manifest · wrapped keys · op log  ◀──pull ops── addition.db
+ device keys                folder | S3 bucket | mailbox serve | H1   device keys
+```
+
+- **Sync group:** the set of devices sharing one vault. It has a random group id and a **group key** (GK) per key
+  *epoch*.
+- **Device keys:** each device makes an X25519 key (to receive GK) and an Ed25519 key (to sign). Private halves are
+  sealed in the local vault under the device's master key, as every other secret is today. The local master key and
+  invariant 2 do not change.
+- **Wrapped keys:** for each epoch, GK sealed to each member's X25519 key (HPKE-style: X25519, HKDF-SHA256, AES-256-GCM)
+  and to the recovery key.
+- **Manifest:** members, their public keys, current epoch, mailbox location. Each change is signed by an existing
+  member, so the mailbox cannot add a device.
+- **Op log:** each device appends its own operations. An op is `{record id, kind, body, device id, device seq, HLC
+  time, previous op hash}`, sealed with GK (AAD: group id, epoch, device id, seq) and signed by the device.
+
+### 5.2 What syncs
+
+| Record | Syncs | Notes |
+|---|---|---|
+| OAuth clients | yes | client secret inside the sealed op |
+| Accounts, defaults | yes | records get stable ids (UUIDs) in S1a |
+| Refresh tokens, API tokens | yes | |
+| Access tokens | no | a cache each device refreshes for itself |
+| `pending_auth`, audit log, call log, device settings | no | device-local |
+
+Ops are applied by re-sealing into local rows under the local master key, so everything after the apply step (proxy,
+refresh, `call`) is the code that exists today.
+
+### 5.3 Pairing and recovery
+
+```bash
+addition sync init --mailbox <url>         # first device: creates the group, uploads a snapshot, prints the recovery key once
+addition sync join <url>                   # new device: shows a code and a word fingerprint
+addition sync approve                      # existing device: shows pending joins; you compare the words and confirm
+addition sync join <url> --recovery        # no device at hand: type the recovery key
+```
+
+- The join request (device public keys) goes through the mailbox. The words shown on both screens are derived from
+  those keys, so a mailbox that swaps them is caught when you compare.
+- The **recovery key** (256 bits, shown once at `sync init`) unwraps GK. It is what saves you if every device is
+  lost. If both the recovery key and every device are gone, the data is gone. Neither we nor a mailbox can recover it.
+
+### 5.4 Removal
+
+`addition sync remove <device>` starts a new epoch: a fresh GK, wrapped to the remaining members and the recovery key;
+later ops use it. The removed device keeps what it already decrypted. So the command lists every credential that
+device has seen and offers, per account, `accounts remove --revoke` and reconnect (OAuth), or a link to rotate the
+token at the provider (API tokens). `addition sync devices` lists members and when each last synced.
+
+### 5.5 Conflicts and rotating refresh tokens
+
+- **Order:** ops apply in HLC order with device id as tie-break; per record, the last write wins.
+- **Alias collisions:** two devices that each create `gmail:work` offline produce two records. Both are kept and the
+  pair is reported (`addition sync status`, exit 2 on the conflicting alias) until a human picks one. Nothing is
+  silently overwritten.
+- **Refresh tokens:** providers mark `oauth2.refresh_token_rotates` in YAML (unknown means `true`). Google does not
+  rotate, and API tokens never refresh, so everything connected today replicates freely: each device refreshes its own
+  access token. A rotating provider's account has one **owner** device, recorded as a signed op. Other devices get
+  `refresh-owned-elsewhere` (exit 3) and should use that account through a broker (S2). Ownership moves only by a human
+  `addition sync own <app>:<alias>`, which first needs a fresh refresh from the new owner.
+- Invariant 6 (refresh under lock) still holds inside each device.
+
+### 5.6 Mailboxes
+
+All mailboxes implement one interface: put an immutable blob, list blobs after a cursor, get a blob, compare-and-swap
+the manifest. Blobs are named by content hash.
+
+| Mailbox | Setup |
+|---|---|
+| Folder | any path; Syncthing, Dropbox, iCloud, a git repo or a shared disk move the files |
+| S3-compatible | your bucket (S3, R2, B2, MinIO); its credentials are device-local, stored in the vault, never synced |
+| `addition mailbox serve` | a small HTTP store on one of your machines; requests signed by member device keys |
+| H1 | the same HTTP protocol, run by us |
+
+**What a mailbox sees:** the group id, device count, blob sizes and timing. **What it can do:** delay, withhold or
+delete blobs. It cannot read or forge them, and per-device hash chains and sequence numbers make a missing, reordered
+or replayed op detectable (`sync status` reports a gap). **Moving mailbox:** `addition sync move <new-url>` uploads a
+snapshot there and records the new location in the manifest. Devices follow on their next sync.
+
+### 5.7 When it syncs
+
+Configured sync is the user's own destination, so it is not "phoning home". It still runs only when the user has
+configured it:
+
+- `addition sync` pulls and pushes now.
+- After a local write (connect, remove, client add), addition pushes.
+- Before resolving an account, addition pulls if the last pull is older than `sync.pull_interval` (default 5 minutes),
+  and always on an unknown alias. A slow or offline mailbox never blocks a call longer than `sync.timeout` (default
+  2 s); the local copy is used.
+- `addition sync watch` keeps a device current for anyone who wants a background process. Optional.
+
+## 6. S2 — the broker
+
+For machines that should hold no credentials at all: CI, throwaway servers, shared boxes.
+
+```bash
+addition serve --listen 127.0.0.1:8788      # on the always-on machine, behind `tailscale serve` or your TLS
+addition remote login https://home.tailnet   # on the thin client; approve on the broker's terminal
+addition gmail search-messages -a work …     # runs on the broker
+```
+
+- **API:** the same service layer and `/api/v1` the UI uses (U0, U2), with a device-key auth scheme next to the
+  browser session. Every request is signed by the client's device key, and only HTTPS (or loopback) is accepted.
+- **Calls:** `addition call` and curated tools send the request to the broker. The broker runs the normal proxy
+  engine, so host lists, path rules, the echo guard and the call log apply there, attributed to the client device.
+- **Scope per client:** at approval the human picks which accounts a client may use (`--allow gmail:work`). That is
+  the first piece of Phase 2's policy work.
+- **Connecting through a broker:** OAuth uses the existing paste-back flow (or the broker's UI). An API token goes
+  from the client's `--token-stdin` straight to the broker over TLS and is never stored on the client.
+- A broker can be a member of a sync group, so a laptop and a broker can share accounts while thin clients see none.
+- `addition remote logout` and `addition serve clients remove` end a client's access at once. Nothing is cached
+  client-side to rotate.
+
+## 7. Moving between local and hosted
+
+Because every mode uses the same vault and protocol, a move is always "enroll, sync, remove":
+
+| From → to | Steps |
+|---|---|
+| One machine → many | `sync init` on it, `sync join` + `approve` on each other machine |
+| Local → H1 | `sync move <hosted-url>`. Data stays end-to-end sealed. |
+| H1 → self-hosted | `sync move <your-url>` |
+| Local → broker (yours or H2) | the broker joins your group (or you `vault import` into it), then `remote login` the clients |
+| H2 → local | enroll a laptop, let it sync, `sync remove` the hosted broker and rotate what it saw |
+| Any → nothing | `vault export`; every S1 device already has a full copy |
+
+You can always leave. No mode is the only copy of your data unless you made it so.
+
+## 8. Hosted (H1, H2)
+
+- **H1 hosted mailbox.** Needs an account with us only to stop storage abuse (email link or passkey). Stores
+  ciphertext, the manifest and wrapped keys. Same code as `addition mailbox serve`, in this repo, Apache-2.0.
+- **H2 hosted broker.** We could read tokens, so it gets its own go/no-go when we reach it, with at least: per-tenant
+  data keys wrapped by a KMS/HSM, no human access path to tenant data, the user's call log visible to them, the same
+  open code as `addition serve`, clear statements of what we can see, and one-command exit (§7). Open question: what
+  Google's verification rules mean for a hosted service using each user's own OAuth client with Gmail's restricted
+  scopes.
+- Neither adds telemetry, and the binary never contacts H1 or H2 unless the user configured it.
+
+## 9. Milestones
+
+Same loop as always: Red → Green → Refactor, one PR per milestone, stop after it opens.
+
+| # | Milestone | Ships |
+|---|---|---|
+| S0 | Export / import | §4: `vault export`, `vault import`, bundle fixture, human-only gate, `--move`, guide topic |
+| S1a | Records and op log | stable record ids, local op log, apply/re-seal, device keys; no network |
+| S1b | Folder mailbox and pairing | mailbox interface, folder backend, `sync init/join/approve/status/devices`, recovery key |
+| S1c | Removal and ownership | epochs, `sync remove` with the rotation list, `refresh_token_rotates`, `sync own`, conflict reporting |
+| S1d | Network mailboxes | `addition mailbox serve`, S3-compatible backend, `sync move` |
+| S1e | Automatic sync | push after write, pull-before-use, `sync watch` |
+| S2a | Broker | `addition serve`, `remote login/logout`, forwarded `call` and tools, per-client account scope |
+| S2b | Connect through a broker | paste-back OAuth and token connections via the broker, `serve clients` |
+| H1 | Hosted mailbox | the service, accounts, limits; no client change beyond a URL |
+| H2 | Hosted broker | only after its own go/no-go (§8) |
+
+**Order with the UI track:** S0 → U0 → U1 → U2 → S1a–S1e → S2a–S2b, with U3–U5 fitting in where they help (a Devices
+page belongs in the UI once S1b exists). S2 needs U0's service layer.
+
+## 10. Changes to the repo's rules
+
+Taken now (this plan):
+
+- `CLAUDE.md` §2.1 becomes **local first**: everything works with no server of ours; nothing contacts a server the
+  user did not configure; no telemetry.
+- `CLAUDE.md` §9: "never a hosted service" becomes "hosted pieces only as `docs/sync-plan.md` H1/H2: opt-in, last".
+
+With the milestone that makes them true:
+
+- **S0:** invariant for the bundle format (Argon2id + the vault wire format, header as AAD) and "export and import are
+  human-only"; exit 6 covers them.
+- **S1b:** invariant "a mailbox receives only sealed, signed ops; nothing in it names an account, provider or alias".
+- **S1c:** invariant 6 gains the single-owner rule for rotating refresh tokens.
+- **S2a:** invariant 12 applies on the broker; the security checklist gains the broker items (TLS, signed requests,
+  per-client scope).
+
+## 11. Tests
+
+- **No-leak:** no token, client secret or passphrase in export summaries, mailbox blobs (searched in plaintext),
+  sync output, broker responses or audit rows.
+- **Bundle:** roundtrip, a wrong passphrase, a flipped bit in the header or payload, the fixture vector, conflicts
+  leave the target vault unchanged, `--move` marks the source only after a complete write.
+- **Sync:** two and three devices against a folder mailbox in `t.TempDir()`, offline edits, alias collisions, a
+  mailbox that drops, reorders or replays a blob, a forged manifest change, removal and a new epoch the removed device
+  cannot open, recovery with every device gone.
+- **Broker:** an `httptest` broker; unsigned or replayed requests refused; a client outside its account scope refused;
+  the client's data dir holds no token after a call.
+
+## 12. Open questions
+
+- Google verification rules for H2 (§8).
+- Whether the recovery key can also be split (for example 2-of-3 shares) for people who want that.
+- Syncing the call log, opt-in, for people who want one Activity page across machines.
