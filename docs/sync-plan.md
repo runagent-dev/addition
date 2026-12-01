@@ -42,7 +42,7 @@ that point, and it can be a folder, a bucket, one of your servers or H1.
 | 3 | A mailbox never sees plaintext: not tokens, client secrets, aliases, identities, provider names or scopes. |
 | 4 | One vault format and one protocol for self-hosted and hosted. Moving between them is enrolling and removing devices. |
 | 5 | Export, import, pairing, approval and device removal are human-only (terminal on stdin, as `docs/ui-plan.md` §5). Like that gate, this stops mistakes and prompt injection, not an agent running as the same OS user that allocates a pty: such an agent can already read the data dir and keychain. Real isolation is OS-level separation. |
-| 6 | Providers whose refresh tokens rotate get a single owner. They are never refreshed freely on every replica (§6.5). |
+| 6 | A credential whose refresh token rotates never leaves the device that connected it, by export or by sync. Other machines use it through a broker (§5.5). |
 | 7 | The call log and audit log stay on the device that wrote them. |
 | 8 | Removing a device rotates the group key and lists the credentials that device has seen, with how to rotate each at its provider. Removal alone does not take back what a device already read. |
 
@@ -55,14 +55,16 @@ addition vault export -o - | ssh box 'umask 077; cat > vault.addb'
 addition vault import vault.addb                  # on the other machine, at a terminal
 ```
 
-- **Contents:** OAuth clients (with secrets), accounts, credentials (refresh tokens, API tokens), account defaults.
+- **Contents:** OAuth clients (with secrets), accounts, credentials (refresh tokens, API tokens, and access tokens that
+  cannot be refreshed, such as GitHub OAuth's), account defaults.
   **Not** included: `pending_auth`, `audit_log`, the call log, device settings, the master key.
 - **Passphrase:** by default addition generates one (128 bits, base32 in groups, e.g. `7KQ2-MX4P-…`) and shows it
-  once on the terminal (`/dev/tty`). `--passphrase` prompts for your own instead: at least 16 characters, asked
+  once on the terminal (`/dev/tty`, the console on Windows). `--passphrase` prompts for your own instead: at least 16 characters, asked
   twice. Never taken from argv, env or a file.
 - **Format:** a small header (magic, format version, KDF parameters, salt, creation time, item counts) and one
   AES-256-GCM payload in the vault's wire format (`base64(iv || tag || ciphertext)`), keyed by Argon2id over the
-  passphrase (`golang.org/x/crypto/argon2`), with the whole header as AAD. A fixture
+  passphrase (`golang.org/x/crypto/argon2`), with the whole header as AAD. The parser accepts only a fixed set of KDF
+  parameter profiles and refuses anything else before running Argon2id, so a crafted header cannot exhaust memory. A fixture
   (`shared/test-fixtures/vault_bundle.yaml`) pins it like `crypto_interop.yaml` pins the vault.
 - **Import** opens the bundle, then re-seals every secret under the target vault's master key and row AAD. A vault
   that does not exist yet is created first (`addition init` defaults). Conflicts are checked before anything is
@@ -70,12 +72,9 @@ addition vault import vault.addb                  # on the other machine, at a t
   - same app and alias already present → refused with the list (exit 2), unless `--skip-existing` or `--replace`;
   - same identity root with a different OAuth client → refused. `--replace` is allowed only when the bundle also
     replaces every account under that root, because each sibling's refresh token belongs to the old client.
-- **Rotating providers:** a credential whose refresh token rotates is exported only with `--move`. Before the bundle
-  is written, the source account is marked `moving`: it stops refreshing and its calls fail with exit 3. After a
-  complete write it becomes `moved`; if the write fails it stays `moving` until `addition vault export --move` is run
-  again or the account is reconnected. A file cannot stop someone importing the same bundle twice. If that happens,
-  the first refresh on one copy invalidates the other, which then ends in `needs-reauth` (invariant 6, never a loop).
-  Without `--move` those accounts are skipped and listed.
+- **Rotating providers:** an account whose refresh token rotates is never exported (decision 6). It is listed as
+  skipped, with the command to reconnect it on the target. A file cannot be imported "only once", so exporting such a
+  token would always risk two machines spending it.
 - **Human-only:** both commands exit 6 `human-only` without a terminal on stdin. A bundle is plaintext tokens behind a
   passphrase, so an agent should not be able to mint one by accident or by prompt injection (decision 5 has the
   limit).
@@ -103,17 +102,20 @@ import.
   sealed in the local vault under the device's master key, as every other secret is today. The local master key and
   invariant 2 do not change.
 - **Wrapped keys:** for each epoch, GK sealed to each member's X25519 key (HPKE-style: X25519, HKDF-SHA256, AES-256-GCM)
-  and to the recovery key.
+  and to the recovery key. The manifest change that starts an epoch carries a commitment to GK (a keyed hash), and each
+  envelope is signed by the member who made that change. A device accepts a GK only from a signed envelope whose key
+  matches the commitment, so a mailbox cannot slip in a key of its own.
 - **Manifest chain:** membership is an append-only chain of signed changes, each naming the hash and version of the
   one before it: members and their public keys, the current epoch, the mailbox location. A change is valid only if
   signed by a member of the previous version, or by the recovery key (§5.3). A device remembers the highest version
   it has seen and refuses anything older. Two valid changes with the same parent are a fork: sync stops and
-  `sync status` shows both for a human to resolve. The chain needs only put, list and get, so a folder can carry it
-  (§5.6).
+  `sync status` shows both for a human to resolve. Every op names the manifest version and hash its sender was on, so
+  a fork a mailbox shows only to some devices surfaces as soon as one op crosses between them. The chain needs only
+  put, list and get, so a folder can carry it (§5.6).
 - **Op log:** each device appends its own operations. An op is `{record id, kind, body, device id, device seq, HLC
   time, previous op hash, manifest version, the sender's latest seq for every device}`, sealed with GK (AAD: group id,
   epoch, device id, seq) and signed by the device. Ops wait in a local queue sealed under the device's master key and
-  are sealed with GK only at upload, after fetching the manifest, so they always use the newest epoch the device knows.
+  are sealed with GK only at upload, after fetching the manifest, so they use the newest epoch the device knows.
 
 ### 5.2 What syncs
 
@@ -121,7 +123,7 @@ import.
 |---|---|---|
 | OAuth clients | yes | client secret inside the sealed op |
 | Accounts, defaults | yes | records get stable ids (UUIDs) in S1a |
-| Refresh tokens, API tokens | yes | |
+| Refresh tokens, API tokens | yes, except rotating refresh tokens (decision 6) | each OAuth credential records the client id that issued it |
 | Access tokens | only when the provider cannot refresh | a refreshable access token is a cache each device refreshes for itself; one that cannot be refreshed (GitHub OAuth, `refresh_supported: false`) is the credential and syncs |
 | `pending_auth`, audit log, call log, device settings | no | device-local |
 
@@ -138,10 +140,13 @@ addition sync approve                      # existing device: shows pending join
 addition sync join <url> --recovery        # no device at hand: type the recovery key
 ```
 
-- The **invite code** holds the mailbox location, the group id, the current manifest hash and a 128-bit secret. The
-  join request (the new device's public keys) is authenticated with that secret, and the mailbox accepts it only
-  against a hash of the secret the inviting device published. The new device accepts an enrollment only if it is
-  signed by a member of the manifest the code names.
+- The **invite code** holds the mailbox location, the group id, the current manifest hash and a 128-bit secret. Two
+  keys are derived from the secret: a MAC key that never reaches the mailbox, which authenticates the join request
+  (the new device's public keys), and an access token whose hash the inviting device gives the mailbox. Until the
+  invite expires or is used, that token lets the new device post its request and read the manifest chain and its own
+  enrollment. The mailbox can check the token but cannot forge the MAC.
+- The **enrollment** is itself a manifest change and obeys the chain's rule: signed by a member of its parent version,
+  with the parent equal to, or descended from, the manifest the code names.
 - The **words** shown on both screens are derived from the whole exchange: the new device's keys, the group id and
   the manifest hash. A mailbox that swaps keys or shows the new device another group is caught when you compare.
 - The **recovery key** (256 bits, shown once at `sync init`) derives both a key that unwraps GK and a signing key
@@ -151,32 +156,42 @@ addition sync join <url> --recovery        # no device at hand: type the recover
 ### 5.4 Removal
 
 `addition sync remove <device>` starts a new epoch: a fresh GK, wrapped to the remaining members and the recovery key;
-later ops use it. The removed device keeps what it already decrypted. So the command lists every credential that
-device has seen and the right step for each, taken from the provider data:
+later ops use it. The removal records the last seq of the removed device that the remover accepted; its ops past that
+seq are refused, including a delayed op it really wrote before removal (that one is lost, which is the safe side).
+
+The removed device keeps what it already decrypted. Nobody can know exactly what it read, so the command lists every
+credential it could have read (everything in the group during the epochs it held) and the right step for each, taken
+from the provider data:
 
 - revoke by API and reconnect where the provider has a per-token revoke;
-- where revocation is grant-wide (Google, `revoke_scope: grant`), the siblings it takes down with it, so the user
-  decides (`--and-siblings`) or reconnects instead;
+- where revocation is grant-wide (Google, `revoke_scope: grant`): reconnecting alone does **not** invalidate the old
+  refresh token, so the step is revoking the grant (`--and-siblings`, listing what it takes down) and reconnecting
+  each sibling;
 - where there is no revoke endpoint (GitHub OAuth) or the token is user-made (API tokens), the provider page to
   revoke or rotate it by hand.
 
 `addition sync devices` lists members, their manifest version and when each last synced, so a device still on an old
 epoch shows up.
 
+**Limit.** A mailbox colluding with the removed device can hide the removal from a remaining device for a while; that
+device then keeps sealing new writes under the old epoch. The op cross-checks above end this as soon as the devices
+hear from each other, but not before. That is why removal for a compromise always comes with the rotation list, and
+`sync remove` tells the user to run `addition sync` on every remaining device before connecting anything new.
+
 ### 5.5 Conflicts and rotating refresh tokens
 
 - **Order:** ops apply in HLC order with device id as tie-break; per record, the last write wins.
+- **Client changes:** when an identity root's OAuth client changes, every credential under it that names the old client
+  id is marked `needs-reauth` with a message saying so, instead of failing on its next refresh.
 - **Alias collisions:** two devices that each create `gmail:work` offline produce two records. Both are kept and the
   pair is reported (`addition sync status`, exit 2 on the conflicting alias) until a human picks one. Nothing is
   silently overwritten.
 - **Refresh tokens:** providers mark `oauth2.refresh_token_rotates` in YAML (unknown means `true`). Google does not
   rotate, and API tokens never refresh, so everything connected today replicates freely: each device refreshes its own
-  access token. A rotating provider's account has one **owner** device, recorded as a signed op. Other devices get
-  `refresh-owned-elsewhere` (exit 3) and should use that account through a broker (S2). Ownership moves by hand:
-  `addition sync release <app>:<alias>` on the owner stops its refreshing and publishes a signed release, then
-  `addition sync own` on the new device claims it after seeing that release. If the old owner is gone,
-  `sync own --force` takes over without a release; should the old owner refresh before it learns of the change, the
-  new owner's next refresh fails and the account ends in `needs-reauth`, never a loop.
+  access token. A rotating provider's account syncs as metadata only, with its home device; its refresh token stays
+  there (decision 6). Other devices get `refresh-owned-elsewhere` (exit 3) and use it through a broker (S2) on its home
+  device, or reconnect it themselves. Moving it means reconnecting on the new device and removing it on the old one.
+  There is no handoff protocol, so there is nothing to race.
 - Invariant 6 (refresh under lock) still holds inside each device.
 
 ### 5.6 Mailboxes
@@ -205,6 +220,9 @@ per device, when it was last heard from, and staleness past a threshold is a war
 **Moving mailbox:** `addition sync move <new-url>` uploads a snapshot there and records the new location in the
 manifest. Other devices never follow on their own: `sync status` reports the move, and a human runs
 `addition sync follow` on each device, adding that device's own credentials for the new mailbox when it needs them.
+`follow` pulls from the old mailbox one last time, then uploads to the new one any ops it holds that the new one
+lacks, so writes made on the old mailbox by a device that was offline still arrive. The old mailbox should stay up
+until `sync devices` shows every device has followed.
 
 ### 5.7 When it syncs
 
@@ -251,7 +269,7 @@ Because every mode uses the same vault and protocol, a move is always "enroll, s
 | Local → H1 | `sync move <hosted-url>`. Data stays end-to-end sealed. |
 | H1 → self-hosted | `sync move <your-url>` |
 | Local → broker (yours or H2) | the broker joins your group (or you `vault import` into it), then `remote login` the clients |
-| H2 → local | if the hosted broker is in your sync group: enroll a laptop, let it sync, `sync remove` the broker and rotate what it saw. If it is not: export from the H2 account page (same bundle format, after re-authenticating) and `vault import` it |
+| H2 → local | if the hosted broker is in your sync group: enroll a laptop, let it sync, reconnect on the laptop any rotating account whose home is the broker, then `sync remove` the broker and rotate what it saw. If it is not: export from the H2 account page (same bundle format and rules, after re-authenticating), `vault import` it, and reconnect the rotating accounts the export skipped |
 | Any → nothing | `vault export`; every S1 device already has a full copy |
 
 You can always leave. No mode is the only copy of your data unless you made it so.
@@ -273,10 +291,10 @@ Same loop as always: Red → Green → Refactor, one PR per milestone, stop afte
 
 | # | Milestone | Ships |
 |---|---|---|
-| S0 | Export / import | §4: `vault export`, `vault import`, bundle fixture, human-only gate, `--move`, guide topic |
+| S0 | Export / import | §4: `vault export`, `vault import`, bundle fixture, human-only gate, guide topic |
 | S1a | Records and op log | stable record ids, local op log, apply/re-seal, device keys; no network |
 | S1b | Folder mailbox and pairing | mailbox interface, folder backend, manifest chain, `sync init/invite/join/approve/status/devices`, recovery key |
-| S1c | Removal and ownership | epochs, `sync remove` with the rotation list, `refresh_token_rotates`, `sync release/own`, conflict reporting |
+| S1c | Removal and home devices | epochs, `sync remove` with the rotation list, `refresh_token_rotates` and home devices, client-change handling, conflict reporting |
 | S1d | Network mailboxes | `addition mailbox serve`, S3-compatible backend, `sync move/follow` |
 | S1e | Automatic sync | push after write, pull-before-use, `sync watch` |
 | S2a | Broker | `addition serve`, `remote login/logout`, forwarded `call` and tools, per-client account scope |
@@ -300,7 +318,7 @@ With the milestone that makes them true:
 - **S0:** invariant for the bundle format (Argon2id + the vault wire format, header as AAD) and "export and import are
   human-only"; exit 6 covers them.
 - **S1b:** invariant "a mailbox receives only sealed, signed ops; nothing in it names an account, provider or alias".
-- **S1c:** invariant 6 gains the single-owner rule for rotating refresh tokens.
+- **S0/S1c:** invariant 6 gains "a rotating refresh token never leaves the device that connected it".
 - **S2a:** invariant 12 applies on the broker; the security checklist gains the broker items (TLS, signed requests,
   per-client scope).
 
@@ -309,12 +327,13 @@ With the milestone that makes them true:
 - **No-leak:** no token, client secret or passphrase in export summaries, mailbox blobs (searched in plaintext),
   sync output, broker responses or audit rows.
 - **Bundle:** roundtrip, a wrong passphrase, a flipped bit in the header or payload, the fixture vector, conflicts
-  leave the target vault unchanged, `--move` marks the source only after a complete write.
+  leave the target vault unchanged, a rotating account is skipped, a header with an unknown KDF profile is refused
+  before any key derivation.
 - **Sync:** two and three devices against a folder mailbox in `t.TempDir()`, offline edits, alias collisions, a
   mailbox that drops, reorders or replays a blob, a forged or stale manifest change, a manifest fork, a swapped join
   request, an invite replayed after use, an op queued offline across a removal (sealed under the new epoch), removal
-  and a new epoch the removed device cannot open, recovery with every device gone, an ownership release and a forced
-  takeover.
+  and a new epoch the removed device cannot open, an op from a removed device past its recorded seq, a GK envelope
+  that does not match its commitment, a client change marking old credentials, recovery with every device gone.
 - **Broker:** an `httptest` broker; unsigned or replayed requests refused; a client outside its account scope refused;
   the client's data dir holds no token after a call.
 
