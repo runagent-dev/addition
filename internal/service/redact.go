@@ -26,3 +26,8 @@ func (s *Service) Redactor(ctx context.Context) (func(string) string, error) {
 	forms := secretForms(held)
 	return func(text string) string { return scrub(text, forms) }, nil
 }
+
+// ScrubSecrets replaces each of secrets in text, in every form a URL or body may carry it.
+func ScrubSecrets(text string, secrets ...string) string {
+	return scrub(text, secretForms(secrets))
+}

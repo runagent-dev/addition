@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,10 @@ type ConnectOptions struct {
 	Notices   io.Writer
 	// TokenFlagsConflict is set by the cli when both --token-stdin and --token-env were given.
 	TokenFlagsConflict bool
+	// RedirectURI, with NoBrowser, is the loopback callback a caller serves itself, http://127.0.0.1:<port>/<path>
+	// (or [::1], localhost);
+	// empty picks a free port for a redirect the person pastes back.
+	RedirectURI string
 }
 
 // TokenSource yields the API token the caller was given; the service never reads stdin or the environment itself.
@@ -44,6 +50,8 @@ type PendingAuthorization struct {
 	AuthorizeURL string `json:"authorize_url"`
 	ExpiresAt    string `json:"expires_at"`
 	Next         string `json:"next"`
+	// RedirectURI is where the provider sends the browser back; the CLI's output leaves it out.
+	RedirectURI string `json:"-"`
 }
 
 // connectTarget is everything both flows resolve before talking to the provider.
@@ -94,7 +102,7 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 	}
 	target.scopes = unionScopes(target.accountScopes, provider.OAuth2.DefaultScopes)
 	if f.NoBrowser {
-		pending, err := s.startTwoStep(ctx, st, target)
+		pending, err := s.startTwoStep(ctx, st, target, f.RedirectURI)
 		return ConnectOutcome{Pending: pending}, err
 	}
 	result, err := s.connectViaLoopback(ctx, f.Notices, st, target)
@@ -244,12 +252,16 @@ func (s *Service) awaitCallback(ctx context.Context, notices io.Writer, lb *oaut
 	}
 }
 
-func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTarget) (*PendingAuthorization, error) {
-	port, err := oauth.FreeLoopbackPort()
-	if err != nil {
-		return nil, &Error{Code: "loopback", Message: "could not pick a port on 127.0.0.1", Exit: ExitInternal}
+func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTarget, redirectURI string) (*PendingAuthorization, error) {
+	if redirectURI == "" {
+		port, err := oauth.FreeLoopbackPort()
+		if err != nil {
+			return nil, &Error{Code: "loopback", Message: "could not pick a port on 127.0.0.1", Exit: ExitInternal}
+		}
+		redirectURI = fmt.Sprintf("http://127.0.0.1:%d/callback", port)
+	} else if redirectURI = oauth.NormalizeRedirectURI(redirectURI); !loopbackRedirect(redirectURI) {
+		return nil, usageError("the redirect URI must be http://127.0.0.1:<port>/<path> (or [::1], localhost), the loopback redirect a Desktop app client allows")
 	}
-	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
 	auth, err := oauth.NewAuthorization(t.provider.OAuth2, redirectURI, t.scopes)
 	if err != nil {
 		return nil, err
@@ -266,7 +278,27 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 		AuthorizeURL: auth.URL(t.provider.OAuth2, t.client),
 		ExpiresAt:    expires.Format(time.RFC3339),
 		Next:         "addition connect --complete '<redirect-url>'",
+		RedirectURI:  redirectURI,
 	}, nil
+}
+
+// loopbackRedirect accepts only http://<loopback>[:<port>]/<path>, the loopback being 127.0.0.1, [::1] or
+// localhost, with nothing else in the URL; no port is http's 80.
+func loopbackRedirect(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if u.Scheme != "http" || (host != "127.0.0.1" && host != "::1" && host != "localhost") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		!strings.HasPrefix(u.Path, "/") || u.String() != raw {
+		return false
+	}
+	if u.Port() == "" {
+		return !strings.HasSuffix(u.Host, ":")
+	}
+	port, err := strconv.Atoi(u.Port())
+	return err == nil && port > 0 && port <= 65535
 }
 
 // CompleteConnect finishes a two-step connect from the URL the browser landed on. It checks the pasted
@@ -290,7 +322,7 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 	if err != nil {
 		return nil, pendingError(err)
 	}
-	if cb.RedirectURI != pending.RedirectURI {
+	if cb.RedirectURI != oauth.NormalizeRedirectURI(pending.RedirectURI) {
 		return nil, &Error{Code: "redirect-mismatch", Exit: ExitUsage,
 			Message: fmt.Sprintf("the URL is not the redirect this authorization expects (%s)", pending.RedirectURI)}
 	}

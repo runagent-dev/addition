@@ -106,7 +106,11 @@ checks the chain); it needs you at a terminal, never an agent. Calls are kept 90
 An agent can name itself with `ADDITION_AGENT`, which the log shows as claimed.
 
 Rather click than type? `addition ui` (or plain `addition` at a terminal) opens a local web page over the same vault:
-the `doctor` report and your accounts, updated live while agents work. It listens on 127.0.0.1 only, and the login
+the `doctor` report and your accounts, updated live while agents work. Its Accounts page does what the commands above
+do: on first run it creates the vault (keychain or key file), then takes your `client_secret.json` upload, connects
+apps through Google's consent page (the UI itself receives the loopback redirect; from another device you paste the
+address the sign-in tab lands on), stores tokens it has verified, checks, sets defaults and removes accounts, with
+revoking asking first when it would reach other Google apps. It listens on 127.0.0.1 only, and the login
 link goes to your terminal, works once and expires in 5 minutes; a second `addition ui` gives a new link to the running
 one. From a phone or another machine, forward the port over SSH, or put `tailscale serve --bg <port>` in front of
 `addition ui --port <port> --allow-host <name> --https-proxy`. Like `addition log`, it needs you at a terminal, never an agent.

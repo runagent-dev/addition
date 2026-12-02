@@ -167,9 +167,22 @@ func newBrowser(t *testing.T, srv *httptest.Server) *browser {
 // do sends a request as the app's page would, with X-Addition-Request set; a header given as "" is left out.
 func (b *browser) do(method, path string, header ...string) *http.Response {
 	b.t.Helper()
-	req, err := http.NewRequest(method, b.srv.URL+path, nil)
+	return b.doBody(method, path, "", header...)
+}
+
+// doBody is do with a JSON request body.
+func (b *browser) doBody(method, path, body string, header ...string) *http.Response {
+	b.t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, b.srv.URL+path, reader)
 	if err != nil {
 		b.t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("X-Addition-Request", "1")
 	for i := 0; i+1 < len(header); i += 2 {

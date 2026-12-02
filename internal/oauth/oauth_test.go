@@ -592,3 +592,20 @@ func TestParseIdentityNamesThePathButNeverTheContent(t *testing.T) {
 		t.Errorf("err = %v, want an identity ProviderError that names only the path", err)
 	}
 }
+
+func TestAParsedCallbackLeavesOutTheDefaultPort(t *testing.T) {
+	for raw, want := range map[string]string{
+		"http://localhost:80/callback?state=s&code=c":     "http://localhost/callback",
+		"http://localhost/callback?state=s&code=c":        "http://localhost/callback",
+		"https://box.example:443/callback?state=s&code=c": "https://box.example/callback",
+		"http://127.0.0.1:8080/callback?state=s&code=c":   "http://127.0.0.1:8080/callback",
+	} {
+		cb, err := oauth.ParseCallback(raw)
+		if err != nil || cb.RedirectURI != want {
+			t.Errorf("ParseCallback(%q).RedirectURI = %q, %v; want %q", raw, cb.RedirectURI, err, want)
+		}
+	}
+	if got := oauth.NormalizeRedirectURI("http://[::1]:80/callback"); got != "http://[::1]/callback" {
+		t.Errorf("NormalizeRedirectURI = %q", got)
+	}
+}

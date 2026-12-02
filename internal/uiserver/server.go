@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	// No route takes a body; maxRequestBody bounds what a client may send anyway.
+	// maxRequestBody bounds a request body; the largest a route takes is an uploaded client_secret.json.
 	maxRequestBody     = 64 << 10
 	requestReadTimeout = 10 * time.Second
 	cookiePrefix       = "addition_session_"
@@ -81,7 +81,8 @@ type Server struct {
 	instanceID string
 	cookieName string
 	// home holds the login pages handed to the browser launcher; empty when the data dir cannot be located.
-	home string
+	home           string
+	authorizations *authorizations
 	// streams counts the open event streams, each holding a vault watcher, so stopping can wait for them.
 	streams     atomic.Int64
 	streamsDone sync.WaitGroup
@@ -102,6 +103,7 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 		now:        cfg.Service.Env.Now,
 		instanceID: instanceID(secret),
 	}
+	s.authorizations = newAuthorizations(s.now)
 	s.cookieName = cookiePrefix + s.instanceID[:12]
 	s.home, _ = vault.ResolveHome(cfg.Service.Env)
 	for _, h := range cfg.AllowHosts {
@@ -148,6 +150,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]string{"instance": s.instanceID}, nil)
 	case r.URL.Path == "/login":
 		s.login(w, r)
+	case r.URL.Path == callbackPath || r.URL.Path == callbackAliasPath || r.URL.Path == callbackScriptPath:
+		s.oauthCallback(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
 		s.api(w, r)
 	case r.Method != http.MethodGet && r.Method != http.MethodHead:

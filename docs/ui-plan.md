@@ -73,6 +73,18 @@ npx @addition/cli ─► shim (.mjs) ─► downloads + checks sha256 ─► add
   `addition ui` command (§5), so a desktop shell can launch the server later with its own secret and nothing in
   the server changes.
 - The first-run wizard runs the same steps as `addition init` through the service layer.
+- Connecting with OAuth uses the two-step flow with `redirect_uri` `http://<loopback>:<port>/callback` on the UI server
+  itself, the path the CLI's loopback flow uses, so a client registered for the CLI works unchanged (`/oauth/callback`
+  answers the same way). The host and port are the loopback name and port the browser reached it on (`localhost`,
+  `127.0.0.1` or `[::1]`), so the callback page is same-origin with the session, else the server's own loopback
+  address; http's default port 80 is left out, here and when the posted-back URL is compared. The callback page completes nothing:
+  its script posts the address, same-origin with the session cookie, to the authenticated
+  `/api/v1/connections/complete`, which completes only an authorization that live session started. The pending
+  authorization's single-use `state` and PKCE verifier stay in the vault. Without that session (another browser or
+  device), the page asks for the address to be pasted into the app, which goes through the same check.
+- Routes that take a secret (a token, a `client_secret.json`) refuse plain http off loopback (`cleartext-refused`);
+  they work over loopback, TLS, or through `--https-proxy`. `/api/v1/setup` reports the same rule as
+  `secrets_allowed`; the page sends a secret only when that is true and it is itself on https or a loopback name.
 
 ## 5. Human-only access
 

@@ -1,4 +1,4 @@
-// Types and calls for the /api/v1 routes the Overview page reads.
+// Types and calls for the /api/v1 routes the pages use.
 
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
 
@@ -27,6 +27,77 @@ export interface Account {
   status: string;
   default: boolean;
   expires_at?: string | null;
+  scopes?: string[];
+  missing_scopes?: string[];
+  scopes_ready?: boolean;
+  updated_at?: string;
+}
+
+export interface Setup {
+  initialized: boolean;
+  can_init: boolean;
+  problem: { summary: string; fix?: string } | null;
+  key_file_supported: boolean;
+  master_key_from_env: boolean;
+  // secrets_allowed is false when this page reaches the server over plain http on the network.
+  secrets_allowed: boolean;
+}
+
+export interface App {
+  id: string;
+  name: string;
+  auth_methods: string[];
+  default_method: string;
+  identity_root: string;
+  token: { create_url: string; instructions: string[] } | null;
+}
+
+export interface Client {
+  provider: string;
+  client_id: string;
+}
+
+export interface ConnectedAccount {
+  provider: string;
+  alias: string;
+  identity: string;
+  method: string;
+  scopes: string[];
+  created: boolean;
+}
+
+export interface Authorization {
+  authorize_url: string;
+  expires_at: string;
+  redirect_uri: string;
+  state: string;
+}
+
+export interface ConnectionStatus {
+  status: "pending" | "connected" | "failed";
+  account?: ConnectedAccount;
+  error?: { code: string; message: string };
+}
+
+export interface Connection {
+  account?: ConnectedAccount;
+  authorization?: Authorization;
+}
+
+export interface AccountCheck {
+  provider: string;
+  alias: string;
+  live?: boolean;
+  live_reason?: string;
+}
+
+export interface Removal {
+  provider: string;
+  alias: string;
+  removed: boolean;
+  revoked: boolean;
+  revoke?: { attempted: boolean; ok: boolean; error?: string };
+  also_invalidated: string[];
 }
 
 export class APIError extends Error {
@@ -44,19 +115,50 @@ export class APIError extends Error {
 }
 
 // A background request (a refresh the server's events asked for) does not count as the person being active.
-async function getJSON<T>(path: string, background: boolean): Promise<T> {
+function getJSON<T>(path: string, background: boolean): Promise<T> {
+  return request<T>("GET", path, undefined, background);
+}
+
+async function request<T>(method: string, path: string, body?: unknown, background = false): Promise<T> {
   // The server refuses API requests without this header, which a cross-origin page cannot send unasked.
   const headers: Record<string, string> = { Accept: "application/json", "X-Addition-Request": "1" };
   if (background) headers["X-Addition-Background"] = "1";
-  const response = await fetch(path, { headers, credentials: "same-origin" });
-  const body = await response.json().catch(() => null);
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const init: RequestInit = { headers, credentials: "same-origin" };
+  if (method !== "GET") init.method = method;
+  if (body !== undefined) init.body = JSON.stringify(body);
+  const response = await fetch(path, init);
+  const answer = await response.json().catch(() => null);
   if (!response.ok) {
-    const error = body?.error ?? {};
+    const error = answer?.error ?? {};
     throw new APIError(response.status, error.code ?? "internal", error.message ?? `HTTP ${response.status}`);
   }
-  return body as T;
+  return answer as T;
 }
 
 export const getDoctor = (background = false) => getJSON<DoctorReport>("/api/v1/doctor", background);
 export const getAccounts = (background = false) => getJSON<Account[]>("/api/v1/accounts", background);
 export const eventsURL = "/api/v1/events";
+
+export const getSetup = (background = false) => getJSON<Setup>("/api/v1/setup", background);
+export const initVault = (keyFile: boolean) => request<object>("POST", "/api/v1/init", { key_file: keyFile });
+export const getApps = () => getJSON<App[]>("/api/v1/providers", false);
+export const getClients = (background = false) => getJSON<Client[]>("/api/v1/clients", background);
+export const addClient = (provider: string, fileName: string, content: string) =>
+  request<Client>("POST", "/api/v1/clients", { provider, file_name: fileName, content });
+export const connectToken = (app: string, alias: string, token: string) =>
+  request<Connection>("POST", "/api/v1/connections", { app, alias, method: "api_key", token });
+export const startOAuth = (app: string, alias: string) => request<Connection>("POST", "/api/v1/connections", { app, alias, method: "oauth2" });
+export const getConnectionStatus = (state: string) =>
+  getJSON<ConnectionStatus>(`/api/v1/connections/${encodeURIComponent(state)}`, true);
+export const completeOAuth = (url: string) => request<Connection>("POST", "/api/v1/connections/complete", { url });
+
+const accountPath = (provider: string, alias: string) =>
+  `/api/v1/accounts/${encodeURIComponent(provider)}:${encodeURIComponent(alias)}`;
+export const checkAccount = (a: Account) => request<AccountCheck>("POST", `${accountPath(a.provider, a.alias)}/check`);
+export const setDefault = (a: Account) =>
+  request<object>("PUT", `/api/v1/accounts/${encodeURIComponent(a.provider)}/default`, { alias: a.alias });
+export function removeAccount(a: Account, revoke: boolean, andSiblings: boolean) {
+  const query = revoke ? (andSiblings ? "?revoke=true&and_siblings=true" : "?revoke=true") : "";
+  return request<Removal>("DELETE", accountPath(a.provider, a.alias) + query);
+}

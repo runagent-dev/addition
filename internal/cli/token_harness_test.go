@@ -10,9 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/fstest"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/testfakes"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
@@ -59,19 +59,10 @@ func tokenProviderYAML(host string, o tokenProviderOpts) string {
 // withProviderFile returns src with providers/<id>.yaml added.
 func withProviderFile(t *testing.T, src fs.FS, id, body string) fs.FS {
 	t.Helper()
-	out := fstest.MapFS{}
-	err := fs.WalkDir(src, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		data, err := fs.ReadFile(src, path)
-		out[path] = &fstest.MapFile{Data: data}
-		return err
-	})
+	out, err := testfakes.WithProvider(src, id, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out["providers/"+id+".yaml"] = &fstest.MapFile{Data: []byte(body)}
 	return out
 }
 

@@ -71,7 +71,7 @@ beforeEach(() => {
       const headers = new Headers(init?.headers);
       requests.push({ path, background: headers.get("X-Addition-Background") === "1", marked: headers.get("X-Addition-Request") === "1" });
       const answer = route(path);
-      if (!holding) return answer();
+      if (!holding || path === "/api/v1/setup") return answer();
       return new Promise<Response>((resolve) => held.push(() => resolve(answer())));
     }),
   );
@@ -164,7 +164,7 @@ test("the first ready event refreshes in the background, and so does every chang
   await settle();
 
   const refreshes = requests.slice(before);
-  expect(refreshes.length).toBe(4);
+  expect(refreshes.filter((r) => r.path !== "/api/v1/setup").length).toBe(4);
   expect(refreshes.every((r) => r.background)).toBe(true);
 });
 

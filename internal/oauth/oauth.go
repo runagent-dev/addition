@@ -157,8 +157,26 @@ func ParseCallback(raw string) (Callback, error) {
 	if cb.State == "" || !cb.wellFormed() {
 		return Callback{}, ErrBadRedirect
 	}
-	cb.RedirectURI = (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+	cb.RedirectURI = redirectOf(u)
 	return cb, nil
+}
+
+// NormalizeRedirectURI is the redirect URI raw names, without a query or the scheme's default port, so
+// http://localhost:80/callback and http://localhost/callback compare equal. Text that is no URL is kept.
+func NormalizeRedirectURI(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return redirectOf(u)
+}
+
+func redirectOf(u *url.URL) string {
+	host := u.Host
+	if port := u.Port(); (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		host = strings.TrimSuffix(host, ":"+port)
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: host, Path: u.Path}).String()
 }
 
 // callbackFromQuery marks a callback ambiguous when the query has an undecodable parameter, a key

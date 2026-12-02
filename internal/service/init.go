@@ -3,6 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
 
 	"github.com/runagent-dev/addition/internal/crypto"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -57,4 +61,69 @@ func (s *Service) PrepareDataDir() (string, error) {
 		return "", vaultError(err)
 	}
 	return home, nil
+}
+
+// SetupStatus is what the first-run wizard needs to know: whether the vault opens, and if not, what doctor
+// says about it and whether `addition init` would make or finish it.
+type SetupStatus struct {
+	Initialized bool          `json:"initialized"`
+	CanInit     bool          `json:"can_init"`
+	Problem     *SetupProblem `json:"problem"`
+	// KeyFileSupported is false where init cannot keep the key in a file (Windows).
+	KeyFileSupported bool `json:"key_file_supported"`
+	// MasterKeyFromEnv says ADDITION_MASTER_KEY is set, so init keeps no key of its own.
+	MasterKeyFromEnv bool `json:"master_key_from_env"`
+}
+
+// SetupProblem is why an existing vault does not open, and the fix, in doctor's words.
+type SetupProblem struct {
+	Summary string `json:"summary"`
+	Fix     string `json:"fix,omitempty"`
+}
+
+// Setup reports whether the vault opens with its init records and recorded key source, as every command needs.
+func (s *Service) Setup(ctx context.Context) (SetupStatus, error) {
+	goos := s.d.Env.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	_, fromEnv := s.lookupEnv("ADDITION_MASTER_KEY")
+	status := SetupStatus{KeyFileSupported: goos != "windows", MasterKeyFromEnv: fromEnv}
+	home, err := vault.ResolveHome(s.d.Env)
+	if err != nil {
+		return SetupStatus{}, vaultError(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, databaseFile)); errors.Is(err, fs.ErrNotExist) {
+		status.CanInit = true
+		return status, nil
+	}
+	st, err := vault.Open(ctx, s.d.Env)
+	switch {
+	case err == nil:
+		_ = st.Close()
+		status.Initialized = true
+		return status, nil
+	case errors.Is(err, vault.ErrNotInitialized):
+		status.CanInit = true
+		status.Problem = &SetupProblem{Summary: "the vault database exists, but init never finished in it", Fix: fixInitVault}
+		return status, nil
+	}
+	checks, known := openFailureChecks(home, err)
+	if !known {
+		return SetupStatus{}, vaultError(err)
+	}
+	for _, c := range checks {
+		if c.Status == checkFail {
+			status.Problem = &SetupProblem{Summary: c.Summary, Fix: c.Fix}
+			break
+		}
+	}
+	return status, nil
+}
+
+func (s *Service) lookupEnv(key string) (string, bool) {
+	if s.d.Env.LookupEnv == nil {
+		return os.LookupEnv(key)
+	}
+	return s.d.Env.LookupEnv(key)
 }

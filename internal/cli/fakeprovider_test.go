@@ -19,9 +19,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/fstest"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/testfakes"
 	"github.com/runagent-dev/addition/internal/vault"
 	"github.com/runagent-dev/addition/shared"
 )
@@ -249,42 +249,14 @@ func (f *fakeGoogle) consent(authorizeURL string) string {
 	return resp.Header.Get("Location")
 }
 
-// catalogFS is the shipped catalog with Google's endpoints pointed at the fake, and the fake's
-// host allowed on every provider that lists Google's identity host, as the identity URL requires.
+// catalogFS is the shipped catalog with Google's endpoints pointed at the fake.
 func (f *fakeGoogle) catalogFS() fs.FS {
 	f.t.Helper()
-	out := fstest.MapFS{}
-	err := fs.WalkDir(shared.FS, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		data, err := fs.ReadFile(shared.FS, path)
-		if err != nil {
-			return err
-		}
-		if path == "providers/google.yaml" {
-			data = bytes.ReplaceAll(data, []byte("https://accounts.google.com/o/oauth2/v2/auth"), []byte(f.srv.URL+"/authorize"))
-			data = bytes.ReplaceAll(data, []byte("https://oauth2.googleapis.com/token"), []byte(f.srv.URL+"/token"))
-			data = bytes.ReplaceAll(data, []byte("https://oauth2.googleapis.com/revoke"), []byte(f.srv.URL+"/revoke"))
-			data = bytes.ReplaceAll(data, []byte("https://openidconnect.googleapis.com/v1/userinfo"), []byte(f.srv.URL+"/userinfo"))
-		}
-		if strings.HasPrefix(path, "providers/") {
-			data = allowHost(data, strings.TrimPrefix(f.srv.URL, "http://"))
-		}
-		out[path] = &fstest.MapFile{Data: data}
-		return nil
-	})
+	out, err := testfakes.GoogleCatalog(shared.FS, f.srv.URL)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	return out
-}
-
-const identityHostLine = "    - \"openidconnect.googleapis.com\""
-
-// allowHost lists host in the provider's allowed_hosts, if it has the identity host to follow.
-func allowHost(data []byte, host string) []byte {
-	return bytes.Replace(data, []byte(identityHostLine), []byte(identityHostLine+"\n    - \""+host+"\""), 1)
 }
 
 type fakeClock struct {
