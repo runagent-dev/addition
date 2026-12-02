@@ -68,7 +68,7 @@ func newRoot(d deps) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if s.RequireHuman("addition") == nil {
+			if agent, _ := d.lookupEnv("ADDITION_AGENT"); agent == "" && s.RequireHuman("addition") == nil {
 				return runUI(cmd.Context(), s, d, uiOptions{host: "127.0.0.1"})
 			}
 			return cmd.Help()

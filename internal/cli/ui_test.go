@@ -56,14 +56,16 @@ func newUIHarness(t *testing.T) *uiHarness {
 	return u
 }
 
-// start runs args (a command that opens the UI) until the test cancels it.
+// start runs args (a command that opens the UI) until the test cancels it, and returns the link the browser
+// was sent to through its login page.
 func (u *uiHarness) start(args ...string) (link string, stop func() result) {
 	u.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan result, 1)
 	go func() { done <- u.runContext(ctx, nil, args...) }()
 	select {
-	case link = <-u.opened:
+	case page := <-u.opened:
+		link = u.followPage(page)
 	case r := <-done:
 		cancel()
 		u.t.Fatalf("addition %v ended before opening the UI: exit %d\nstderr: %s", args, r.code, r.stderr)
@@ -75,6 +77,24 @@ func (u *uiHarness) start(args ...string) (link string, stop func() result) {
 		cancel()
 		return <-done
 	}
+}
+
+// followPage checks that the browser was handed a private file in the data dir, not the code itself, and
+// returns the link the file sends it to.
+func (u *uiHarness) followPage(page string) string {
+	u.t.Helper()
+	if strings.Contains(page, "code") || filepath.Dir(page) != u.home {
+		u.t.Fatalf("the browser was opened with %q, want a login page file in the data dir", page)
+	}
+	if info, err := os.Stat(page); err != nil || info.Mode().Perm() != 0o600 {
+		u.t.Fatalf("login page %s: %v, %v; want a 0600 file", page, info, err)
+	}
+	data, _ := os.ReadFile(page)
+	link := loginLink.FindString(string(data))
+	if link == "" || !strings.Contains(u.tty.String(), link) {
+		u.t.Fatalf("login page %q and terminal %q, want the same link in both", data, u.tty.String())
+	}
+	return link
 }
 
 // session logs in through link and returns a client holding the session.
@@ -143,7 +163,7 @@ func TestUIShowsItsLinkOnlyOnTheTerminalAndASecondRunReusesTheServer(t *testing.
 	if again.code != ExitOK || again.stdout != "" {
 		t.Fatalf("second ui: exit %d, stdout %q, stderr %q", again.code, again.stdout, again.stderr)
 	}
-	second := <-u.opened
+	second := u.followPage(<-u.opened)
 	if second == link || !strings.HasPrefix(second, base+"/login?code=") || !strings.Contains(u.tty.String(), second) {
 		t.Fatalf("second ui opened %q, want a new link to %s on the terminal %q", second, base, u.tty.String())
 	}
@@ -165,6 +185,55 @@ func TestUIShowsItsLinkOnlyOnTheTerminalAndASecondRunReusesTheServer(t *testing.
 	}
 }
 
+func TestTheLoginPageIsGoneOnceItsLinkIsUsed(t *testing.T) {
+	u := newUIHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan result, 1)
+	go func() { done <- u.runContext(ctx, nil, "ui") }()
+	page := <-u.opened
+	link := u.followPage(page)
+	session(t, link)
+	if _, err := os.Stat(page); !os.IsNotExist(err) {
+		t.Errorf("the login page outlived its code: %v", err)
+	}
+	cancel()
+	<-done
+}
+
+func TestUIStopsWhenItCannotShowTheLink(t *testing.T) {
+	u := newUIHarness(t)
+	u.deps.tty = brokenTerminal{}
+	r := u.run("ui")
+	if r.code == ExitOK || r.stdout != "" {
+		t.Fatalf("ui with an unwritable terminal: exit %d, stdout %q", r.code, r.stdout)
+	}
+	if code := decodeError(t, lastLine(r.stderr)).Error.Code; code != "no-terminal" {
+		t.Errorf("error code = %q, want no-terminal", code)
+	}
+	if _, err := os.Stat(filepath.Join(u.home, "ui.json")); !os.IsNotExist(err) {
+		t.Errorf("the server kept running: %v", err)
+	}
+	select {
+	case url := <-u.opened:
+		t.Errorf("ui opened %s without showing the link", url)
+	default:
+	}
+}
+
+func TestBareAdditionShowsHelpToAnAgentEvenAtATerminal(t *testing.T) {
+	u := newUIHarness(t)
+	t.Setenv("ADDITION_AGENT", "claude-code")
+	r := u.run()
+	if r.code != ExitOK || !strings.Contains(r.stdout, "Usage:") {
+		t.Errorf("exit %d, stdout %q; want the help", r.code, r.stdout)
+	}
+	select {
+	case url := <-u.opened:
+		t.Errorf("addition opened %s for an agent", url)
+	default:
+	}
+}
+
 func TestUIHostFlags(t *testing.T) {
 	u := newUIHarness(t)
 	for _, args := range [][]string{
@@ -173,6 +242,11 @@ func TestUIHostFlags(t *testing.T) {
 		{"ui", "--host", "0.0.0.0", "--allow-host", "box"},
 		{"ui", "--port", "70000"},
 		{"ui", "--allow-host", ""},
+		{"ui", "--allow-host", "box:443"},
+		{"ui", "--allow-host", "-box"},
+		{"ui", "--allow-host", "box..ts.net"},
+		{"ui", "--host", "100.101.102.103", "--allow-host", ""},
+		{"ui", "--host", "100.101.102.103", "--allow-host", "http://box"},
 	} {
 		env := u.wantError(u.run(args...), ExitUsage, "usage")
 		if strings.Contains(env.Error.Message, "unknown command") {

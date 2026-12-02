@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -15,12 +16,16 @@ import (
 	"time"
 
 	"github.com/runagent-dev/addition/internal/service"
-	"github.com/runagent-dev/addition/internal/vault"
 )
 
 const (
 	lockFile = "ui.lock"
 	infoFile = "ui.json"
+	// findAttempts and findWait bound how long a launch waits for the lock owner to publish a live record.
+	findAttempts = 20
+	findWait     = 100 * time.Millisecond
+	// shutdownGrace is how long stopping waits for requests before closing their connections.
+	shutdownGrace = 5 * time.Second
 )
 
 // errLocked is returned by tryLock when another process holds the lock.
@@ -28,9 +33,10 @@ var errLocked = errors.New("locked")
 
 // instanceInfo is what a running server leaves in the data dir for the next `addition ui` to find it.
 type instanceInfo struct {
-	PID    int    `json:"pid"`
-	URL    string `json:"url"`
-	Secret string `json:"secret"`
+	PID      int    `json:"pid"`
+	URL      string `json:"url"`
+	Instance string `json:"instance"`
+	Secret   string `json:"secret"`
 }
 
 // Instance is a running UI server: this process's own, or the one another launch already started.
@@ -39,56 +45,105 @@ type Instance struct {
 	secret  []byte
 	now     func() time.Time
 	codeTTL time.Duration
+	home    string
 
 	owned    bool
-	home     string
 	lock     *os.File
 	listener net.Listener
-	handler  http.Handler
+	server   *Server
 	closeMu  sync.Once
 }
 
-// Launch starts the UI server for cfg, unless one already runs for this data dir; then it returns that one,
-// which Serve leaves alone. The lock that decides this is held until the server stops.
-func Launch(ctx context.Context, cfg Config) (*Instance, error) {
-	cfg = cfg.withDefaults()
-	home, err := vault.ResolveHome(cfg.Service.Env)
-	if err != nil {
-		return nil, unavailable("the data dir cannot be located: " + err.Error())
-	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return nil, unavailable("cannot create the data dir")
-	}
-	inst := &Instance{now: cfg.Service.Env.Now, codeTTL: cfg.CodeTTL, home: home}
-	inst.lock, err = tryLock(filepath.Join(home, lockFile))
-	if errors.Is(err, errLocked) {
-		return inst, inst.findRunning()
-	}
-	if err != nil {
-		return nil, unavailable("cannot take the UI lock in the data dir")
-	}
-	inst.owned = true
-	if err := inst.start(ctx, cfg); err != nil {
-		inst.Close()
-		return nil, err
-	}
-	return inst, nil
+// Login is a fresh single-use link and a private page that redirects to it, for the browser launcher.
+type Login struct {
+	URL  string
+	Page string
 }
 
-func (i *Instance) findRunning() error {
+// Launch starts the UI server for cfg, unless one already runs for this data dir; then it returns that one,
+// once it has answered as the instance its record names. The lock that decides this is held until the server stops.
+func Launch(ctx context.Context, cfg Config) (*Instance, error) {
+	cfg = cfg.withDefaults()
+	svc := service.New(cfg.Service)
+	home, err := svc.PrepareDataDir()
+	if err != nil {
+		return nil, err
+	}
+	inst := &Instance{now: cfg.Service.Env.Now, codeTTL: cfg.CodeTTL, home: home}
+	for attempt := 1; ; attempt++ {
+		inst.lock, err = tryLock(filepath.Join(home, lockFile))
+		if err == nil {
+			inst.owned = true
+			if err := inst.start(ctx, cfg); err != nil {
+				inst.Close()
+				return nil, err
+			}
+			return inst, nil
+		}
+		if !errors.Is(err, errLocked) {
+			return nil, unavailable("cannot take the UI lock in the data dir")
+		}
+		if inst.findRunning(ctx) {
+			return inst, nil
+		}
+		if attempt == findAttempts {
+			return nil, unavailable("another addition ui holds the lock but does not answer; stop it, or try again in a moment")
+		}
+		if err := wait(ctx, cfg.Service.Sleep, findWait); err != nil {
+			return nil, unavailable("interrupted while looking for the running addition ui")
+		}
+	}
+}
+
+func wait(ctx context.Context, sleep func(context.Context, time.Duration) error, d time.Duration) error {
+	if sleep != nil {
+		return sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// findRunning trusts the record only when the server at its URL answers with the instance id it names.
+func (i *Instance) findRunning(ctx context.Context) bool {
 	data, err := os.ReadFile(filepath.Join(i.home, infoFile))
 	var info instanceInfo
-	if err == nil {
-		err = json.Unmarshal(data, &info)
+	if err != nil || json.Unmarshal(data, &info) != nil || info.URL == "" || info.Instance == "" {
+		return false
 	}
-	if err == nil {
-		i.secret, err = hex.DecodeString(info.Secret)
+	secret, err := hex.DecodeString(info.Secret)
+	if err != nil || instanceID(secret) != info.Instance || answeringInstance(ctx, info.URL) != info.Instance {
+		return false
 	}
-	if err != nil || info.URL == "" {
-		return unavailable("another addition ui is starting or stopping; try again in a moment")
+	i.baseURL, i.secret = info.URL, secret
+	return true
+}
+
+func answeringInstance(ctx context.Context, baseURL string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/instance", nil)
+	if err != nil {
+		return ""
 	}
-	i.baseURL = info.URL
-	return nil
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var answer struct {
+		Instance string `json:"instance"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&answer) != nil {
+		return ""
+	}
+	return answer.Instance
 }
 
 func (i *Instance) start(ctx context.Context, cfg Config) error {
@@ -96,18 +151,18 @@ func (i *Instance) start(ctx context.Context, cfg Config) error {
 	if _, err := rand.Read(i.secret); err != nil {
 		return err
 	}
-	server, err := NewServer(cfg, i.secret)
-	if err != nil {
+	var err error
+	if i.server, err = NewServer(cfg, i.secret); err != nil {
 		return err
 	}
-	i.handler = server
+	i.server.home = i.home
+	address := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	var lc net.ListenConfig
-	i.listener, err = lc.Listen(ctx, "tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
-	if err != nil {
-		return unavailable("cannot listen on " + net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)) + "; is the port in use?")
+	if i.listener, err = lc.Listen(ctx, "tcp", address); err != nil {
+		return unavailable("cannot listen on " + address + "; is the port in use?")
 	}
 	i.baseURL = "http://" + i.listener.Addr().String()
-	info, _ := json.Marshal(instanceInfo{PID: os.Getpid(), URL: i.baseURL, Secret: hex.EncodeToString(i.secret)})
+	info, _ := json.Marshal(instanceInfo{PID: os.Getpid(), URL: i.baseURL, Instance: i.server.instanceID, Secret: hex.EncodeToString(i.secret)})
 	if err := writePrivateFile(filepath.Join(i.home, infoFile), info); err != nil {
 		return unavailable("cannot record the running UI in the data dir")
 	}
@@ -116,8 +171,11 @@ func (i *Instance) start(ctx context.Context, cfg Config) error {
 
 // writePrivateFile replaces name with a 0600 file holding data, so a reader never sees half of it.
 func writePrivateFile(name string, data []byte) error {
-	tmp := name + ".tmp"
-	_ = os.Remove(tmp)
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return err
+	}
+	tmp := name + "." + hex.EncodeToString(suffix) + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -145,39 +203,56 @@ func (i *Instance) BaseURL() string { return i.baseURL }
 // Owned reports whether this process runs the server, rather than having found one already running.
 func (i *Instance) Owned() bool { return i.owned }
 
-// LoginURL is a fresh single-use link that opens a session.
-func (i *Instance) LoginURL() (string, error) {
-	code, err := MintCode(i.secret, i.now(), i.codeTTL)
+// NewLogin mints a single-use link and writes the page that leads to it.
+func (i *Instance) NewLogin() (Login, error) {
+	now := i.now()
+	sweepLoginPages(i.home, now)
+	code, err := MintCode(i.secret, now, i.codeTTL)
 	if err != nil {
-		return "", err
+		return Login{}, err
 	}
-	return i.baseURL + "/login?code=" + code, nil
+	parsed, _ := parseCode(code)
+	link := i.baseURL + "/login?code=" + code
+	page, err := writeLoginPage(i.home, parsed, link)
+	if err != nil {
+		return Login{}, unavailable("cannot write the login page in the data dir")
+	}
+	return Login{URL: link, Page: page}, nil
 }
 
-// Serve answers requests until ctx ends, then stops the server and releases the lock. For a server another
-// process runs it returns nil at once.
+// Serve answers requests until ctx ends, then stops the server, waits for every event stream to end and
+// releases the lock. For a server another process runs it returns nil at once.
 func (i *Instance) Serve(ctx context.Context) error {
 	if !i.owned {
 		return nil
 	}
 	defer i.Close()
+	requests, endRequests := context.WithCancel(ctx)
+	defer endRequests()
 	srv := &http.Server{
-		Handler:           i.handler,
+		Handler:           i.server,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return requests },
 	}
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(i.listener) }()
+	var err error
 	select {
-	case err := <-served:
-		return err
+	case err = <-served:
 	case <-ctx.Done():
 	}
-	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
 	defer cancel()
-	_ = srv.Shutdown(shutdown)
-	return nil
+	endRequests()
+	if srv.Shutdown(shutdown) != nil {
+		_ = srv.Close()
+	}
+	i.server.streamsDone.Wait()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 // Close stops listening and releases the lock without serving; Serve calls it when it ends.
@@ -190,6 +265,7 @@ func (i *Instance) Close() {
 			_ = i.listener.Close()
 		}
 		_ = os.Remove(filepath.Join(i.home, infoFile))
+		sweepLoginPages(i.home, time.Time{})
 		unlock(i.lock)
 	})
 }

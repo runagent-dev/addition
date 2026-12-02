@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -52,11 +53,30 @@ func (o uiOptions) validate() error {
 		return usageError("--port takes a number from 0 to 65535")
 	}
 	for _, h := range o.allowHosts {
-		if h == "" || strings.ContainsAny(h, "/ \t@") {
-			return usageError("--allow-host takes a host name, such as box.tailnet.ts.net")
+		if !validHostName(h) {
+			return usageError("--allow-host takes a host name or IP without a port, such as box.tailnet.ts.net")
 		}
 	}
 	return nil
+}
+
+var hostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// validHostName accepts an IP or a DNS name made of letter-digit-hyphen labels.
+func validHostName(h string) bool {
+	if net.ParseIP(h) != nil {
+		return true
+	}
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(h, ".") {
+		if !hostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 // runUI starts the UI, or finds the one running, and gives its login link to the person at the terminal only.
@@ -77,22 +97,21 @@ func runUI(ctx context.Context, s *service.Service, d deps, o uiOptions) error {
 		return err
 	}
 	defer inst.Close()
-	link, err := inst.LoginURL()
+	login, err := inst.NewLogin()
 	if err != nil {
-		return &Error{Code: "ui-unavailable", Exit: ExitInternal, Message: "cannot make a login link"}
+		return err
 	}
-	status := "addition ui is running"
+	status, stop := "addition ui is running", "Press Ctrl-C to stop.\n"
 	if !inst.Owned() {
-		status = "addition ui is already running"
+		status, stop = "addition ui is already running", ""
 	}
-	_, _ = fmt.Fprintf(tty, "%s. Open this link in your browser; it works once, for 5 minutes:\n\n  %s\n\n"+
-		"From another device (SSH forwarding, tailscale serve), open the same /login?code=… path on the forwarded address.\n",
-		status, link)
-	if inst.Owned() {
-		_, _ = fmt.Fprintln(tty, "Press Ctrl-C to stop.")
+	if _, err := fmt.Fprintf(tty, "%s. Open this link in your browser; it works once, for 5 minutes:\n\n  %s\n\n"+
+		"From another device (SSH forwarding, tailscale serve), open the same /login?code=… path on the forwarded address.\n%s",
+		status, login.URL, stop); err != nil {
+		return &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "cannot show the login link on the terminal; addition ui stopped"}
 	}
 	if d.openBrowser != nil {
-		d.openBrowser(link)
+		d.openBrowser(login.Page)
 	}
 	if err := inst.Serve(ctx); err != nil {
 		return &Error{Code: "ui-unavailable", Exit: ExitInternal, Message: "the UI server stopped unexpectedly"}

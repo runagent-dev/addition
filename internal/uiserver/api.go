@@ -51,11 +51,16 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// authenticate finds the request's live session, or answers 401.
+// authenticate finds the request's live session, or answers 401. Only what a person does renews the session:
+// the event stream and the refreshes it triggers (marked X-Addition-Background) do not.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
-	cookie, err := r.Cookie(cookieName)
+	cookie, err := r.Cookie(s.cookieName)
 	if err == nil {
-		switch s.sessions.touch(cookie.Value, s.now()) {
+		state := s.sessions.touch
+		if r.Header.Get("X-Addition-Background") == "1" || r.URL.Path == "/api/v1/events" {
+			state = s.sessions.check
+		}
+		switch state(cookie.Value, s.now()) {
 		case sessionLive:
 			return cookie.Value, true
 		case sessionExpired:
@@ -85,6 +90,12 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 		writeAPIError(w, http.StatusInternalServerError, "internal", "this connection cannot stream events")
 		return
 	}
+	s.streams.Add(1)
+	s.streamsDone.Add(1)
+	defer func() {
+		s.streams.Add(-1)
+		s.streamsDone.Done()
+	}()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	polls := 0

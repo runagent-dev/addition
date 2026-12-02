@@ -29,6 +29,10 @@ jobs:
             go test -race ./...
             CGO_ENABLED=0 go build ./cmd/addition
           '
+      # One pinned Node for the shim's tests and the web app; it satisfies ui/package.json's engines.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.22.2
       # The runner's own Node: the shim has no dependencies and is tested with node:test.
       - name: npm shim
         shell: bash

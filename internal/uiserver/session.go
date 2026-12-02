@@ -52,23 +52,36 @@ func newSessions(secret []byte, idle, ttl time.Duration) *sessions {
 	return &sessions{secret: secret, idle: idle, ttl: ttl, used: map[string]time.Time{}, lastSeen: map[string]time.Time{}}
 }
 
-// redeem spends code and opens a session for it, returning the session's cookie value.
-func (s *sessions) redeem(code string, now time.Time) (string, error) {
+// loginCode is a decoded code; its MAC is not checked yet.
+type loginCode struct {
+	nonce, payload, mac []byte
+	expires             time.Time
+}
+
+func parseCode(code string) (loginCode, bool) {
 	raw, err := base64.RawURLEncoding.DecodeString(code)
 	if err != nil || len(raw) != codeSize {
-		return "", errBadCode
+		return loginCode{}, false
 	}
-	payload, mac := raw[:nonceSize+8], raw[nonceSize+8:]
-	if !hmac.Equal(mac, codeMAC(s.secret, payload)) {
-		return "", errBadCode
+	payload := raw[:nonceSize+8]
+	return loginCode{
+		nonce: payload[:nonceSize], payload: payload, mac: raw[nonceSize+8:],
+		expires: time.Unix(int64(binary.BigEndian.Uint64(payload[nonceSize:])), 0),
+	}, true
+}
+
+// redeem spends code and opens a session for it, returning the session's cookie value and the code's nonce.
+func (s *sessions) redeem(code string, now time.Time) (string, []byte, error) {
+	c, ok := parseCode(code)
+	if !ok || !hmac.Equal(c.mac, codeMAC(s.secret, c.payload)) {
+		return "", nil, errBadCode
 	}
-	expires := time.Unix(int64(binary.BigEndian.Uint64(payload[nonceSize:])), 0)
-	if !now.Before(expires) || expires.Sub(now) > s.ttl {
-		return "", errBadCode
+	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl {
+		return "", nil, errBadCode
 	}
 	id, err := randomToken()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -77,13 +90,13 @@ func (s *sessions) redeem(code string, now time.Time) (string, error) {
 			delete(s.used, nonce)
 		}
 	}
-	nonce := string(payload[:nonceSize])
+	nonce := string(c.nonce)
 	if _, spent := s.used[nonce]; spent {
-		return "", errBadCode
+		return "", nil, errBadCode
 	}
-	s.used[nonce] = expires
+	s.used[nonce] = c.expires
 	s.lastSeen[id] = now
-	return id, nil
+	return id, c.nonce, nil
 }
 
 type sessionState int

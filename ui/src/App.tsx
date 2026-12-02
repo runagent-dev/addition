@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { APIError, eventsURL, getAccounts, getDoctor, type Account, type DoctorCheck, type DoctorReport } from "./api";
 
-type Session = "loading" | "live" | "needed" | "ended";
+type Session = "loading" | "failed" | "live" | "needed" | "ended";
 
 interface Overview {
   session: Session;
@@ -11,39 +11,43 @@ interface Overview {
   connected: boolean;
 }
 
-// useOverview loads the doctor report and accounts, and reloads them whenever the server says the vault changed.
+// useOverview loads the doctor report and accounts, and reloads them in the background whenever the server's
+// event stream (re)starts or says the vault changed.
 function useOverview(): Overview {
   const [state, setState] = useState<Overview>({ session: "loading", connected: false });
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (background: boolean) => {
     try {
-      const [doctor, accounts] = await Promise.all([getDoctor(), getAccounts().catch(accountsUnavailable)]);
+      const [doctor, accounts] = await Promise.all([getDoctor(background), getAccounts(background).catch(accountsUnavailable)]);
       setState((s) => ({ ...s, session: "live", doctor, accounts, error: undefined }));
     } catch (e) {
       if (e instanceof APIError && e.needsSession) {
-        setState((s) => ({ ...s, session: s.session === "live" ? "ended" : "needed" }));
+        setState((s) => ({ ...s, session: s.session === "loading" ? "needed" : "ended", connected: false }));
         return;
       }
-      setState((s) => ({ ...s, error: e instanceof Error ? e.message : String(e) }));
+      const error = e instanceof Error ? e.message : String(e);
+      setState((s) => ({ ...s, session: s.session === "loading" ? "failed" : s.session, error }));
     }
   }, []);
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load]);
 
   const live = state.session === "live";
   useEffect(() => {
     if (!live) return;
     const events = new EventSource(eventsURL);
-    let readyBefore = false;
     events.addEventListener("ready", () => {
       setState((s) => ({ ...s, connected: true }));
-      if (readyBefore) void load();
-      readyBefore = true;
+      void load(true);
     });
-    events.addEventListener("change", () => void load());
-    events.addEventListener("error", () => setState((s) => ({ ...s, connected: false })));
+    events.addEventListener("change", () => void load(true));
+    // A lost stream may mean the session ended; a refresh answered 401 says so.
+    events.addEventListener("error", () => {
+      setState((s) => ({ ...s, connected: false }));
+      void load(true);
+    });
     events.addEventListener("session-ended", () => {
       events.close();
       setState((s) => ({ ...s, session: "ended", connected: false }));
@@ -81,6 +85,16 @@ function body(overview: Overview) {
   switch (overview.session) {
     case "loading":
       return <p className="muted">Loading…</p>;
+    case "failed":
+      return (
+        <section className="card">
+          <h2>Addition could not load this page</h2>
+          <p className="banner banner-fail">{overview.error}</p>
+          <p className="muted">
+            Reload to try again; <code>addition doctor</code> in your terminal shows the same report.
+          </p>
+        </section>
+      );
     case "needed":
       return (
         <SignIn title="Sign in from your terminal">
@@ -90,7 +104,7 @@ function body(overview: Overview) {
     case "ended":
       return (
         <SignIn title="Your session ended">
-          It ends after a while without use or when the UI stops. Run <code>addition ui</code> again for a new link.
+          It ends after 30 minutes without use or when the UI stops. Run <code>addition ui</code> again for a new link.
         </SignIn>
       );
   }

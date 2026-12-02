@@ -2,14 +2,19 @@ package uiserver_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/internal/uiserver"
 )
 
@@ -71,11 +76,13 @@ func TestASecondLaunchFindsTheRunningServer(t *testing.T) {
 	if err := second.Serve(context.Background()); err != nil {
 		t.Errorf("Serve on a found server = %v, want nil at once", err)
 	}
-	link, err := second.LoginURL()
+	login, err := second.NewLogin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstLink, _ := first.LoginURL()
+	link := login.URL
+	firstLogin, _ := first.NewLogin()
+	firstLink := firstLogin.URL
 	if link == firstLink || !strings.HasPrefix(link, first.BaseURL()+"/login?code=") {
 		t.Fatalf("second link = %q, want a new link to the first server", link)
 	}
@@ -126,11 +133,116 @@ func TestLaunchListensOnlyWhereItIsTold(t *testing.T) {
 	if !strings.HasPrefix(inst.BaseURL(), "http://127.0.0.1:") {
 		t.Errorf("BaseURL = %q", inst.BaseURL())
 	}
-	link, err := inst.LoginURL()
+	login, err := inst.NewLogin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !visit(t, link) {
+	if !visit(t, login.URL) {
 		t.Error("the launch's own link did not log in")
+	}
+}
+
+// immediate makes a launch's waits return at once.
+func immediate(c *uiserver.Config) {
+	c.Service.Sleep = func(context.Context, time.Duration) error { return nil }
+}
+
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	var typed *service.Error
+	if !errors.As(err, &typed) || typed.Code != code {
+		t.Fatalf("err = %v, want code %q", err, code)
+	}
+}
+
+func TestASecondLaunchDoesNotTrustAStaleRecord(t *testing.T) {
+	f := newFixture(t)
+	f.running(f.config())
+	record := filepath.Join(f.home, "ui.json")
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]any
+	if err := json.Unmarshal(data, &info); err != nil || info["instance"] == "" {
+		t.Fatalf("ui.json = %s, want an instance id", data)
+	}
+
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	impostor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"instance":"0123456789abcdef0123"}`))
+	}))
+	defer impostor.Close()
+	for name, edit := range map[string]func(map[string]any){
+		"another instance": func(m map[string]any) { m["instance"] = "0123456789abcdef0123" },
+		"a dead address":   func(m map[string]any) { m["url"] = dead.URL },
+		"another server":   func(m map[string]any) { m["url"] = impostor.URL },
+	} {
+		stale := map[string]any{}
+		for k, v := range info {
+			stale[k] = v
+		}
+		edit(stale)
+		out, _ := json.Marshal(stale)
+		if err := os.WriteFile(record, out, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		inst, err := uiserver.Launch(context.Background(), f.config(immediate))
+		if inst != nil {
+			t.Errorf("%s: a launch trusted the stale record and found %q", name, inst.BaseURL())
+		}
+		wantCode(t, err, "ui-unavailable")
+	}
+}
+
+func TestLoginPagesKeepTheCodeOutOfTheLauncherArguments(t *testing.T) {
+	f := newFixture(t)
+	inst := f.running(f.config())
+	login, err := inst.NewLogin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(login.Page) != f.home || strings.Contains(login.Page, "code") || strings.Contains(login.Page, login.URL[strings.Index(login.URL, "=")+1:]) {
+		t.Fatalf("page = %q, want a file in the data dir whose name holds no code", login.Page)
+	}
+	page, err := os.ReadFile(login.Page)
+	if err != nil || !strings.Contains(string(page), login.URL) {
+		t.Fatalf("page holds %q (%v), want a redirect to %s", page, err, login.URL)
+	}
+	if info, _ := os.Stat(login.Page); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("page mode = %v, want 0600", info.Mode().Perm())
+	}
+	if !visit(t, login.URL) {
+		t.Fatal("the login did not work")
+	}
+	if _, err := os.Stat(login.Page); !os.IsNotExist(err) {
+		t.Errorf("the page is still there after its code was used: %v", err)
+	}
+
+	unused, err := inst.NewLogin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Advance(6 * time.Minute)
+	later, _ := inst.NewLogin()
+	visit(t, later.URL)
+	if _, err := os.Stat(unused.Page); !os.IsNotExist(err) {
+		t.Errorf("an expired page is still there: %v", err)
+	}
+}
+
+func TestLaunchRefusesADataDirOthersCanReach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows relies on the profile's ACLs")
+	}
+	f := newFixture(t)
+	if err := os.Chmod(f.home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := uiserver.Launch(context.Background(), f.config())
+	wantCode(t, err, "insecure-home")
+	if _, err := os.Stat(filepath.Join(f.home, "ui.lock")); !os.IsNotExist(err) {
+		t.Errorf("a refused launch wrote ui.lock: %v", err)
 	}
 }

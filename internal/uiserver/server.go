@@ -3,19 +3,24 @@
 package uiserver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/service"
+	"github.com/runagent-dev/addition/internal/vault"
 )
 
 const (
-	cookieName         = "addition_session"
+	cookiePrefix       = "addition_session_"
 	defaultIdleTimeout = 30 * time.Minute
 	defaultCodeTTL     = 5 * time.Minute
 )
@@ -58,12 +63,21 @@ func (c Config) withDefaults() Config {
 
 // Server is the UI's HTTP handler.
 type Server struct {
-	cfg      Config
-	svc      *service.Service
-	sessions *sessions
-	hosts    map[string]bool
-	app      http.Handler
-	now      func() time.Time
+	cfg        Config
+	svc        *service.Service
+	sessions   *sessions
+	hosts      map[string]bool
+	proxyNames map[string]bool
+	app        http.Handler
+	now        func() time.Time
+	// instanceID names this launch to a second `addition ui`; cookieName keeps its session apart from other launches'.
+	instanceID string
+	cookieName string
+	// home holds the login pages handed to the browser launcher; empty when the data dir cannot be located.
+	home string
+	// streams counts the open event streams, each holding a vault watcher, so stopping can wait for them.
+	streams     atomic.Int64
+	streamsDone sync.WaitGroup
 }
 
 // NewServer builds the handler for one launch; secret signs its login codes.
@@ -73,14 +87,19 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	}
 	cfg = cfg.withDefaults()
 	s := &Server{
-		cfg:      cfg,
-		svc:      service.New(cfg.Service),
-		sessions: newSessions(secret, cfg.IdleTimeout, cfg.CodeTTL),
-		hosts:    map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true, hostname(cfg.Host): true},
-		now:      cfg.Service.Env.Now,
+		cfg:        cfg,
+		svc:        service.New(cfg.Service),
+		sessions:   newSessions(secret, cfg.IdleTimeout, cfg.CodeTTL),
+		hosts:      map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true, hostname(cfg.Host): true},
+		proxyNames: map[string]bool{},
+		now:        cfg.Service.Env.Now,
+		instanceID: instanceID(secret),
 	}
+	s.cookieName = cookiePrefix + s.instanceID[:12]
+	s.home, _ = vault.ResolveHome(cfg.Service.Env)
 	for _, h := range cfg.AllowHosts {
 		s.hosts[hostname(h)] = true
+		s.proxyNames[hostname(h)] = true
 	}
 	assets := cfg.Assets
 	if assets == nil {
@@ -106,11 +125,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusForbidden, "host-not-allowed", "this server answers only on its own address; start addition ui with --allow-host for another name")
 		return
 	}
-	if changesState(r.Method) && !s.allowedOrigin(r.Header.Get("Origin")) {
+	if changesState(r.Method) && !s.allowedOrigin(r) {
 		writeAPIError(w, http.StatusForbidden, "origin-not-allowed", "a request that changes something must come from the UI's own page")
 		return
 	}
 	switch {
+	case r.URL.Path == "/api/v1/instance" && r.Method == http.MethodGet:
+		respond(w, map[string]string{"instance": s.instanceID}, nil)
 	case r.URL.Path == "/login":
 		s.login(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
@@ -126,12 +147,26 @@ func changesState(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
-func (s *Server) allowedOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+// allowedOrigin accepts the page's own origin: http on the very host and port the request came to, or https on
+// a name given with --allow-host, which is how a proxy such as tailscale serve presents the UI.
+func (s *Server) allowedOrigin(r *http.Request) bool {
+	u, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	return s.hosts[hostname(u.Host)]
+	switch u.Scheme {
+	case "http":
+		return s.hosts[hostname(u.Host)] && strings.EqualFold(u.Host, r.Host)
+	case "https":
+		return s.proxyNames[hostname(u.Host)]
+	}
+	return false
+}
+
+// instanceID is a public name for the launch that reveals nothing about its secret.
+func instanceID(secret []byte) string {
+	sum := sha256.Sum256(append([]byte("addition-ui-instance\x00"), secret...))
+	return hex.EncodeToString(sum[:12])
 }
 
 func setSecurityHeaders(h http.Header) {
@@ -149,22 +184,20 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusMethodNotAllowed, "method-not-allowed", "open the login link in a browser")
 		return
 	}
-	id, err := s.sessions.redeem(r.URL.Query().Get("code"), s.now())
+	now := s.now()
+	sweepLoginPages(s.home, now)
+	id, nonce, err := s.sessions.redeem(r.URL.Query().Get("code"), now)
 	if err != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(loginFailedPage))
 		return
 	}
+	removeLoginPage(s.home, nonce)
 	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: overHTTPS(r),
+		Name: s.cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
 	})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
-// overHTTPS is true for TLS and for a proxy in front, such as tailscale serve, that says it took HTTPS.
-func overHTTPS(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
 const loginFailedPage = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">` +

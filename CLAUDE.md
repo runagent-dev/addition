@@ -161,7 +161,7 @@ cd ui && npm ci --ignore-scripts && npm test && npm run build
 - [ ] Audit row written for each sensitive event the PR touches.
 - [ ] No new network destination other than the provider APIs the user connected and the sync mailbox or broker the user configured.
 - [ ] UI server (`internal/uiserver`): listens on loopback unless `--host` with `--allow-host`; every request checks `Host` against the allow-list; state-changing requests check `Origin`; no CORS headers.
-- [ ] UI sessions: single-use, short-lived login codes from the launcher's secret; `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS); idle timeout; the login link goes only to the terminal.
+- [ ] UI sessions: single-use, short-lived login codes from the launcher's secret; a per-launch `HttpOnly`, `SameSite=Strict` cookie (`Secure` over TLS); an idle timeout that background refreshes do not renew; the login link goes only to the terminal, and the browser launcher gets a 0600 page file, never the code.
 - [ ] No `/api/v1` route or SSE event returns a token or client secret (no-leak test); the server's service writes no local file.
 
 ---

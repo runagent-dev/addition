@@ -39,6 +39,8 @@ const home = { ...work, alias: "home", identity: "me@home.example", default: fal
 
 let accounts: object[];
 let unauthenticated: boolean;
+let failing: boolean;
+let requests: { path: string; background: boolean }[];
 let container: HTMLDivElement;
 let root: Root;
 
@@ -49,11 +51,16 @@ function respond(status: number, body: unknown) {
 beforeEach(() => {
   accounts = [work];
   unauthenticated = false;
+  failing = false;
+  requests = [];
   FakeEventSource.last = undefined;
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
     "fetch",
-    vi.fn((path: string) => {
+    vi.fn((path: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      requests.push({ path, background: headers.get("X-Addition-Background") === "1" });
+      if (failing) return respond(500, { error: { code: "vault", message: "the vault database is corrupt" } });
       if (unauthenticated) return respond(401, { error: { code: "unauthenticated", message: "no session" } });
       if (path === "/api/v1/doctor") return respond(200, doctor);
       if (path === "/api/v1/accounts") return respond(200, accounts);
@@ -112,4 +119,44 @@ test("without a session it says how to get one, and stops listening when the ses
   await settle();
   expect(container.textContent).toContain("addition ui");
   expect(FakeEventSource.last?.closed).toBe(true);
+});
+
+test("the first ready event refreshes in the background, and so does every change", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  expect(requests.every((r) => !r.background)).toBe(true);
+  const before = requests.length;
+
+  await act(async () => FakeEventSource.last?.emit("ready"));
+  await settle();
+  await act(async () => FakeEventSource.last?.emit("change", '{"topic":"vault"}'));
+  await settle();
+
+  const refreshes = requests.slice(before);
+  expect(refreshes.length).toBe(4);
+  expect(refreshes.every((r) => r.background)).toBe(true);
+});
+
+test("a lost stream whose session is gone shows that the session ended", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  await act(async () => FakeEventSource.last?.emit("ready"));
+  await settle();
+
+  unauthenticated = true;
+  await act(async () => FakeEventSource.last?.emit("error"));
+  await settle();
+
+  expect(container.textContent).toContain("Your session ended");
+  expect(container.textContent).not.toContain("Reconnecting");
+  expect(FakeEventSource.last?.closed).toBe(true);
+});
+
+test("a failed first load shows the error", async () => {
+  failing = true;
+  await act(async () => root.render(<App />));
+  await settle();
+
+  expect(container.textContent).toContain("the vault database is corrupt");
+  expect(container.textContent).not.toContain("Loading");
 });

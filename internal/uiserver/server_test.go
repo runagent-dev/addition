@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -54,6 +55,14 @@ func TestStateChangingRequestsNeedAnAllowedOrigin(t *testing.T) {
 		wantAPIError(t, b.do(method, "/api/v1/session"), http.StatusForbidden, "origin-not-allowed")
 		wantAPIError(t, b.do(method, "/api/v1/session", "Origin", "http://evil.example"), http.StatusForbidden, "origin-not-allowed")
 		wantAPIError(t, b.do(method, "/api/v1/session", "Origin", "null"), http.StatusForbidden, "origin-not-allowed")
+		for _, origin := range []string{
+			strings.Replace(srv.URL, "http://", "https://", 1),    // https only for --allow-host names
+			srv.URL[:strings.LastIndex(srv.URL, ":")] + ":1",      // another port on the same host
+			strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), // another name than the page's
+			srv.URL + "/path",
+		} {
+			wantAPIError(t, b.do(method, "/api/v1/session", "Origin", origin), http.StatusForbidden, "origin-not-allowed")
+		}
 		if resp := b.get("/api/v1/accounts"); resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s: a refused request ended the session (status %d)", method, resp.StatusCode)
 		}
@@ -65,6 +74,22 @@ func TestStateChangingRequestsNeedAnAllowedOrigin(t *testing.T) {
 		t.Fatalf("logout from the page's own origin: status %d, want 204", resp.StatusCode)
 	}
 	wantAPIError(t, b.get("/api/v1/accounts"), http.StatusUnauthorized, "unauthenticated")
+}
+
+func TestAnAllowedNameMayComeThroughAnHTTPSProxy(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(func(c *uiserver.Config) { c.AllowHosts = []string{"box.tailnet.ts.net"} }), false)
+	for _, origin := range []string{"https://box.tailnet.ts.net", "https://box.tailnet.ts.net:8443"} {
+		b := newBrowser(t, srv)
+		b.login(f.code())
+		if resp := b.do(http.MethodDelete, "/api/v1/session", "Host", "box.tailnet.ts.net", "Origin", origin); resp.StatusCode != http.StatusNoContent {
+			t.Errorf("Origin %s: status %d, want 204", origin, resp.StatusCode)
+		}
+	}
+	b := newBrowser(t, srv)
+	b.login(f.code())
+	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Host", "box.tailnet.ts.net", "Origin", "https://other.tailnet.ts.net"),
+		http.StatusForbidden, "origin-not-allowed")
 }
 
 func TestSendsNoCORSHeaders(t *testing.T) {
@@ -157,9 +182,70 @@ func TestTheCookieIsSecureOverHTTPS(t *testing.T) {
 
 	plain := f.serve(f.config(), false)
 	resp = newBrowser(t, plain).get("/login?code="+f.code(), "X-Forwarded-Proto", "https")
-	if cookies := resp.Cookies(); len(cookies) != 1 || !cookies[0].Secure {
-		t.Errorf("cookies behind an HTTPS proxy = %+v, want one Secure cookie", cookies)
+	if cookies := resp.Cookies(); len(cookies) != 1 || cookies[0].Secure {
+		t.Errorf("cookies over plain HTTP claiming a proxy = %+v, want one cookie that is not Secure", cookies)
 	}
+}
+
+func TestEachLaunchNamesItsOwnCookie(t *testing.T) {
+	f := newFixture(t)
+	first := newBrowser(t, f.serve(f.config(), false)).get("/login?code=" + f.code()).Cookies()
+	other, err := uiserver.NewServer(f.config(), []byte("another launch's secret, 32 byte"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(other)
+	t.Cleanup(srv.Close)
+	code, _ := uiserver.MintCode([]byte("another launch's secret, 32 byte"), f.clock.Now(), 5*time.Minute)
+	second := newBrowser(t, srv).get("/login?code=" + code).Cookies()
+	if len(first) != 1 || len(second) != 1 || first[0].Name == second[0].Name || !strings.HasPrefix(first[0].Name, "addition_session_") {
+		t.Errorf("cookies %+v and %+v, want one addition_session_<instance> cookie each, named apart", first, second)
+	}
+}
+
+func TestBackgroundRefreshesDoNotKeepASessionAlive(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(), false)
+	b := newBrowser(t, srv)
+	b.login(f.code())
+	for range 2 {
+		f.clock.Advance(14 * time.Minute)
+		if resp := b.get("/api/v1/accounts", "X-Addition-Background", "1"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("a background refresh within the timeout: status %d, want 200", resp.StatusCode)
+		}
+	}
+	f.clock.Advance(3 * time.Minute)
+	wantAPIError(t, b.get("/api/v1/doctor", "X-Addition-Background", "1"), http.StatusUnauthorized, "session-expired")
+
+	b = newBrowser(t, srv)
+	b.login(f.code())
+	f.clock.Advance(20 * time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/events", nil)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev, _ := nextEvent(t, readEvents(t, resp)); ev.name != "ready" {
+		t.Fatalf("first event = %+v, want ready", ev)
+	}
+	cancel()
+	_ = resp.Body.Close()
+	f.clock.Advance(11 * time.Minute)
+	wantAPIError(t, b.get("/api/v1/accounts"), http.StatusUnauthorized, "session-expired")
+}
+
+func TestTheInstanceRouteNamesOnlyTheLaunch(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(), false)
+	resp := newBrowser(t, srv).get("/api/v1/instance")
+	body := readBody(t, resp)
+	var got map[string]string
+	if err := json.Unmarshal([]byte(body), &got); err != nil || resp.StatusCode != http.StatusOK || len(got) != 1 || len(got["instance"]) < 16 {
+		t.Fatalf("instance: status %d, body %q; want only an instance id", resp.StatusCode, body)
+	}
+	assertNoSecret(t, "the instance route", body)
+	wantAPIError(t, newBrowser(t, srv).get("/api/v1/instance", "Host", "evil.example"), http.StatusForbidden, "host-not-allowed")
 }
 
 func TestTheAPINeedsASession(t *testing.T) {

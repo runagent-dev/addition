@@ -43,8 +43,11 @@ export class APIError extends Error {
   }
 }
 
-async function getJSON<T>(path: string): Promise<T> {
-  const response = await fetch(path, { headers: { Accept: "application/json" }, credentials: "same-origin" });
+// A background request (a refresh the server's events asked for) does not count as the person being active.
+async function getJSON<T>(path: string, background: boolean): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (background) headers["X-Addition-Background"] = "1";
+  const response = await fetch(path, { headers, credentials: "same-origin" });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const error = body?.error ?? {};
@@ -53,6 +56,6 @@ async function getJSON<T>(path: string): Promise<T> {
   return body as T;
 }
 
-export const getDoctor = () => getJSON<DoctorReport>("/api/v1/doctor");
-export const getAccounts = () => getJSON<Account[]>("/api/v1/accounts");
+export const getDoctor = (background = false) => getJSON<DoctorReport>("/api/v1/doctor", background);
+export const getAccounts = (background = false) => getJSON<Account[]>("/api/v1/accounts", background);
 export const eventsURL = "/api/v1/events";
