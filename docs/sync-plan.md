@@ -503,6 +503,76 @@ configured.
   and the queue waits for the next try.
 - `addition sync watch` keeps a device current for anyone who wants a background process. Optional.
 
+### 5.8 What S1b pins
+
+Details §5.1–§5.7 leave open, fixed by S1b (`internal/syncrypto`, `internal/membership`, `internal/mailbox`,
+`internal/syncengine`); `shared/test-fixtures/sync_crypto.yaml` pins the byte formats with a vector made
+independently of the Go code.
+
+- **Envelope:** an ephemeral X25519 key; `HKDF-SHA256(ikm = shared secret, salt = ephemeral public || recipient
+  public, info = "addition-sync-envelope/v1" NUL context)` gives 44 bytes, a 32-byte AES-256-GCM key and a 12-byte
+  nonce; the envelope is `ephemeral public || ciphertext || tag`, no AAD. The context is the epoch's binding (the hash of
+  the change the epoch starts after, NUL, the decimal epoch), NUL, the recipient's id (`recovery` for the recovery key).
+- **Group key:** 32 random bytes per epoch. Its commitment is `hex(HMAC-SHA256(GK, "addition-sync-gk/v1" NUL binding))`.
+  The previous epoch's key is sealed under the new one in the vault wire format with AAD `"addition-sync-previous/v1"
+  NUL binding`. Envelopes live inside the signed change: an epoch start (create, remove, takeover) carries one per
+  confirmed member and the recovery key; a confirm carries the new member's for the current epoch. A key that opens but
+  misses its commitment is refused, and the device reads nothing under it.
+- **Recovery key:** 32 bytes, written as unpadded base32 in groups of four (13 groups); its X25519 key and Ed25519 seed
+  are `HKDF-SHA256(ikm = key, no salt, info = "addition-sync-recovery-x25519/v1" / "…-ed25519/v1")`. The kit shown once
+  is the key, the group id and the mailbox path. It is never stored.
+- **Signatures:** Ed25519 over a domain string, NUL, the message: `addition-sync-change/v1`, `-header/v1`, `-op/v1`,
+  `-accept/v1`, `-join/v1`, `-former/v1`. Every encoding that is signed or hashed is Go's compact JSON of a fixed struct,
+  and a change is accepted only if it encodes back to the same bytes.
+- **Changes:** each states the whole membership after it (members with keys and status, the primary, the epoch, the
+  takeover number, the mailbox label, the recovery public keys, and every removed device with its cutoff) and is checked
+  against its parent alone. Hash: `sha256("addition-sync-change/v1" NUL bytes)`; the create's hash is the group id. A
+  remove and a takeover also carry `seen`, the signer's last accepted op of every device, which the exposure rule reads.
+  A device keeps every valid change it saw, so a fork stays proven after the mailbox forgets it.
+- **Who signs:** a change on a parent is valid only from that parent's primary (a confirmed member), or, for a takeover,
+  the recovery key. **A former primary's change on top of its own handover is void and halts nothing**; two valid
+  changes on one parent (a handover among them or not) halt membership. A takeover's number must exceed its parent's;
+  the taking device must not be a removed id (a removed device takes over or rejoins under a new id).
+- **Ops:** the core header is `{v, group, device, seq, prev, epoch, mseq, mhash, body_hash}`; the body (the §5.2a body,
+  unchanged) is sealed with the epoch's key in the vault wire format with AAD `"addition-sync-op/v1" NUL header with
+  body_hash ""`; `body_hash = hex(sha256(sealed text))`; the op's hash is `sha256("addition-sync-header/v1" NUL header)`.
+  The blob is `{t:"op", header:{header, sig}, gossip:[{header, sig}], sig, body}`: the header signature is over the
+  header alone, the op signature over header and gossip. Gossip holds each other device's newest accepted header.
+- **Mailbox blobs:** every blob is one JSON object whose `t` is `change`, `op`, `join` or `accept`, stored as
+  `<folder>/<group id>/<sha256 of the blob>`, written to a temporary file, synced and renamed. The folder backend lists
+  every name (its cursor is empty); a network mailbox (S1d) adds a real cursor. A blob whose content does not match its
+  name is refused. Blobs are at most 1 MiB.
+- **Accepting an op:** in its device's seq order, only after the op before it (by `prev`); its `mhash` must be a change
+  on the line (an unknown one waits; one a takeover voided is refused) with the same `mseq` and `epoch`, where the device
+  is confirmed; then the vault validates and merges it with its header in one transaction. A removed device's ops count
+  only up to its cutoff and only on the chain ending at the pinned hash; a proof of equivocation refuses its device's ops
+  from the divergence on, except at or below a cutoff, where the pinned chain decides. Ops applied before a cutoff or
+  proof arrived are dropped from the log and the state rebuilt; a device never drops its own.
+- **Exposure:** an op (any device's, this one's included) sealed under an epoch a removed device held, past the removing
+  change's `seen` for its author, puts its record on `sync status`'s exposed list.
+- **Queue:** an own op is sealed once, at the first push after it is written, under the newest epoch the push reads,
+  and kept sealed under the master key with its blob name until the mailbox acknowledges it; retries send those bytes.
+- **Pairing:** the invite code is unpadded base32 in groups of four of `1 || group id || head hash || 16-byte secret ||
+  location` (empty for a folder); from the secret come the invite id (`HKDF … "addition-sync-invite-id/v1"`, 16 bytes) and
+  the MAC key (`"…-invite-mac/v1"`). The join request (group, invite id, device, keys, former id) carries an HMAC under
+  that key, the device's signature, and, for a rejoin, the former key's. The primary lists a request only for a live
+  invite of its own not yet used by another device; enrolling marks the invite used. The words are six words from a
+  256-word list, from `sha256("addition-sync-words/v1" NUL length-prefixed group id, enroll hash, the device's X25519
+  and Ed25519 keys)`. `join` and `approve` wait up to the invite's 15 minutes and can be run again to continue.
+- **Rejoining:** a device the group removed rotates to a new id and keys before its join request; the vault keeps its
+  former ids as its own (their home refresh tokens stay its), and once confirmed it re-publishes, unchanged, every op of a
+  former id past that id's cutoff.
+- **Homes:** a credential whose rotating refresh token another device keeps stores that device in
+  `credentials.refresh_home`; a call that would need to refresh it fails with `refresh-owned-elsewhere` (exit 3).
+  `sync home <app>:<alias>` is a fresh consent on this device. Revoking the old home's token where the provider revokes
+  per token is left to S1c's walk-through.
+- **Conflicts:** `sync pick <app>:<alias> <record>` tombstones every other claimant; `sync pick <root> <record>` makes
+  every other client line adopt the kept client's exact id and secret. Both are human-only.
+- **When:** reads (`call`, tools, `accounts`, `connect`) push queued ops and pull when the last pull is over
+  5 minutes old, and pull once on an unknown alias; `doctor` stays read-only and reports the local copy; commands that may write push after they finish and say on stderr
+  when changes stay unpushed. Every mailbox wait is bounded by 2 seconds. `sync status` warns about a device unheard
+  from for 7 days.
+
 ## 6. S2 — the broker
 
 For machines that should hold no credentials at all: CI, throwaway servers, shared boxes.
