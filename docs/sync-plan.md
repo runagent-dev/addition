@@ -23,7 +23,7 @@ Every rule below exists to make these moments true. If a rule breaks one, the ru
 2. **Turn on sync, once.** `addition sync init --mailbox <where>`: a folder your machines share (Syncthing, Dropbox),
    your bucket, `addition mailbox serve` on one of your machines, or ours. You get a recovery key to keep somewhere
    safe (a recovery kit: the key, the group id and the mailbox location). It is the only secret you ever write down.
-3. **Add a server in under a minute.** On the laptop, `addition sync invite` prints a code. On the server,
+3. **Add a server in under a minute.** On the laptop (the primary, see 9), `addition sync invite` prints a code. On the server,
    `addition sync join <code>` (for a bucket it also asks for that server's bucket credentials; for a folder, the
    folder must already be shared to it, and it asks where). Back on the laptop, `addition sync approve`. Both screens
    show the same few words; you confirm on both. Done: the server
@@ -44,9 +44,13 @@ Every rule below exists to make these moments true. If a rule breaks one, the ru
    a provider token.
 8. **A machine is lost or compromised.** `addition sync remove <it>` cuts it off from everything new and walks you
    through revoking or rotating what it could have read, provider by provider.
-9. **Hosted or not is a URL.** Moving the mailbox between a folder, your server and ours is one `sync move` plus one
-   `sync follow` per device. Nobody running a mailbox can read a token.
-10. **Agents see none of this.** They run the same commands as before. They cannot invite, approve, export, import or
+9. **One primary device at a time.** The first device is the **primary**: only it invites, approves and removes
+   devices or moves the mailbox. Every device reads and writes accounts and tokens alike. `addition sync primary
+   <device>` on the primary hands the role over; if the primary is lost, or closed for good, `addition sync primary
+   --take` on any device with the recovery kit takes it, and the old primary is removed.
+10. **Hosted or not is a URL.** Moving the mailbox between a folder, your server and ours is one `sync move` on the
+   primary plus one `sync follow` per device. Nobody running a mailbox can read a token.
+11. **Agents see none of this.** They run the same commands as before. They cannot invite, approve, export, import or
     remove devices; those need a person at a terminal.
 
 What we do not promise: a machine that already read a token cannot be made to forget it (8 is about rotation, not
@@ -60,7 +64,7 @@ deliberately runs it in a mode where it can: the broker (S2), on a host the user
 | Layer | What it is | Trust |
 |---|---|---|
 | **S0 Export / import** | `addition vault export` writes a passphrase-sealed bundle; `addition vault import` reads it. | None. You carry the file. |
-| **S1 Encrypted sync** | Every device keeps a full vault. Changes travel as sealed, signed operations through a *mailbox* that cannot read them. | The mailbox learns no secret and no account. A new device needs approval from an existing one or the recovery key. |
+| **S1 Encrypted sync** | Every device keeps a full vault. Changes travel as sealed, signed operations through a *mailbox* that cannot read them. | The mailbox learns no secret and no account. A new device needs approval from the primary device. |
 | **S2 Broker** | `addition serve` on an always-on machine. Thin clients `addition remote login` and their calls run on the broker. Tokens never reach the client. | The broker can decrypt. It is yours, or ours only under H2. |
 
 Hosted pieces come last and stay optional:
@@ -80,11 +84,12 @@ that point, and it can be a folder, a bucket, one of your servers or H1.
 | 2 | S0 ships first, before U0. |
 | 3 | A mailbox never sees a token, client secret, alias, identity, provider name or scope. It does see the signed membership chain (device public keys) and blob metadata (§5.6). |
 | 4 | One vault format and one protocol for self-hosted and hosted. Moving between them is enrolling and removing devices, or moving blobs. |
-| 5 | Export, import, sync init, invite, approve, join, recovery, device removal, fork resolution, mailbox moves and broker pairing are human-only: a terminal on stdin, as `docs/ui-plan.md` §5; on H2, a fresh passkey check in the account session. Like that gate, this stops mistakes and prompt injection, not an agent running as the same OS user that allocates a pty: such an agent can already read the data dir and keychain. Real isolation is OS-level separation. |
+| 5 | Export, import, sync init, invite, approve, join, recovery, device removal, primary handover and takeover, mailbox moves and broker pairing are human-only: a terminal on stdin, as `docs/ui-plan.md` §5; on H2, a fresh passkey check in the account session. Like that gate, this stops mistakes and prompt injection, not an agent running as the same OS user that allocates a pty: such an agent can already read the data dir and keychain. Real isolation is OS-level separation. |
 | 6 | A credential whose refresh token rotates never leaves the device that connected it, by export or by sync. Other machines use it through a broker (§5.5). |
 | 7 | The call log and audit log stay on the device that wrote them. |
 | 8 | Removing a device rotates the group key and lists everything that device could have read, with how to revoke or rotate each. Removal alone does not take back what a device already read. |
 | 9 | The first release with sync contains at least S1a–S1c, so sync never ships without removal. |
+| 10 | One **primary** device at a time is the only one that changes membership (invite, approve, remove, epochs, mailbox moves). The recovery key can only take the primary role over. Data (accounts, tokens, clients) is written by every device. This keeps membership a single line, never a fork to merge. |
 
 ## 4. S0 — export and import
 
@@ -148,42 +153,37 @@ S0 is also the answer to "an API key shown once": keep an export somewhere safe,
   invariant 2 do not change.
 - **Recovery key:** 256 bits, shown once at `sync init`. It derives an X25519 key and an Ed25519 key, and the chain
   lists it as a permanent member that can never be removed (§5.3).
-- **Membership chain:** an append-only chain of signed changes (create, enroll, confirm, remove, new epoch, move,
-  merge). Each names the hash and version of its parent and states the members, their public keys and status
-  (`pending` or `confirmed`), the current epoch and the mailbox location.
-  - A change is valid only if signed by a **confirmed** member of its parent version, or by the recovery key. A
-    pending member has no authority at all.
-  - A device refuses a change it already has or one that is an ancestor of its head (rollback or replay). A valid
-    change that is not on its branch, whatever its version, is a fork, not something to discard.
-  - Two valid changes with the same parent are a **fork**: sync stops, `sync status` shows both heads, and a human
-    runs `addition sync resolve <head>`. That publishes a merge naming both heads, signed by a device that is a
-    confirmed member at **both** heads, or by the recovery key (so a merge is always possible). A device removed on
-    either branch cannot sign one. **Removal wins:** the merge's members are the kept head's, minus every device
-    removed on either branch, minus every device enrolled or confirmed on the discarded branch, and minus every device
-    enrolled since the fork point whose chain of enrollers (who enrolled it, who enrolled them, and so on, back to the
-    fork point) includes a device removed on either branch, so a removed device cannot leave a second or third key
-    behind. Devices enrolled before the fork point are unaffected. Dropped devices must be invited again. The merge
-    starts a new epoch, sealed only to the resulting members, whose change carries the GKs of both parents' epochs,
-    so later devices can read writes from both branches. `resolve` copies every blob of both branches (chain,
-    envelopes, ops) and the merge to every mailbox it can reach and names any it cannot; running `resolve` again on a
-    member that can reach those copies the same merge there (cross-mailbox copying arrives with S1d).
-  - **Automatic discard:** when one branch's signers after the fork point are all devices removed on the other
-    branch, or devices enrolled since the fork through them, and the other branch removes none of its signers, the
-    first branch is discarded with no halt. So a removed device that can still write to the mailbox cannot stop sync
-    by publishing forks from an old parent, alone or through a key it enrolled. When both branches remove each other's
-    signers (two devices removing each other at once), nothing is discarded: it is a normal fork, and only the
-    recovery key or a device that is a member on both sides can merge it.
+- **Membership chain:** an append-only chain of signed changes (create, enroll, accept, confirm, remove, new epoch,
+  move, handover, takeover). Each names the hash and version of its parent and states the members, their public keys
+  and status (`pending` or `confirmed`), the **primary**, the current epoch and the mailbox location.
+  - **Who may sign:** a change is valid only if signed by the primary of its parent version, except two kinds: an
+    *accept*, signed by the pending device itself (§5.3), and a *takeover*, signed by the recovery key. No other
+    device, and no removed device, can sign anything valid, so membership is one line.
+  - **Rollback:** a device refuses a change it already has or one that is an ancestor of its head.
+  - **Handover:** `addition sync primary <device>` on the primary publishes a handover naming a confirmed member. From
+    that change on, only the new primary signs.
+  - **Takeover:** `addition sync primary --take` on a confirmed device, with the recovery kit, publishes a takeover
+    signed by the recovery key: the device becomes primary, the old primary is removed (§5.4), and a new epoch
+    starts, sealed to the members at the takeover's parent minus the old primary. It attaches to the newest head the
+    device has, and **a takeover always wins**: any change the old primary signed on the same parent, or after it on
+    a branch the takeover does not contain, is void, devices it enrolled there are dropped, and their ops are refused.
+    No human merge is ever needed.
+  - **A misbehaving primary:** two different changes signed by the primary on the same parent are proof it is
+    compromised. Every device stops accepting membership changes and `sync status` tells the human to run a takeover
+    from a device they trust.
+  - Removed devices can still write blobs into a folder or bucket mailbox, but nothing they sign is valid, so they
+    cannot disturb membership.
 - **Key envelopes:** for each epoch, GK sealed to each confirmed member's X25519 key and to the recovery key
   (HPKE-style: X25519, HKDF-SHA256, AES-256-GCM). The change that starts an epoch carries a commitment to GK (a keyed
   hash) and the previous epoch's GK sealed under the new one, so the current GK opens every earlier epoch. An envelope
-  is signed by a confirmed member of the version it belongs to, and a device accepts a GK only if it matches the
+  is signed by the primary of the version it belongs to (or the recovery key, for a takeover), and a device accepts a GK only if it matches the
   commitment, so a mailbox cannot slip in a key of its own.
 - **Ops:** each device appends its own operations. An op has a **signed clear header** (group id, device id, device
   seq, hash of its previous op, epoch, the membership version and hash its sender was on, and the sender's latest seq
   **and that op's hash** for every device) and a **sealed body** (record id, kind, fields), sealed with GK (AAD: the header) and signed with
   the header. The header names no account or provider. Because the membership hash is in the clear, a device sees at
-  once when an op comes from a branch it does not know, even across epochs it cannot open, so a fork shown to only
-  some devices surfaces as soon as one op crosses.
+  once when an op comes from a membership state it does not have (a newer one it should fetch, or one a takeover
+  voided), even across epochs it cannot open.
 - **Equivocation:** two different ops signed by one device at the same seq are proof it is misbehaving. Every op
   gossips the latest op hash per device, so a device that sees, in a signed header from any member, a hash for some
   device and seq that differs from the one it holds stops applying that device's ops past the divergence at once,
@@ -192,7 +192,7 @@ S0 is also the answer to "an API key shown once": keep an export somewhere safe,
 - **Queue:** a device's own new ops wait in a local queue sealed under its master key. They are sealed with GK only
   at upload, right after reading the chain, so they use the newest epoch the device knows.
 - **State is derived from the log.** Local rows are a cache built by applying accepted ops in order. When a removal
-  or a merge changes which ops count, the affected records are rebuilt without the refused ops, so a write accepted
+  or a takeover changes which ops count, the affected records are rebuilt without the refused ops, so a write accepted
   before a cutoff was known is undone everywhere once the cutoff is.
 
 ### 5.2 What syncs, and what S1a changes in the vault
@@ -224,10 +224,12 @@ Vault changes in S1a, before anything syncs:
 
 ```bash
 addition sync init --mailbox <where>       # first device: creates the group, uploads its state, prints the recovery key once
-addition sync invite                       # existing device: prints a one-time invite code (valid 15 minutes)
+addition sync invite                       # primary: prints a one-time invite code (valid 15 minutes)
 addition sync join <invite-code>           # new device: sends a join request, then shows words to compare
-addition sync approve                      # existing device: shows pending joins and the words; you confirm
-addition sync join --recovery             # every device lost: type the recovery kit
+addition sync approve                      # primary: shows pending joins and the words; you confirm
+addition sync primary <device>             # primary: hand the role over
+addition sync primary --take               # any confirmed device, with the recovery kit: take the role
+addition sync join --recovery              # every device lost: type the recovery kit
 ```
 
 - **Reaching the mailbox comes first.** A folder must already be shared to the new device, which may see it at another
@@ -242,21 +244,22 @@ addition sync join --recovery             # every device lost: type the recovery
   expires, the token lets the new device post its one join request and its one acceptance, and read the chain and
   its own envelope. The mailbox
   can check the token but cannot forge the MAC.
-- **Approval** in order: the approver checks the request's MAC and publishes an *enroll* change (the device is
+- **Approval** happens on the primary, in order: it checks the request's MAC and publishes an *enroll* change (the device is
   `pending`: no authority, no envelope from anyone, even across a new epoch). Both screens then show words derived
   from the new device's keys, the group id and the hash of that enroll change. A mailbox that swaps keys, shows
   another group, or substitutes a competing enrollment is caught here. The human confirms on the **new device
-  first**; it posts a signed acceptance of that enroll change. Then the human confirms on the approver, which
+  first**; it posts a signed *accept* of that enroll change. Then the human confirms on the primary, which
   requires that acceptance and only then publishes a *confirm* change and the new device's envelope. So no key is
-  sealed to a device until both sides have confirmed. A mismatch on either side cancels, and the approver removes the
-  pending device.
+  sealed to a device until both sides have confirmed. A mismatch on either side cancels, and the primary removes the
+  pending device. If the primary is closed when you want to add a device, hand the role over first, or take it with
+  the recovery kit.
 - **Recovery** is for when no enrolled device is left. The recovery kit printed at `sync init` holds the key and the
   group id, plus the mailbox location as a hint; `join --recovery --mailbox <where>` overrides it after a move (and
   `sync move` reminds you to update the location you keep with the kit; the old mailbox also keeps the signed move
   change for as long as it exists). With the group id, `join --recovery` knows which group to ask for; a network mailbox accepts requests
-  signed by that group's recovery key. It creates, signed by the recovery key, a new
-  epoch whose only members are the new device and the recovery key; every other device is removed and must be
-  invited again. That way a mailbox that shows the recovering device an old chain (one that still lists a removed
+  signed by that group's recovery key. It is a takeover (signed by the recovery key) that makes the
+  new device primary and starts a new epoch whose only members are the new device and the recovery key; every other
+  device is removed and must be invited again. That way a mailbox that shows the recovering device an old chain (one that still lists a removed
   device) gains nothing: nothing new is ever sealed to anyone else. **Limit:** with no device left there is no trusted
   record of the latest state, so a mailbox can hand the recovering device an older (valid) history and it cannot
   tell. `sync status` shows the newest time it saw, for the human to judge. If both the recovery key and every device
@@ -264,7 +267,7 @@ addition sync join --recovery             # every device lost: type the recovery
 
 ### 5.4 Removal
 
-`addition sync remove <device>` publishes a remove change and a new epoch: a fresh GK, sealed to the remaining
+`addition sync remove <device>`, on the primary, publishes a remove change and a new epoch: a fresh GK, sealed to the remaining
 confirmed members and the recovery key. The change records the removed device's last accepted seq and that op's hash.
 Each op names the hash of the one before it, so that hash pins the device's whole history: its ops are accepted only
 if they lie on the chain ending at the pinned hash, and everything past it is refused. A device that had already
@@ -298,7 +301,8 @@ old epoch shows up.
 device keeps sealing new writes under the old epoch. Any device that is current sees such a write at once (its clear
 header names the old epoch and membership) and lists it as exposed; the stale device itself stops only when a newer
 chain reaches it, which the mailbox can delay. So removal for a compromise always comes with the list above, and
-`sync remove` tells the user to run `addition sync` on every remaining device before connecting anything new.
+`sync remove` tells the user to run `addition sync` on every remaining device before connecting anything new. To
+remove the primary itself, hand the role over first, or take it over (which removes the old primary).
 
 ### 5.5 Merge order and rotating refresh tokens
 
@@ -319,7 +323,7 @@ chain reaches it, which the mailbox can delay. So removal for a compromise alway
 
 All mailboxes implement one interface: put an immutable blob, list blobs after a cursor, get a blob. Blobs are named
 by content hash and never replaced, so a folder copied by Syncthing or git works: concurrent writers produce distinct
-blobs, and the membership chain turns concurrent membership changes into a visible fork.
+blobs, and only the primary writes membership changes.
 
 | Mailbox | Access |
 |---|---|
@@ -337,22 +341,20 @@ numbers make a reordered or replayed op, or a hole in a chain, detectable, and e
 every device's latest seq. What cannot be detected from inside: a mailbox that hides everything new from a device looks
 like nobody wrote. `sync status` shows, per device, when it was last heard from, and warns past a threshold.
 
-**Moving mailbox:** `addition sync move <new>` first registers the group at the destination (the setup code of a
-`mailbox serve`, or signing in to H1), then copies every blob (the chain, envelopes and ops; they are immutable and
-content-addressed) to it, then appends a *move* change there and on the old one. Other devices never
+**Moving mailbox:** `addition sync move <new>`, on the primary, first registers the group at the destination (the
+setup code of a `mailbox serve`, or signing in to H1), then copies every blob (the chain, envelopes and ops; they are
+immutable and content-addressed) to it, then appends a *move* change there and on the old one. Other devices never
 follow on their own: `sync status` reports the move, and a human runs `addition sync follow` on each device, adding
 that device's own credentials for the new mailbox if it needs them. `follow` pulls from the old mailbox one last time
-and copies any blob the new one lacks. `follow` holds the device's sync lock, and a device that has followed never
-writes to the old mailbox again, so every op on the old mailbox was written by a device before its own `follow`,
-which copies it. `follow` also publishes a signed *followed* marker to both mailboxes, which is what `sync devices`
-counts. While a move is incomplete:
+and copies any blob the new one lacks; it holds the device's sync lock, and a device that has followed never writes to
+the old mailbox again, so every op there was written before its writer's own `follow`, which copies it. `follow` also
+publishes a signed *followed* marker to both mailboxes, which `sync devices` counts.
 
-- devices that have followed keep **reading** the old mailbox (writing nothing there but membership changes), so a
-  removal or merge published only on the old one still reaches them;
-- membership changes other than removal and merge are refused;
-- a removal or merge is written to every mailbox the device can reach, and devices that have not followed keep
-  reading the old one, so every device learns of it from at least one side. Keep the old mailbox up until
-`sync devices` shows every device has followed; it may hold your only copy of something until then.
+While a move is incomplete, the primary writes every membership change (a removal above all) to **both** mailboxes,
+which it can reach because it started the move, and devices that have followed keep reading the old one. A takeover
+during a move is written to every mailbox the device can reach, and `sync status` names any it could not. Keep the
+old mailbox up until `sync devices` shows every device has followed; it may hold your only copy of something until
+then.
 
 ### 5.7 When it syncs
 
@@ -425,7 +427,7 @@ Every mode uses the same vault and protocol, so a move is "enroll, sync, remove"
 | H1 → self-hosted | `sync move <your-url>` and `sync follow` on each device |
 | Local → your broker | `sync join` on the broker (or `vault import` there); `sync home` to the broker any rotating account it should serve; then `serve invite` / `remote login` the clients |
 | Local → H2 | in the H2 account page (fresh passkey check): paste an invite code from your laptop and compare words, or upload an export bundle; then pair clients from the page. H2 can join only a mailbox it can reach: `mailbox serve` on a public address, H1, or a bucket whose credentials you enter in the page. A folder mailbox moves first (`sync move`) |
-| H2 → local, H2 in your group | enroll a laptop and let it sync; reconnect on the laptop any rotating account whose home is H2; `sync remove` H2 and follow the §5.4 list; delete the H2 vault, which destroys its tenant keys and every client grant |
+| H2 → local, H2 in your group | if H2 is the primary, hand the role to a device you keep (or take it with the recovery kit); enroll a laptop and let it sync; reconnect on the laptop any rotating account whose home is H2; `sync remove` H2 and follow the §5.4 list; delete the H2 vault, which destroys its tenant keys and every client grant |
 | H2 → local, H2 not in a group | **Keep the tokens** (you trust what H2 held): export from the account page, `vault import` (with `--skip-existing` or `--replace` if the laptop still has some of those aliases; if the laptop's Google client differs from H2's, either `--replace` the whole Google root or keep the laptop's client and reconnect those accounts), reconnect the rotating accounts it skipped, delete the H2 vault. **Rotate everything** (you do not): `--clients-only` export from the account page and import it; on H2 revoke what it holds following the §5.4 list; delete the H2 vault; rotate each OAuth client secret in the provider's console and `client add` the new one locally; connect each OAuth account fresh; rotate each API token: where the provider allows several (GitHub), create a new one, connect it locally, then delete the old; where it allows one (ClickUp regenerates in place), regenerate and connect the new one at once |
 | Any → nothing | `vault export`; every S1 device already has a full copy |
 
@@ -453,9 +455,9 @@ earlier ones.
 |---|---|---|
 | S0 | Export / import | §4: `vault export` (`--only`, `--clients-only`), `vault import`, bundle fixture, human-only gate, `oauth2.refresh_token_rotates`, no-access-token refresh, guide topic |
 | S1a | Vault for sync | §5.2's vault changes (stable ids, client binding, `sync_conflicts`), device keys, local op log and state derived from it; no network |
-| S1b | Folder mailbox and pairing | mailbox interface, folder backend, membership chain (pending/accept/confirm, forks, `sync resolve`), epochs and the key chain, op headers and sealing, cutoffs and rebuilding state (recovery and merges remove devices), home devices and `sync home` for rotating accounts, equivocation, `sync conflicts` / `sync pick` for alias collisions, push after every local write, invite/join/approve, recovery key and recovery join, `sync`, `sync status`, `sync devices`; rotating refresh tokens kept out of every op |
+| S1b | Folder mailbox and pairing | mailbox interface, folder backend, membership chain with the primary (pending/accept/confirm, handover, takeover with its new epoch), epochs and the key chain, op headers and sealing, cutoffs and rebuilding state (recovery and takeovers remove devices), home devices and `sync home` for rotating accounts, equivocation, `sync conflicts` / `sync pick` for alias collisions, push after every local write, invite/join/approve, recovery key and recovery join, `sync`, `sync status`, `sync devices`; rotating refresh tokens kept out of every op |
 | S1c | Removal | `sync remove`, the §5.4 list and exposure rule, Slack classified. First release with sync (decision 9) |
-| S1d | Network mailboxes | `addition mailbox serve` (setup code, signatures, invite tokens), S3-compatible backend, `sync move` / `sync follow`, cross-mailbox `resolve` |
+| S1d | Network mailboxes | `addition mailbox serve` (setup code, signatures, invite tokens), S3-compatible backend, `sync move` / `sync follow` |
 | S1e | Automatic sync | push-and-pull before account reads, `sync watch` |
 | S2a | Broker | `addition serve`, `serve invite` (and `--unattended` for CI), `serve clients` (list, remove), the sealed channel, `remote login/logout`, forwarded `call` and tools, grants |
 | S2b | Connect through a broker | paste-back OAuth and token connections via the broker |
@@ -488,7 +490,8 @@ With the milestone that makes them true:
 - **S1a:** invariant "a stamped OAuth credential is refreshed only with the client that issued it".
 - **S1b:** invariants 4 and 14 note that a credential may also leave the vault sealed in a sync op; invariant "a
   mailbox receives signed ops whose bodies are sealed, signed membership changes that name only
-  devices, and key envelopes; nothing in it names an account, provider or alias".
+  devices, and key envelopes; nothing in it names an account, provider or alias"; invariant "only the primary
+  changes membership; the recovery key can only take the primary role over, and a takeover always wins".
 - **S2a:** invariant 12 applies on the broker; the security checklist gains the broker items (TLS, signed requests,
   grants).
 - **S2b:** invariant 14: besides an export bundle and a sync op, an API token may also travel, sealed over the paired
@@ -506,11 +509,12 @@ With the milestone that makes them true:
 - **Vault (S1a):** an old-client credential is not refreshed with the new client; an unstamped credential is stamped by
   its next successful refresh; two offline `gmail:work` creations end in one account and one
   reported conflict; state rebuilt from the log equals the incremental state.
-- **Sync:** two and three devices against a folder mailbox in `t.TempDir()`; offline edits; a merge that would keep a
-  device removed on the other branch (it stays removed); no envelope before both sides confirm; an honest op sealed
+- **Sync:** two and three devices against a folder mailbox in `t.TempDir()`; offline edits; a membership change
+  signed by a non-primary or a removed device refused; handover, then the old primary's signature refused; a takeover
+  racing the old primary's enrollment (the takeover wins, the enrollee is dropped and its ops refused); two changes
+  by the primary on one parent (membership halts until a takeover); no envelope before both sides confirm; an honest op sealed
   under the old epoch just after a removal (applied and listed as exposed); a mailbox that drops,
-  reorders or replays a blob; a forged or stale chain change; a pending member's signature refused; a fork and its
-  merge, including concurrent removals with no device in common; a swapped join request; an invite replayed after
+  reorders or replays a blob; a forged or stale chain change; a pending member's signature refused (except its accept); a swapped join request; an invite replayed after
   use; an op queued offline across a removal (sealed under the new epoch); an op from a removed device past its
   cutoff, and one already applied before the cutoff arrived (rebuilt away); an envelope that does not match its
   commitment; a new device reading pre-removal records through the key chain; recovery with every device gone and

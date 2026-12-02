@@ -516,6 +516,6 @@ plus `effect:` tags on tools (used from Phase 2, cheap to add now).
     audit" rule for the call log (invariant 11 changes with milestone U1).
 15. **Sync and hosting (2026-12-01):** `docs/sync-plan.md`. Layers S0 export/import → S1 end-to-end encrypted sync
     through a mailbox that can read nothing → S2 a broker on the user's own machine → hosted mailbox (H1) and
-    hosted broker (H2), opt-in and last. Export, import and pairing are human-only. A rotating refresh token never
+    hosted broker (H2), opt-in and last. Export, import and pairing are human-only, and one primary device at a time is the only one that changes membership. A rotating refresh token never
     leaves the device that connected it. This replaces "no hosted service ever" with "nothing hosted is required, and anything hosted
     that can read tokens is opt-in".
