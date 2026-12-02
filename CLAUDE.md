@@ -26,7 +26,7 @@ It is a tool, not a platform: no server of ours is required, no account with us 
 ## 2. Architecture principles (don't violate these)
 
 1. **Local first.** Everything works with no server of ours. Nothing contacts a server the user did not configure; no telemetry. A server we run holds no secret it can read and nothing naming the user's accounts, except the opt-in hosted broker (`docs/sync-plan.md` H2).
-2. **One static binary, one data dir.** Go, pure-Go SQLite, no cgo, no runtime. All state under `$ADDITION_HOME` (default XDG data dir) in one `addition.db`. The only exception is the master key: OS keychain, env, or an opted-in `master.key`.
+2. **One static binary, one data dir.** Go, pure-Go SQLite, no cgo, no runtime. All state under `$ADDITION_HOME` (default XDG data dir) in one `addition.db`. The only exception is the master key: OS keychain, env, or an opted-in `master.key`. A sync mailbox (`docs/sync-plan.md`) is an external destination the user chose, not state.
 3. **Agent-first output.** Tool commands print JSON on stdout. Errors print `{"error":{"code","message"}}` on stderr with a stable exit code. Never prompt unless stdin is a TTY.
 4. **Tokens never leave the vault in plaintext.** Not in stdout, stderr, logs, errors, `--debug`, files written by `-o`, or test snapshots, and not as a provider's echo of a token it was sent (the `addition call` echo guard). There is no command that prints a token; agents reach APIs through `addition call`.
 5. **Provider config is data (YAML), provider quirks are code (adapters).** Keep `if provider == "slack"` out of the core engine.
