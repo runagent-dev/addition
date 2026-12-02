@@ -369,7 +369,9 @@ func (s *Store) ReadCallLog(ctx context.Context, fn func(CallLogView) error) err
 	return fn(view)
 }
 
-// AllSecrets is every credential the vault holds: each account's access and refresh token and each OAuth client secret.
+// AllSecrets is every credential the vault holds anywhere: each account's access and refresh token, each OAuth
+// client secret, each refresh token parked on this device, and every token or secret in the op log (which
+// covers conflicts and replaced credentials) or kept aside by the upgrade.
 func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
 	var secrets []string
 	rows, err := o.q.QueryContext(ctx, `SELECT account_id, access_token_encrypted, coalesce(refresh_token_encrypted, '') FROM credentials`)
@@ -383,15 +385,17 @@ func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
 		if err := rows.Scan(&id, &access, &refresh); err != nil {
 			return nil, err
 		}
-		for at, blob := range map[slot]string{accessTokenSlot(id): access, refreshTokenSlot(id): refresh} {
-			if blob == "" {
-				continue
-			}
-			secret, err := o.open(at, blob)
+		secret, err := o.open(accessTokenSlot(id), access)
+		if err != nil {
+			return nil, err
+		}
+		secrets = append(secrets, secret)
+		if refresh != "" {
+			_, token, err := o.openRefresh(id, refresh)
 			if err != nil {
 				return nil, err
 			}
-			secrets = append(secrets, secret)
+			secrets = append(secrets, token)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -404,7 +408,15 @@ func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
 	for _, c := range clients {
 		secrets = append(secrets, c.ClientSecret)
 	}
-	return secrets, nil
+	parked, err := o.parkedRefreshTokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	logged, err := o.secretsInLog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(secrets, parked...), logged...), nil
 }
 
 // LastCallID is the id of the newest row, 0 for an empty log.

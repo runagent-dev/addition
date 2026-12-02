@@ -40,6 +40,8 @@ type Deps struct {
 	BeforeRemoveCommit func()
 	// AfterSiblingSelection runs in a revoking remove once the grant's siblings are chosen, before the revocation.
 	AfterSiblingSelection func()
+	// AfterRemoveSelection runs in `accounts remove` once the account to remove is chosen.
+	AfterRemoveSelection func()
 	// BeforeCallLog runs just before a call's started event is written.
 	BeforeCallLog func()
 	// Caller reports who is running the command, for the call log; nil records nobody.
@@ -122,7 +124,34 @@ func (s *Service) openVault(ctx context.Context) (*vault.Store, error) {
 	if err != nil {
 		return nil, vaultError(err)
 	}
+	if err := s.classifyRefreshTokens(ctx, st); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
 	return st, nil
+}
+
+// classifyRefreshTokens tells an upgraded vault, once, which refresh tokens may sync: those of providers
+// that do not rotate them. Only the catalog knows.
+func (s *Service) classifyRefreshTokens(ctx context.Context, st *vault.Store) error {
+	pending, err := st.RefreshClassificationPending(ctx)
+	if err != nil {
+		return vaultError(err)
+	}
+	if !pending {
+		return nil
+	}
+	c, err := s.loadCatalog()
+	if err != nil {
+		return err
+	}
+	// A failure leaves the mark for the next command to retry; the tokens stay home meanwhile, which is safe.
+	_ = st.ClassifyRefreshTokens(ctx, func(provider string) bool { return refreshPortable(c, provider) },
+		func(provider string) bool {
+			p, ok := c.Provider(provider)
+			return !ok || p.OAuth2 == nil || p.OAuth2.RefreshSupported
+		})
+	return nil
 }
 
 func (s *Service) userAgent() string { return "addition/" + s.d.Version }

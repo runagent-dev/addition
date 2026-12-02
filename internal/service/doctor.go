@@ -94,6 +94,9 @@ func (s *Service) Doctor(ctx context.Context, o DoctorOptions) (*DoctorReport, e
 		return finishDoctor(rep)
 	}
 	defer store.Close()
+	if err := s.classifyRefreshTokens(ctx, store); err != nil {
+		return nil, err
+	}
 	snap, err := store.Snapshot(ctx)
 	if err != nil {
 		return nil, vaultError(err)
@@ -104,11 +107,19 @@ func (s *Service) Doctor(ctx context.Context, o DoctorOptions) (*DoctorReport, e
 	for _, c := range snap.Clients {
 		clientIDs[c.Provider] = c.ClientID
 	}
-	accounts := session.accountChecks(snap, s.now())
+	accounts := session.accountChecks(ctx, snap, s.now())
 	rep.Checks = append(rep.Checks,
 		DoctorCheck{ID: "vault", Status: checkOK, Summary: fmt.Sprintf("the vault is initialised (schema %d)", vault.SchemaVersion)},
 		DoctorCheck{ID: "master-key", Status: checkOK, Summary: fmt.Sprintf("the master key unlocks the vault (recorded source: %s)", snap.KeySource)},
 	)
+	notes, err := store.UpgradeNotes(ctx)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	if len(notes) > 0 {
+		rep.Checks = append(rep.Checks, DoctorCheck{ID: "vault-upgrade", Status: checkWarn, actionable: true,
+			Summary: "the upgrade for sync had to drop values too large to sync: " + strings.Join(notes, "; ")})
+	}
 	rep.Checks = append(rep.Checks, session.clientChecks(clientIDs, snap)...)
 	rep.Checks = append(rep.Checks, accounts.checks...)
 	rep.Checks = append(rep.Checks, session.cloudSetupChecks(snap, clientIDs)...)
@@ -270,11 +281,11 @@ type checkedAccounts struct {
 	healthy []vault.Account
 }
 
-func (a *accountSession) accountChecks(snap vault.Snapshot, now time.Time) checkedAccounts {
+func (a *accountSession) accountChecks(ctx context.Context, snap vault.Snapshot, now time.Time) checkedAccounts {
 	out := checkedAccounts{all: snap.Accounts}
 	for _, acct := range snap.Accounts {
 		cred, found := snap.Credentials[acct.ID]
-		check := a.accountCheck(acct, cred, found)
+		check := a.accountCheck(ctx, acct, cred, found)
 		out.checks = append(out.checks, check)
 		if check.Code != checkOK {
 			continue
@@ -288,13 +299,17 @@ func (a *accountSession) accountChecks(snap vault.Snapshot, now time.Time) check
 }
 
 // accountCheck is the offline verdict of `accounts check` on one account, with the fix for what is wrong.
-func (a *accountSession) accountCheck(acct vault.Account, cred vault.Credential, found bool) DoctorCheck {
+func (a *accountSession) accountCheck(ctx context.Context, acct vault.Account, cred vault.Credential, found bool) DoctorCheck {
 	kind := credentialKind(cred, found)
 	check := DoctorCheck{ID: "account:" + acct.Provider + ":" + acct.Alias, Status: checkFail, Fix: reconnectCommand(a.provider(acct.Provider), acct, kind)}
-	status := a.statusOf(acct)
+	status := a.statusOf(ctx, acct, cred, found)
 	if status == statusLegacy {
 		check.Code, check.Summary = codeLegacy, legacyAccountError(a.catalog, acct).Message
 		check.Fix = fmt.Sprintf("addition accounts remove %s:%s", acct.Provider, acct.Alias)
+		return check
+	}
+	if acct.Status == vault.AccountActive && status != vault.AccountActive {
+		check.Code, check.Summary = "client-changed", "the account was connected with an OAuth client that has since been replaced; it must be reconnected"
 		return check
 	}
 	if status != vault.AccountActive {

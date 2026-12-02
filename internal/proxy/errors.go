@@ -17,6 +17,9 @@ var (
 	// ErrTokenRejected is a pasted API token the provider refused. It is a kind of ErrNeedsReauth: the
 	// token cannot be refreshed, only replaced.
 	ErrTokenRejected = fmt.Errorf("the provider rejected the stored token: %w", ErrNeedsReauth)
+	// ErrClientChanged is a refresh token issued by an OAuth client other than the stored one, which is never
+	// refreshed with the stored one. It is a kind of ErrNeedsReauth.
+	ErrClientChanged = fmt.Errorf("the credential was issued by an OAuth client that has since been replaced: %w", ErrNeedsReauth)
 )
 
 // RequestError is a request addition refuses to send. Code is a stable machine-readable identifier

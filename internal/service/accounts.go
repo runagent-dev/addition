@@ -39,6 +39,8 @@ func notConnected(ref accountRef) *Error {
 type accountSession struct {
 	catalog *catalog.Catalog
 	store   *vault.Store
+	// clients caches the stored OAuth clients by identity root, read on first need.
+	clients map[string]vault.OAuthClient
 }
 
 func (s *Service) openAccountSession(ctx context.Context) (*accountSession, error) {
@@ -79,7 +81,32 @@ func (a *accountSession) storedAccount(ctx context.Context, ref string) (vault.A
 	if err != nil {
 		return vault.Account{}, vaultError(err)
 	}
-	return acct, nil
+	return acct, a.refuseConflict(ctx, acct)
+}
+
+// inConflict reports whether the account's alias is in conflict; an unreadable conflict list counts as one,
+// so a credential is never sent on a guess.
+func (a *accountSession) inConflict(ctx context.Context, acct vault.Account) bool {
+	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
+	return err != nil || conflict
+}
+
+// refuseConflict refuses an alias that an account from another device also claims (§5.2 of docs/sync-plan.md).
+func (a *accountSession) refuseConflict(ctx context.Context, acct vault.Account) error {
+	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
+	if err != nil {
+		return vaultError(err)
+	}
+	if conflict {
+		return aliasConflict(acct.Provider, acct.Alias)
+	}
+	return nil
+}
+
+func aliasConflict(provider, alias string) *Error {
+	return &Error{Code: "alias-conflict", Exit: ExitUsage, Message: fmt.Sprintf(
+		"%s:%s was created on two devices while they were apart, so it names two accounts; nothing was used. Run `addition sync pick` to choose one",
+		provider, alias)}
 }
 
 func (a *accountSession) missingAccount(r accountRef) *Error {
@@ -145,19 +172,47 @@ func (a *accountSession) listing(ctx context.Context, acct vault.Account) (Accou
 	ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
 	return AccountListing{
 		Provider: acct.Provider, Alias: acct.Alias, Identity: acct.Identity, Method: credentialKind(cred, found),
-		Scopes: acct.Scopes, Status: a.statusOf(acct),
+		Scopes: acct.Scopes, Status: a.statusOf(ctx, acct, cred, found),
 		ScopesReady: ready, MissingScopes: missing,
 		ExpiresAt: expiryOf(cred), HasRefreshToken: cred.RefreshToken != "", Default: def == acct.Alias,
 		CreatedAt: acct.CreatedAt, UpdatedAt: acct.UpdatedAt,
 	}, nil
 }
 
-// statusOf is the account's stored status, or legacy for one that predates per-app connections.
-func (a *accountSession) statusOf(acct vault.Account) string {
+// statusOf is the account's stored status, or legacy for one that predates per-app connections. A credential
+// whose refresh token was issued by a client the root no longer holds is needs-reauth already: no call can use it.
+func (a *accountSession) statusOf(ctx context.Context, acct vault.Account, cred vault.Credential, found bool) string {
 	if !a.catalog.Connectable(acct.Provider) {
 		return statusLegacy
 	}
+	if acct.Status == vault.AccountActive && found && a.issuerReplaced(ctx, acct, cred) {
+		return vault.AccountNeedsReauth
+	}
 	return acct.Status
+}
+
+// issuerReplaced reports whether cred's stamped refresh token came from a client other than the root's current
+// one, or the root has no client at all; an unreadable client list counts as replaced.
+func (a *accountSession) issuerReplaced(ctx context.Context, acct vault.Account, cred vault.Credential) bool {
+	if cred.Kind == vault.KindAPIKey || cred.RefreshToken == "" || cred.IssuerClientID == "" {
+		return false
+	}
+	if a.clients == nil {
+		clients, err := a.store.ListOAuthClients(ctx)
+		if err != nil {
+			return true
+		}
+		a.clients = map[string]vault.OAuthClient{}
+		for _, c := range clients {
+			a.clients[c.Provider] = c
+		}
+	}
+	root := acct.Provider
+	if p, ok := a.catalog.Provider(acct.Provider); ok {
+		root = p.IdentityRoot
+	}
+	client, ok := a.clients[root]
+	return !ok || client.ClientID != cred.IssuerClientID
 }
 
 const statusLegacy = "legacy"

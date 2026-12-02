@@ -167,7 +167,8 @@ func identityNotAllowed(p *catalog.Provider) *Error {
 		"the identity URL of %s is not on one of its allowed hosts (api.allowed_hosts), so its access token cannot be sent there; nothing was sent", p.ID)}
 }
 
-// loadTarget loads the identity root's OAuth client and the scopes the app's alias already holds.
+// loadTarget loads the identity root's OAuth client and the scopes the app's alias already holds. An alias in
+// conflict is refused here, before any authorization starts.
 func loadTarget(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias string) (connectTarget, error) {
 	client, err := st.GetOAuthClient(ctx, provider.IdentityRoot)
 	if errors.Is(err, vault.ErrNotFound) {
@@ -179,6 +180,11 @@ func loadTarget(ctx context.Context, st *vault.Store, provider *catalog.Provider
 		return connectTarget{}, vaultError(err)
 	}
 	t := connectTarget{provider: provider, client: oauth.Client{ID: client.ClientID, Secret: client.ClientSecret}, alias: alias}
+	if conflict, err := st.AliasInConflict(ctx, provider.ID, alias); err != nil {
+		return connectTarget{}, vaultError(err)
+	} else if conflict {
+		return connectTarget{}, aliasConflict(provider.ID, alias)
+	}
 	existing, err := st.GetAccount(ctx, provider.ID, alias)
 	if err == nil {
 		t.accountScopes = existing.Scopes
@@ -433,6 +439,9 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 	// A provider that echoed the grant into the identity or scopes must not leave a token in a stored field,
 	// where no later scrub could recognise it once the token is refreshed away.
 	forms := secretForms([]string{g.tokens.AccessToken, g.tokens.RefreshToken, t.client.Secret})
+	if scrub(g.identity.Subject, forms) != g.identity.Subject {
+		return ConnectResult{}, identityEcho()
+	}
 	result := ConnectResult{Provider: t.provider.ID, Alias: t.alias, Identity: scrub(g.identity.Display, forms),
 		Scopes: scrubEach(granted, forms), Method: catalog.MethodOAuth2}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
@@ -445,10 +454,14 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 		}
 		acct := saved.account
 		result.Created = saved.created
-		cred := vault.Credential{Kind: vault.KindOAuth2, AccessToken: g.tokens.AccessToken, RefreshToken: g.tokens.RefreshToken, TokenType: g.tokens.TokenType}
-		if cred.RefreshToken == "" && saved.sameSubject {
-			if old, err := tx.GetCredential(ctx, acct.ID); err == nil {
-				cred.RefreshToken = old.RefreshToken
+		cred := vault.Credential{Kind: vault.KindOAuth2, AccessToken: g.tokens.AccessToken, RefreshToken: g.tokens.RefreshToken, TokenType: g.tokens.TokenType,
+			IssuerClientID: t.client.ID, RefreshPortable: !t.provider.OAuth2.RotatesRefreshTokens()}
+		if !t.provider.OAuth2.RefreshSupported {
+			cred.RefreshToken = "" // never used, so the access token is the credential and syncs as one
+		} else if cred.RefreshToken == "" && saved.sameSubject {
+			// The stamp belongs to the refresh token: the one kept keeps the client that issued it.
+			if old, err := tx.GetCredential(ctx, acct.ID); err == nil && old.RefreshToken != "" {
+				cred.RefreshToken, cred.IssuerClientID = old.RefreshToken, old.IssuerClientID
 			}
 		}
 		if g.tokens.ExpiresIn > 0 {
@@ -578,4 +591,11 @@ var providerErrorCodes = map[string]string{
 	oauth.OpExchange: "token-exchange-rejected",
 	oauth.OpIdentity: "identity-rejected",
 	oauth.OpRevoke:   "revoke-rejected",
+}
+
+// identityEcho refuses a grant whose identity repeated a token or the client secret in its stable subject,
+// which, unlike a display name, cannot be scrubbed without changing whose account it is.
+func identityEcho() *Error {
+	return &Error{Code: "credential-echo", Exit: ExitUpstreamServer,
+		Message: "the provider's identity response repeated a token or the client secret, so nothing was stored; connect again"}
 }

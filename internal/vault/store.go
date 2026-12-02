@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,8 @@ import (
 )
 
 type OAuthClient struct {
+	// RecordID is the client's stable id; storing a different client for the provider gives it a new one.
+	RecordID     string
 	Provider     string
 	ClientID     string
 	ClientSecret string
@@ -31,15 +34,19 @@ const (
 // Account is one connected identity, addressed by (Provider, Alias). Subject is the provider's
 // stable id for it; Identity is a display name, such as an email.
 type Account struct {
-	ID        int64
-	Provider  string
-	Alias     string
-	Identity  string
-	Subject   string
-	Scopes    []string
-	Status    string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID int64
+	// RecordID is the account's stable id across devices; ID is this vault's own.
+	RecordID string
+	// ConnectionID names the account's current connection, chosen anew each time a credential is stored by a connect.
+	ConnectionID string
+	Provider     string
+	Alias        string
+	Identity     string
+	Subject      string
+	Scopes       []string
+	Status       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // How a credential was obtained. An empty Kind is KindOAuth2.
@@ -62,6 +69,12 @@ type Credential struct {
 	UpdatedAt    time.Time
 	// Revision counts the writes to this credential, so a reader can tell whether it changed whatever its token text.
 	Revision int64
+	// IssuerClientID is the OAuth client id that issued the refresh token, empty when unknown; such a
+	// stamped credential is refreshed only with that client.
+	IssuerClientID string
+	// RefreshPortable says the refresh token may leave this device: its provider does not rotate it.
+	// When false, the token stays on this device and no op carries it.
+	RefreshPortable bool
 }
 
 // ops holds the store operations shared by Store and Tx.
@@ -70,6 +83,8 @@ type ops struct {
 	key     crypto.Key
 	vaultID string
 	now     func() time.Time
+	// journal collects the transaction's synced writes; nil outside a transaction, where writes are refused.
+	journal *journal
 }
 
 func (o ops) timestamp() string { return formatTime(o.now()) }
@@ -115,24 +130,41 @@ func (o ops) open(at slot, blob string) (string, error) {
 	return string(plaintext), err
 }
 
+// PutOAuthClient stores c for its provider. A different client gets a new record id; the same one again changes nothing that syncs.
 func (o ops) PutOAuthClient(ctx context.Context, c OAuthClient) error {
+	if o.journal == nil {
+		return errOutsideTx
+	}
+	existing, err := o.GetOAuthClient(ctx, c.Provider)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	unchanged := err == nil && existing.ClientID == c.ClientID && existing.ClientSecret == c.ClientSecret
+	record := existing.RecordID
+	if !unchanged {
+		record = newUUID()
+		if err := o.noteClient(c.Provider, existing.RecordID); err != nil {
+			return err
+		}
+	}
 	secret, err := o.seal(clientSecretSlot(c.Provider), c.ClientSecret)
 	if err != nil {
 		return err
 	}
 	now := o.timestamp()
 	_, err = o.q.ExecContext(ctx, `
-		INSERT INTO oauth_clients (provider, client_id, client_secret_encrypted, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO oauth_clients (provider, client_id, client_secret_encrypted, created_at, updated_at, record_id)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (provider) DO UPDATE SET
 			client_id = excluded.client_id,
 			client_secret_encrypted = excluded.client_secret_encrypted,
-			updated_at = excluded.updated_at`,
-		c.Provider, c.ClientID, secret, now, now)
+			updated_at = excluded.updated_at,
+			record_id = excluded.record_id`,
+		c.Provider, c.ClientID, secret, now, now, record)
 	return err
 }
 
-const oauthClientColumns = `provider, client_id, client_secret_encrypted, created_at, updated_at`
+const oauthClientColumns = `provider, client_id, client_secret_encrypted, created_at, updated_at, record_id`
 
 func (o ops) GetOAuthClient(ctx context.Context, provider string) (OAuthClient, error) {
 	row := o.q.QueryRowContext(ctx, `SELECT `+oauthClientColumns+` FROM oauth_clients WHERE provider = ?`, provider)
@@ -165,7 +197,7 @@ type scanner interface{ Scan(dest ...any) error }
 func (o ops) scanOAuthClient(row scanner) (OAuthClient, error) {
 	var c OAuthClient
 	var secret, created, updated string
-	if err := row.Scan(&c.Provider, &c.ClientID, &secret, &created, &updated); err != nil {
+	if err := row.Scan(&c.Provider, &c.ClientID, &secret, &created, &updated, &c.RecordID); err != nil {
 		return OAuthClient{}, err
 	}
 	var err error
@@ -222,10 +254,13 @@ func ValidateAccountName(provider, alias string) error {
 	return nil
 }
 
-// CreateAccount inserts a; an empty Status becomes AccountActive.
+// CreateAccount inserts a with new record and connection ids; an empty Status becomes AccountActive.
 func (o ops) CreateAccount(ctx context.Context, a Account) (Account, error) {
 	if err := ValidateAccountName(a.Provider, a.Alias); err != nil {
 		return Account{}, err
+	}
+	if o.journal == nil {
+		return Account{}, errOutsideTx
 	}
 	if a.Status == "" {
 		a.Status = AccountActive
@@ -238,10 +273,11 @@ func (o ops) CreateAccount(ctx context.Context, a Account) (Account, error) {
 		return Account{}, err
 	}
 	now := o.now().UTC()
+	a.RecordID, a.ConnectionID = newUUID(), newUUID()
 	res, err := o.q.ExecContext(ctx, `
-		INSERT INTO accounts (provider, alias, identity, subject, scopes, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.Provider, a.Alias, a.Identity, a.Subject, string(scopes), a.Status, formatTime(now), formatTime(now))
+		INSERT INTO accounts (provider, alias, identity, subject, scopes, status, created_at, updated_at, record_id, connection_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.Provider, a.Alias, a.Identity, a.Subject, string(scopes), a.Status, formatTime(now), formatTime(now), a.RecordID, a.ConnectionID)
 	if isUniqueViolation(err) {
 		return Account{}, fmt.Errorf("%s/%s: %w", a.Provider, a.Alias, ErrAliasTaken)
 	}
@@ -251,11 +287,24 @@ func (o ops) CreateAccount(ctx context.Context, a Account) (Account, error) {
 	if a.ID, err = res.LastInsertId(); err != nil {
 		return Account{}, err
 	}
+	entry, err := o.noteAccount(a.ID)
+	if err != nil {
+		return Account{}, err
+	}
+	entry.connection = true
 	a.CreatedAt, a.UpdatedAt = now, now
 	return a, nil
 }
 
-const accountColumns = `id, provider, alias, identity, subject, scopes, status, created_at, updated_at`
+const accountColumns = `id, provider, alias, identity, subject, scopes, status, created_at, updated_at, record_id, connection_id`
+
+func (o ops) accountByID(ctx context.Context, id int64) (Account, error) {
+	a, err := scanAccount(o.q.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, fmt.Errorf("account %d: %w", id, ErrNotFound)
+	}
+	return a, err
+}
 
 func (o ops) GetAccount(ctx context.Context, provider, alias string) (Account, error) {
 	row := o.q.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE provider = ? AND alias = ?`, provider, alias)
@@ -288,9 +337,23 @@ func (o ops) ListAccounts(ctx context.Context, provider string) ([]Account, erro
 
 // UpdateAccount stores a's identity, subject, scopes and status on the account named by its provider and alias.
 func (o ops) UpdateAccount(ctx context.Context, a Account) (Account, error) {
+	old, err := o.GetAccount(ctx, a.Provider, a.Alias)
+	if err != nil {
+		return Account{}, err
+	}
+	entry, err := o.noteAccount(old.ID)
+	if err != nil {
+		return Account{}, err
+	}
 	scopes, err := json.Marshal(nonNil(a.Scopes))
 	if err != nil {
 		return Account{}, err
+	}
+	if old.Identity != a.Identity || old.Subject != a.Subject || !slices.Equal(nonNil(old.Scopes), nonNil(a.Scopes)) {
+		entry.connection = true
+	}
+	if old.Status != a.Status {
+		entry.status = true
 	}
 	now := o.now().UTC()
 	res, err := o.q.ExecContext(ctx, `
@@ -303,10 +366,35 @@ func (o ops) UpdateAccount(ctx context.Context, a Account) (Account, error) {
 	return o.GetAccount(ctx, a.Provider, a.Alias)
 }
 
-// RemoveAccount deletes the account, by cascade its credential, and its default marker.
+// MarkNeedsReauth marks the account judged in acct as needing a reconnect, naming the connection that was
+// judged. It changes nothing and reports false when the account was removed or reconnected since.
+func (o ops) MarkNeedsReauth(ctx context.Context, judged Account) (bool, error) {
+	current, err := o.GetAccount(ctx, judged.Provider, judged.Alias)
+	if errors.Is(err, ErrNotFound) || err == nil && (current.ID != judged.ID || current.ConnectionID != judged.ConnectionID) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	current.Status = AccountNeedsReauth
+	_, err = o.UpdateAccount(ctx, current)
+	return err == nil, err
+}
+
+// RemoveAccount deletes the account, by cascade its credential, and its default marker, leaving a tombstone.
 func (o ops) RemoveAccount(ctx context.Context, provider, alias string) error {
-	res, err := o.q.ExecContext(ctx, `DELETE FROM accounts WHERE provider = ? AND alias = ?`, provider, alias)
+	acct, err := o.GetAccount(ctx, provider, alias)
+	if err != nil {
+		return err
+	}
+	if err := o.noteTombstone(acct.ID, acct.RecordID, TombstoneFields{Provider: provider, Alias: alias}); err != nil {
+		return err
+	}
+	res, err := o.q.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, acct.ID)
 	if err := requireOneRow(res, err, provider, alias); err != nil {
+		return err
+	}
+	if _, err := o.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, acct.ConnectionID); err != nil {
 		return err
 	}
 	_, err = o.q.ExecContext(ctx, `DELETE FROM meta WHERE key = ? AND value = ?`, defaultAccountKey(provider), alias)
@@ -330,6 +418,9 @@ func defaultAccountKey(provider string) string { return "default_account:" + pro
 // SetDefaultAccount makes alias the account used for provider when none is named. One
 // statement checks the account exists and sets it, so a concurrent removal cannot leave it stale.
 func (o ops) SetDefaultAccount(ctx context.Context, provider, alias string) error {
+	if err := o.noteDefault(provider); err != nil {
+		return err
+	}
 	res, err := o.q.ExecContext(ctx, `
 		INSERT INTO meta (key, value)
 		SELECT ?, alias FROM accounts WHERE provider = ? AND alias = ?
@@ -350,7 +441,7 @@ func (o ops) DefaultAccount(ctx context.Context, provider string) (string, error
 func scanAccount(row scanner) (Account, error) {
 	var a Account
 	var scopes, created, updated string
-	if err := row.Scan(&a.ID, &a.Provider, &a.Alias, &a.Identity, &a.Subject, &scopes, &a.Status, &created, &updated); err != nil {
+	if err := row.Scan(&a.ID, &a.Provider, &a.Alias, &a.Identity, &a.Subject, &scopes, &a.Status, &created, &updated, &a.RecordID, &a.ConnectionID); err != nil {
 		return Account{}, err
 	}
 	if err := json.Unmarshal([]byte(scopes), &a.Scopes); err != nil {
@@ -366,22 +457,90 @@ func scanAccount(row scanner) (Account, error) {
 	return a, nil
 }
 
-// PutCredential replaces the account's credential.
+// PutCredential replaces the account's credential with one from a new connection, which gets a new connection id.
 func (o ops) PutCredential(ctx context.Context, accountID int64, c Credential) error {
+	return o.putCredential(ctx, accountID, c, true)
+}
+
+// RefreshCredential replaces the account's credential within its current connection, as a refresh does.
+func (o ops) RefreshCredential(ctx context.Context, accountID int64, c Credential) error {
+	return o.putCredential(ctx, accountID, c, false)
+}
+
+func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, newConnection bool) error {
+	c, err := normalizeCredential(c)
+	if err != nil {
+		return err
+	}
+	acct, err := o.accountByID(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if c.RefreshPortable && !connectionFits(acct, c, true) {
+		c.RefreshPortable = false // a refresh token too large for an op stays on this device
+	}
+	entry, err := o.noteAccount(accountID)
+	if err != nil {
+		return err
+	}
+	old, err := o.GetCredential(ctx, accountID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	rotatedHome := err == nil && c.RefreshToken != "" && !c.RefreshPortable && old.RefreshToken != c.RefreshToken
+	if newConnection || err != nil || !sameSyncedCredential(old, c) || rotatedHome {
+		entry.connection = true // a rotated home refresh token gets a place in the log, though no op carries it
+	}
+	connection := acct.ConnectionID
+	if newConnection {
+		connection = newUUID()
+		if _, err := o.q.ExecContext(ctx, `UPDATE accounts SET connection_id = ? WHERE id = ?`, connection, accountID); err != nil {
+			return err
+		}
+	}
+	if err := o.writeCredentialRow(ctx, accountID, c); err != nil {
+		return err
+	}
+	return o.parkHomeRefreshToken(ctx, acct, connection, c)
+}
+
+// tokenTypes are the token types stored, by their lower-case form; providers send these, and any other text
+// is provider text that could carry anything. The type is informational: requests use the app's auth prefix.
+var tokenTypes = map[string]string{"bearer": "Bearer", "mac": "MAC", "dpop": "DPoP", "n_a": "N_A"}
+
+// canonicalTokenType is the stored form of a token type, Bearer for anything not known.
+func canonicalTokenType(t string) string {
+	if canonical, ok := tokenTypes[strings.ToLower(t)]; ok {
+		return canonical
+	}
+	return "Bearer"
+}
+
+// normalizeCredential checks c's kind and fills the defaults, storing only a known token type.
+func normalizeCredential(c Credential) (Credential, error) {
 	switch c.Kind {
 	case "":
 		c.Kind = KindOAuth2
 	case KindOAuth2, KindAPIKey:
 	default:
-		return fmt.Errorf("%w: unknown credential kind", ErrInvalidCredential)
+		return Credential{}, fmt.Errorf("%w: unknown credential kind", ErrInvalidCredential)
 	}
+	c.TokenType = canonicalTokenType(c.TokenType)
+	if c.RefreshToken == "" {
+		c.RefreshPortable = false
+	}
+	return c, nil
+}
+
+// writeCredentialRow stores c as the account's credential row, bumping its revision; it records no op.
+func (o ops) writeCredentialRow(ctx context.Context, accountID int64, c Credential) error {
 	access, err := o.seal(accessTokenSlot(accountID), c.AccessToken)
 	if err != nil {
 		return err
 	}
 	var refresh, expires sql.NullString
 	if c.RefreshToken != "" {
-		blob, err := o.seal(refreshTokenSlot(accountID), c.RefreshToken)
+		blob, err := o.seal(refreshTokenSlot(accountID), sealedRefresh(c.IssuerClientID, c.RefreshToken))
 		if err != nil {
 			return err
 		}
@@ -390,12 +549,10 @@ func (o ops) PutCredential(ctx context.Context, accountID int64, c Credential) e
 	if !c.ExpiresAt.IsZero() {
 		expires = sql.NullString{String: formatTime(c.ExpiresAt), Valid: true}
 	}
-	if c.TokenType == "" {
-		c.TokenType = "Bearer"
-	}
 	_, err = o.q.ExecContext(ctx, `
-		INSERT INTO credentials (account_id, access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, kind)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO credentials (account_id, access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, kind,
+			issuer_client_id, refresh_portable)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (account_id) DO UPDATE SET
 			access_token_encrypted = excluded.access_token_encrypted,
 			refresh_token_encrypted = excluded.refresh_token_encrypted,
@@ -403,8 +560,10 @@ func (o ops) PutCredential(ctx context.Context, accountID int64, c Credential) e
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at,
 			kind = excluded.kind,
+			issuer_client_id = excluded.issuer_client_id,
+			refresh_portable = excluded.refresh_portable,
 			revision = credentials.revision + 1`,
-		accountID, access, refresh, c.TokenType, expires, o.timestamp(), c.Kind)
+		accountID, access, refresh, c.TokenType, expires, o.timestamp(), c.Kind, c.IssuerClientID, c.RefreshPortable)
 	if isForeignKeyViolation(err) {
 		return fmt.Errorf("account %d: %w", accountID, ErrNotFound)
 	}
@@ -416,9 +575,10 @@ func (o ops) GetCredential(ctx context.Context, accountID int64) (Credential, er
 	var access, updated string
 	var refresh, expires sql.NullString
 	err := o.q.QueryRowContext(ctx, `
-		SELECT access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, revision, kind
+		SELECT access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, revision, kind,
+			issuer_client_id, refresh_portable
 		FROM credentials WHERE account_id = ?`, accountID).
-		Scan(&access, &refresh, &c.TokenType, &expires, &updated, &c.Revision, &c.Kind)
+		Scan(&access, &refresh, &c.TokenType, &expires, &updated, &c.Revision, &c.Kind, &c.IssuerClientID, &c.RefreshPortable)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, fmt.Errorf("credential for account %d: %w", accountID, ErrNotFound)
 	}
@@ -429,7 +589,8 @@ func (o ops) GetCredential(ctx context.Context, accountID int64) (Credential, er
 		return Credential{}, fmt.Errorf("credential for account %d: %w", accountID, err)
 	}
 	if refresh.Valid {
-		if c.RefreshToken, err = o.open(refreshTokenSlot(accountID), refresh.String); err != nil {
+		// The issuer sealed with the refresh token is the stamp; the plain column is only a copy for queries.
+		if c.IssuerClientID, c.RefreshToken, err = o.openRefresh(accountID, refresh.String); err != nil {
 			return Credential{}, fmt.Errorf("credential for account %d: %w", accountID, err)
 		}
 	}
@@ -442,6 +603,27 @@ func (o ops) GetCredential(ctx context.Context, accountID int64) (Credential, er
 		return Credential{}, err
 	}
 	return c, nil
+}
+
+// sealedRefresh is the plaintext a refresh token is sealed as: its issuing client, NUL, the token, so the stamp
+// cannot be changed apart from the token. An unstamped token is sealed alone, as before stamps existed.
+func sealedRefresh(issuer, token string) string {
+	if issuer == "" {
+		return token
+	}
+	return issuer + "\x00" + token
+}
+
+// openRefresh opens a sealed refresh token and the issuer sealed with it, "" for an unstamped one.
+func (o ops) openRefresh(accountID int64, blob string) (issuer, token string, err error) {
+	plain, err := o.open(refreshTokenSlot(accountID), blob)
+	if err != nil {
+		return "", "", err
+	}
+	if issuer, token, stamped := strings.Cut(plain, "\x00"); stamped {
+		return issuer, token, nil
+	}
+	return "", plain, nil
 }
 
 func isUniqueViolation(err error) bool {

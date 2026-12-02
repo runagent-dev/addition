@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/runagent-dev/addition/internal/oauth"
@@ -25,6 +26,9 @@ type RemoveResult struct {
 	Revoke          RevokeOutcome `json:"revoke"`
 	Revoked         bool          `json:"revoked"`
 	AlsoInvalidated []string      `json:"also_invalidated"`
+	// UnverifiedIssuer lists the invalidated accounts whose issuing client is not recorded, so the revocation
+	// may not have reached them.
+	UnverifiedIssuer []string `json:"unverified_issuer"`
 }
 
 // RemoveOptions are the flags of `accounts remove`.
@@ -43,18 +47,28 @@ func (s *Service) RemoveAccount(ctx context.Context, ref string, f RemoveOptions
 		return RemoveResult{}, err
 	}
 	defer a.store.Close()
-	acct, err := a.storedAccount(ctx, ref)
+	selected, err := a.storedAccount(ctx, ref)
 	if err != nil {
 		return RemoveResult{}, err
 	}
+	// The account, its connection and the credential any revocation sends are read together, so a reconnect
+	// after this point can only make the commit refuse, never have its new token revoked.
+	acct, cred, hasCred, err := a.store.AccountWithCredential(ctx, selected.Provider, selected.Alias)
+	if errors.Is(err, vault.ErrNotFound) {
+		return RemoveResult{}, a.missingAccount(accountRef{provider: selected.Provider, alias: selected.Alias})
+	}
+	if err != nil {
+		return RemoveResult{}, vaultError(err)
+	}
+	if s.d.AfterRemoveSelection != nil {
+		s.d.AfterRemoveSelection()
+	}
 	var siblings []vault.Account
+	revokedIssuer := ""
 	outcome := RevokeOutcome{}
 	if f.Revoke {
-		// The siblings and the revocation both come from this one read of the credential.
-		cred, hasCred, err := a.credential(ctx, acct)
-		if err != nil {
-			return RemoveResult{}, err
-		}
+		// The siblings and the revocation both come from the one read of the credential above.
+		revokedIssuer = cred.IssuerClientID
 		if siblings, err = a.grantSiblings(ctx, acct, cred, hasCred); err != nil {
 			return RemoveResult{}, err
 		}
@@ -76,6 +90,10 @@ func (s *Service) RemoveAccount(ctx context.Context, ref string, f RemoveOptions
 	}
 	err = a.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		marked = nil
+		if current, err := tx.GetAccount(ctx, acct.Provider, acct.Alias); err != nil || current.RecordID != acct.RecordID || current.ConnectionID != acct.ConnectionID {
+			return &Error{Code: "account-changed", Exit: ExitUsage, Message: fmt.Sprintf(
+				"%s changed while it was being removed (reconnected or replaced), so nothing was removed; check it and repeat the command", accountName(acct))}
+		}
 		if err := tx.Audit(ctx, vault.RevokeEvent{AccountID: acct.ID}); err != nil {
 			return err
 		}
@@ -92,10 +110,17 @@ func (s *Service) RemoveAccount(ctx context.Context, ref string, f RemoveOptions
 		return nil
 	})
 	if err != nil {
-		return RemoveResult{}, vaultError(err)
+		return RemoveResult{}, commitError(err)
+	}
+	var unverified []string
+	for _, sibling := range invalidated {
+		if slices.Contains(marked, accountName(sibling)) && a.issuerUnknown(ctx, sibling, revokedIssuer) {
+			unverified = append(unverified, accountName(sibling))
+		}
 	}
 	return RemoveResult{
 		Provider: acct.Provider, Alias: acct.Alias, Removed: true, Revoke: outcome, Revoked: outcome.OK, AlsoInvalidated: nonNilStrings(marked),
+		UnverifiedIssuer: nonNilStrings(unverified),
 	}, nil
 }
 
@@ -108,25 +133,19 @@ func nonNilStrings(s []string) []string {
 
 func accountName(acct vault.Account) string { return acct.Provider + ":" + acct.Alias }
 
-// markNeedsReauth records that acct's grant is gone and audits it; it reports false if the account was removed meanwhile.
+// markNeedsReauth records that acct's grant is gone and audits it. It reports false, changing nothing, if the
+// account was removed or reconnected since it was chosen: the new connection was not revoked.
 func markNeedsReauth(ctx context.Context, tx *vault.Tx, acct vault.Account) (bool, error) {
-	current, err := tx.GetAccount(ctx, acct.Provider, acct.Alias)
-	if errors.Is(err, vault.ErrNotFound) || err == nil && current.ID != acct.ID {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if cred, err := tx.GetCredential(ctx, current.ID); err == nil && cred.Kind == vault.KindAPIKey {
+	if cred, err := tx.GetCredential(ctx, acct.ID); err == nil && cred.Kind == vault.KindAPIKey {
 		return false, nil
 	} else if err != nil && !errors.Is(err, vault.ErrNotFound) {
 		return false, err
 	}
-	current.Status = vault.AccountNeedsReauth
-	if _, err := tx.UpdateAccount(ctx, current); err != nil {
+	marked, err := tx.MarkNeedsReauth(ctx, acct)
+	if err != nil || !marked {
 		return false, err
 	}
-	return true, tx.Audit(ctx, vault.RevokeEvent{AccountID: current.ID})
+	return true, tx.Audit(ctx, vault.RevokeEvent{AccountID: acct.ID})
 }
 
 // grantSiblings lists the other accounts a revocation of acct reaches: where the provider revokes a
@@ -143,7 +162,8 @@ func (a *accountSession) grantSiblings(ctx context.Context, acct vault.Account, 
 	var siblings []vault.Account
 	for _, other := range all {
 		otherProvider, known := a.catalog.Provider(other.Provider)
-		if other.ID != acct.ID && known && otherProvider.IdentityRoot == provider.IdentityRoot && sameIdentity(acct, other) && a.holdsGrant(ctx, other) {
+		if other.ID != acct.ID && known && otherProvider.IdentityRoot == provider.IdentityRoot && sameIdentity(acct, other) &&
+			a.holdsGrant(ctx, other) {
 			siblings = append(siblings, other)
 		}
 	}
@@ -155,6 +175,13 @@ func (a *accountSession) grantSiblings(ctx context.Context, acct vault.Account, 
 func (a *accountSession) holdsGrant(ctx context.Context, acct vault.Account) bool {
 	cred, found, err := a.credential(ctx, acct)
 	return err != nil || !found || cred.Kind != vault.KindAPIKey
+}
+
+// issuerUnknown reports whether other's grant is not known to come from the revoked credential's client: either
+// lacks a stamp, or they differ. Google revokes across the clients of one Cloud project, so it is still marked.
+func (a *accountSession) issuerUnknown(ctx context.Context, other vault.Account, issuer string) bool {
+	cred, found, err := a.credential(ctx, other)
+	return issuer == "" || err != nil || !found || cred.IssuerClientID != issuer
 }
 
 // sameIdentity compares stable subjects; when either account lacks one it falls back to the display identity.

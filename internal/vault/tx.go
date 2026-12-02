@@ -24,11 +24,14 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	handle := &Tx{ops: ops{q: tx, key: s.key, vaultID: s.vaultID, now: s.now}}
+	handle := &Tx{ops: ops{q: tx, key: s.key, vaultID: s.vaultID, now: s.now, journal: newJournal()}}
 	if err := fn(handle); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil && !handle.settled {
+		return err
+	}
+	if err := handle.commitJournal(context.WithoutCancel(ctx)); err != nil {
 		return err
 	}
 	return tx.Commit()

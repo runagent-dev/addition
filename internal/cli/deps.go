@@ -38,6 +38,8 @@ type deps struct {
 	beforeRemoveCommit func()
 	// afterSiblingSelection runs in `accounts remove --revoke` once the grant's siblings are chosen, before the revocation.
 	afterSiblingSelection func()
+	// afterRemoveSelection runs in `accounts remove` once the account to remove is chosen.
+	afterRemoveSelection func()
 	// beforeCallLog runs just before a call's started event is written.
 	beforeCallLog func()
 	// loopbackProviders is for tests: providers may list host:port API hosts and be reached over http.
@@ -78,7 +80,8 @@ func (d deps) serviceDeps() service.Deps {
 		OpenBrowser: d.openBrowser, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
 		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
 		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
-		BeforeCallLog: d.beforeCallLog, Caller: d.observeCaller,
+		AfterRemoveSelection: d.afterRemoveSelection,
+		BeforeCallLog:        d.beforeCallLog, Caller: d.observeCaller,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true,
 	}

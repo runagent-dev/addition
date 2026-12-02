@@ -279,3 +279,27 @@ func mustBase64(t *testing.T, s string) []byte {
 	}
 	return b
 }
+
+func TestTheIssuingClientTravelsAndOldBundlesOpenUnstamped(t *testing.T) {
+	want := samplePayload()
+	want.Accounts[0].Credential.IssuerClientID = "1234.apps.googleusercontent.com"
+	data, err := Seal(want, strongPassphrase, created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, header, err := Open(data, strongPassphrase)
+	if err != nil || got.Accounts[0].Credential.IssuerClientID != want.Accounts[0].Credential.IssuerClientID || header.Version != FormatVersion {
+		t.Errorf("stamp after a roundtrip = %q, %v; want it kept with the format version unchanged", got.Accounts[0].Credential.IssuerClientID, err)
+	}
+
+	f := loadFixture(t)
+	old, _, err := Open([]byte(f.Bundle), f.Passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range old.Accounts {
+		if a.Credential != nil && a.Credential.IssuerClientID != "" {
+			t.Errorf("an old bundle's %s:%s opened stamped", a.Provider, a.Alias)
+		}
+	}
+}

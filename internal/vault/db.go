@@ -87,7 +87,7 @@ func openDB(ctx context.Context, home *homeDir, env Env) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(ctx, db, func(rec initRecords) (crypto.Key, error) { return unlock(env, home, rec) }); err != nil {
+	if err := migrate(ctx, db, func(rec initRecords) (crypto.Key, error) { return unlock(env, home, rec) }, env.Now); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -159,10 +159,13 @@ func withWriterLock(ctx context.Context, db *sql.DB, fn func() error) error {
 // callLogMigration creates the call log, whose genesis head needs the master key.
 const callLogMigration = 5
 
+// syncMigration adds stable ids and the op log, which it seeds from the existing data with the master key.
+const syncMigration = 6
+
 // migrate applies pending migrations forward-only, inside one immediate transaction. The call log's genesis
 // head is sealed in the same transaction, with the key unlockKey resolves for an initialised vault; a vault
 // whose key cannot be had is not migrated. Cancelling ctx stops the wait for the lock; a migration that holds it runs to its commit.
-func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypto.Key, error)) error {
+func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypto.Key, error), now func() time.Time) error {
 	tx, err := beginInterruptibleWriterTx(ctx, db)
 	if err != nil {
 		return fmt.Errorf("open vault database: %w", err)
@@ -183,20 +186,40 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 	if current == SchemaVersion {
 		return nil
 	}
+	unlockKey = unlockOnce(unlockKey)
 	for _, m := range migrations[current:] {
 		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 			return fmt.Errorf("apply migration %03d: %w", m.version, err)
 		}
-		if m.version == callLogMigration {
-			if err := sealMigratedGenesis(ctx, tx, unlockKey); err != nil {
-				return err
-			}
+		var err error
+		switch m.version {
+		case callLogMigration:
+			err = sealMigratedGenesis(ctx, tx, unlockKey)
+		case syncMigration:
+			err = migrateForSync(ctx, tx, unlockKey, now)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if err := setMeta(ctx, tx, metaSchemaVersion, strconv.Itoa(SchemaVersion)); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// unlockOnce resolves the master key at most once for all the migrations that need it.
+func unlockOnce(unlockKey func(initRecords) (crypto.Key, error)) func(initRecords) (crypto.Key, error) {
+	var key crypto.Key
+	var err error
+	done := false
+	return func(rec initRecords) (crypto.Key, error) {
+		if !done {
+			key, err = unlockKey(rec)
+			done = true
+		}
+		return key, err
+	}
 }
 
 // sealMigratedGenesis starts an initialised vault's new call log: its genesis head and retention record.

@@ -39,6 +39,6 @@ addition accounts remove gmail:work --revoke --and-siblings  # other apps stop w
 
 Two separate things:
 
-- **The local guard.** addition knows the same user's other apps in this vault share one grant: `--revoke` refuses with `revoke-affects-other-apps` (exit 2), naming them; `--and-siblings` revokes anyway and marks them `needs-reauth` (`also_invalidated`).
+- **The local guard.** the same user's other apps here share one grant: `--revoke` refuses with `revoke-affects-other-apps` (exit 2), naming them; `--and-siblings` revokes anyway and marks them `needs-reauth` (`also_invalidated`, `unverified_issuer` if unsure).
 - **Google's side.** Google revokes a whole grant at once, which can reach beyond this vault: the same user's grant can be revoked across the OAuth clients of the same Cloud project. To drop one app alone, omit `--revoke`.
 - **Token accounts.** addition cannot revoke an API token: `--revoke` on an `api_key` account sends nothing and reports `revoke.ok: false`; the account is still removed locally. Revoke the token where you created it.

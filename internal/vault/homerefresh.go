@@ -1,0 +1,151 @@
+package vault
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+)
+
+func homeRefreshSlot(connectionID string) slot {
+	return slot{"home_refresh_tokens", connectionID, "body_encrypted"}
+}
+
+// parkedToken is a refresh token kept on this device and what it belongs to: it is handed back only to
+// the same account record, provider, connection and issuing client.
+type parkedToken struct {
+	Token    string `json:"token"`
+	Record   string `json:"record"`
+	Provider string `json:"provider"`
+	Issuer   string `json:"issuer"`
+}
+
+// parkHomeRefreshToken keeps a refresh token that stays on this device under its connection, apart from the
+// account row; any other credential clears what the connection had parked.
+func (o ops) parkHomeRefreshToken(ctx context.Context, acct Account, connectionID string, c Credential) error {
+	if c.Kind == KindAPIKey || c.RefreshToken == "" || c.RefreshPortable {
+		_, err := o.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, connectionID)
+		return err
+	}
+	body, err := json.Marshal(parkedToken{Token: c.RefreshToken, Record: acct.RecordID, Provider: acct.Provider, Issuer: c.IssuerClientID})
+	if err != nil {
+		return err
+	}
+	sealed, err := o.seal(homeRefreshSlot(connectionID), string(body))
+	if err != nil {
+		return err
+	}
+	_, err = o.q.ExecContext(ctx, `
+		INSERT INTO home_refresh_tokens (connection_id, body_encrypted) VALUES (?, ?)
+		ON CONFLICT (connection_id) DO UPDATE SET body_encrypted = excluded.body_encrypted`, connectionID, sealed)
+	return err
+}
+
+func (o ops) parked(ctx context.Context, connectionID string) (parkedToken, bool, error) {
+	var sealed string
+	err := o.q.QueryRowContext(ctx, `SELECT body_encrypted FROM home_refresh_tokens WHERE connection_id = ?`, connectionID).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return parkedToken{}, false, nil
+	}
+	if err != nil {
+		return parkedToken{}, false, err
+	}
+	body, err := o.open(homeRefreshSlot(connectionID), sealed)
+	if err != nil {
+		return parkedToken{}, false, err
+	}
+	var p parkedToken
+	if err := json.Unmarshal([]byte(body), &p); err != nil {
+		return parkedToken{}, false, fmt.Errorf("%w: a parked refresh token is malformed", ErrCorrupt)
+	}
+	return p, true, nil
+}
+
+// homeRefreshToken returns the refresh token parked for the connection, only if it belongs to the same
+// account record and provider and the same client issued it.
+func (o ops) homeRefreshToken(ctx context.Context, record, provider, connectionID, issuer string) (string, bool, error) {
+	p, found, err := o.parked(ctx, connectionID)
+	if err != nil || !found || p.Record != record || p.Provider != provider || p.Issuer != issuer {
+		return "", false, err
+	}
+	return p.Token, true, nil
+}
+
+func (o ops) parkedRefreshTokens(ctx context.Context) ([]string, error) {
+	rows, err := o.q.QueryContext(ctx, `SELECT connection_id FROM home_refresh_tokens`)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, id := range ids {
+		p, _, err := o.parked(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p.Token)
+	}
+	return out, nil
+}
+
+// secretsInLog is every token and client secret the op log and the upgrade's parked rows still hold.
+func (o ops) secretsInLog(ctx context.Context) ([]string, error) {
+	ops, err := o.loadOps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, op := range ops {
+		switch op.Body.Kind {
+		case OpConnection:
+			var f ConnectionFields
+			if json.Unmarshal(op.Body.Fields, &f) == nil && f.Credential != nil {
+				out = append(out, f.Credential.AccessToken, f.Credential.RefreshToken)
+			}
+		case OpClient:
+			var f ClientFields
+			if json.Unmarshal(op.Body.Fields, &f) == nil {
+				out = append(out, f.ClientSecret)
+			}
+		}
+	}
+	rows, err := o.q.QueryContext(ctx, `SELECT record_id, body_encrypted FROM upgrade_parked`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var record, sealed string
+		if err := rows.Scan(&record, &sealed); err != nil {
+			return nil, err
+		}
+		plain, err := o.open(slot{"upgrade_parked", record, "body_encrypted"}, sealed)
+		if err != nil {
+			return nil, err
+		}
+		var legacy parkedLegacy
+		if err := json.Unmarshal([]byte(plain), &legacy); err != nil {
+			return nil, fmt.Errorf("%w: a parked legacy row is malformed", ErrCorrupt)
+		}
+		if legacy.Credential != nil {
+			out = append(out, legacy.Credential.AccessToken, legacy.Credential.RefreshToken)
+		}
+		if legacy.Client != nil {
+			out = append(out, legacy.Client.ClientSecret)
+		}
+	}
+	return slices.DeleteFunc(out, func(s string) bool { return s == "" }), rows.Err()
+}

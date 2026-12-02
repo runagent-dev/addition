@@ -129,7 +129,8 @@ func TestARevokeNeverRevokesAGrantThatAppearedAfterTheSiblingsWereChosen(t *test
 		}
 	}
 
-	h.mustRun("accounts", "remove", "grantroot-b:t", "--revoke")
+	// The account itself was reconnected meanwhile, so the removal is refused rather than removing the new connection.
+	h.wantError(h.run("accounts", "remove", "grantroot-b:t", "--revoke"), ExitUsage, "account-changed")
 
 	h.google.mu.Lock()
 	revoked := len(h.google.revoked)

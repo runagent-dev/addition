@@ -274,6 +274,81 @@ Vault changes in S1a, before anything syncs:
   reported by `sync status` and on any use of that alias (exit 2) until a human picks one with `sync pick`. Nothing is silently
   overwritten.
 
+### 5.2a What S1a pins
+
+Details the sections above leave open, fixed by S1a (`internal/vault`):
+
+- **Op body** (what S1b seals with GK, unchanged): `{"v":1,"hlc":{"wall":<unix ms>,"logical":<n>},"origin":"<device id>","record":"<id>","kind":"<kind>","fields":{…}}`.
+  `origin` and `hlc` are the first writer's and survive re-publishing. Kinds: `client` (record: client UUID; fields `root`,
+  `client_id`, `client_secret`, `replaces`), `connection` (record: account UUID; fields provider, alias, `connection_id`,
+  identity, subject, scopes, status and the credential's synced part), `status` (account UUID; `connection_id`, status),
+  `tombstone` (account UUID; provider, alias), `default` (record: provider id; the default account's UUID). Locally an op
+  is stored with its author and seq in the clear and its body sealed under the master key (AAD: author and seq).
+- **Credential in an op:** kind, token type and stamp, plus the refresh token, or `refresh_home` (a device id) when it
+  rotates, or, for a credential with no refresh token, its access token and expiry.
+- **The stamp is the OAuth `client_id`** that issued the refresh token, so re-adding the same client never strands a credential.
+- **Client conflicts** use `replaces`: a client add that replaced the root's current client (or sets the same id and
+  secret again) takes over; one that replaced something else was made without seeing it and is kept as a conflict.
+- **Alias conflicts:** the record whose first `connection` op is earliest holds the alias. Conflicts are derived, so
+  removing the holder hands the alias to the next claimant. A conflicted alias is refused on use (exit 2 `alias-conflict`).
+- **Tombstones** win over older writes only: a connection written after a removal brings the record back (last write wins).
+- **Status ops** apply only when they name the record's current connection and are newer than it.
+- **Upgrading a vault** gives every record its ids, makes the device keys and seeds the log from the existing data.
+  Existing credentials are unstamped. Their refresh tokens are kept home until the first command after the upgrade
+  reads the catalog and marks those of non-rotating providers portable (once, recorded); every refresh classifies again.
+- **Home refresh tokens** are parked in a device-local sealed table by connection id, sealed with the account
+  record, provider and issuing client they belong to. One is reattached only when all four match, so an account that
+  loses its alias and later wins it back gets its token again, and nothing else can claim it.
+- **Incremental application:** the merge state is kept sealed per group (each alias, identity root and default, named
+  in the clear only by a keyed hash). Each new op, local or merged, is applied to the groups it touches and only those
+  are re-resolved, in the same transaction; `RebuildFromLog` replays the whole log and is the reference they must equal.
+  Materialising frees every alias that changes hands before taking any, so swaps never collide.
+- **One encoding:** an op's fields are decoded strictly and encoded again (Go's compact JSON) before anything
+  hashes, size-checks or stores them, so every tie-break and limit sees the stored bytes.
+- **Connection ids** are bound to the account record and provider they first appear with; an op reusing one for
+  another account is refused.
+- **Validation:** every op is checked before it is stored or applied (UUID ids, known kind and status, valid provider
+  and alias, the credential shapes above, a known token type: Bearer, MAC, DPoP or N_A, an expiry in years 2000 to 9999, size caps (client ids and stamps 16 KiB), a logical counter
+  below 2^31); a merged op dated more than 24 hours ahead, or carrying a refresh token of a provider the catalog says
+  rotates (unknown counts as rotating), is refused too. One bad op refuses its whole batch.
+- **HLC:** a logical counter at its bound carries into the next millisecond.
+- **Conflicts** are keyed by kind, group and record id, so one record id can lose an alias and a client, or clients
+  under two roots, at once. Whichever client line adopts the other's exact client (id and secret), the conflict clears.
+- **Issuer checks** fail closed: a stamped credential whose root has no client counts as replaced, and the
+  needs-reauth write checks the client and the credential revision again under the writer lock. A clients-only
+  `--replace` that keeps the client id (a new secret) keeps every refresh token. `connect` refuses an alias in
+  conflict before any authorization, and `accounts remove --revoke` reads the account and the credential it revokes
+  together.
+- **Upgrades** normalise legacy rows (token types, long identities). A connection whose whole op would be too large
+  is kept sealed in `upgrade_parked`, slimmed to what syncs, marked needs-reauth, and `doctor` shows why. Every
+  command that opens the vault, `doctor` and `vault import` included, classifies the upgraded refresh tokens once; a
+  token whose portable op would be too large stays home with a note, and classification never blocks a command. Export bundles now carry each credential's issuing client (an optional
+  field; older bundles import unstamped).
+- **Revocation siblings** are every account of the same identity root and subject: Google can revoke across the
+  clients of one Cloud project, so a sibling stamped with another client, or none, is marked too and listed as
+  `unverified_issuer`.
+- **Stamps** belong to the refresh token: a reconnect that keeps the old one keeps its stamp; with no refresh token old
+  or new, the stamp is the client that issued the new access token. A provider with `refresh_supported: false` is
+  never sent a refresh token, and the issuer check covers every credential that holds one.
+- **Positions:** a rotated home refresh token appends a connection op (no token in it), and a merged connection with
+  a new connection id always bumps the local credential revision, so a judgement of the old connection never lands
+  on the new one.
+- **Redaction** covers every secret the vault holds anywhere: the tables, the op log, parked home tokens and the
+  upgrade's parked rows.
+- **The stamp is sealed** with the refresh token (issuer, NUL, token in one sealed value); the plain column is a copy
+  for queries, so editing it changes nothing. Listings and `doctor` report a stamped credential of a replaced client
+  as needs-reauth (`client-changed`) without a call.
+- **Non-refreshable OAuth:** for a provider with `refresh_supported: false` no refresh token is kept, so its access
+  token is the credential and syncs. A refresh never makes a refresh token portable unless its op fits.
+- **Names never echo secrets:** a connection whose identity, subject or scopes contain its own tokens, or a client
+  secret this vault knows, is refused; the upgrade parks such legacy metadata with a note instead of copying it.
+- **One read per call:** a call reads the account and its credential in one transaction and checks the provider and
+  record it chose, so a merge moving the record cannot hand it another provider's token. An empty access token is
+  refreshed, never handed out. `vault import --replace` of an alias in conflict is refused until `sync pick`.
+- **Import** appends ops like any local write and keeps the stamp a bundle carries.
+- **Credential history** holds one entry per connection id: the time of its first op, the fields of its newest, and
+  the newest issuer known, ties broken as derivation breaks them, so arrival order never changes it.
+
 ### 5.3 Pairing and recovery
 
 ```bash

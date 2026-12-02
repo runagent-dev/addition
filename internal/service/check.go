@@ -64,7 +64,14 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 	rows := []AccountCheck{}
 	for _, acct := range accts {
 		reason := ""
-		if live {
+		conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
+		if err != nil {
+			return nil, vaultError(err)
+		}
+		switch {
+		case live && conflict:
+			reason = "alias-conflict" // two accounts claim the alias; neither credential is sent
+		case live:
 			reason = a.liveCheck(ctx, s, acct)
 			if acct, err = a.store.GetAccount(ctx, acct.Provider, acct.Alias); err != nil {
 				return nil, vaultError(err)
@@ -76,7 +83,7 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 		}
 		ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
 		row := AccountCheck{
-			Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: a.statusOf(acct),
+			Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: a.statusOf(ctx, acct, cred, found),
 			AccessToken: accessTokenState(cred, found, s.now()), ExpiresAt: expiryOf(cred),
 			HasRefreshToken: cred.RefreshToken != "", Scopes: acct.Scopes, ScopesReady: ready, MissingScopes: missing,
 		}
@@ -161,6 +168,8 @@ func liveTokenReason(err error) string {
 	var refused *oauth.ProviderError
 	var unreachable *oauth.NetworkError
 	switch {
+	case errors.Is(err, proxy.ErrClientChanged):
+		return "client-changed"
 	case errors.Is(err, proxy.ErrNeedsReauth):
 		return "needs-reauth"
 	case errors.Is(err, proxy.ErrNoRefreshToken):

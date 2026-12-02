@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 )
@@ -78,4 +79,24 @@ func readDefaults(ctx context.Context, q querier) (map[string]string, error) {
 		out[strings.TrimPrefix(key, defaultAccountKey(""))] = alias
 	}
 	return out, rows.Err()
+}
+
+// AccountWithCredential reads an account and its credential in one read transaction, so the credential is the
+// one of the connection the account row names; found is false when it has no credential.
+func (s *Store) AccountWithCredential(ctx context.Context, provider, alias string) (acct Account, cred Credential, found bool, err error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Account{}, Credential{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	reader := s.ops
+	reader.q = tx
+	if acct, err = reader.GetAccount(ctx, provider, alias); err != nil {
+		return Account{}, Credential{}, false, err
+	}
+	cred, err = reader.GetCredential(ctx, acct.ID)
+	if errors.Is(err, ErrNotFound) {
+		return acct, Credential{}, false, nil
+	}
+	return acct, cred, err == nil, err
 }
