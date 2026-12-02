@@ -369,8 +369,9 @@ func (s *Store) ReadCallLog(ctx context.Context, fn func(CallLogView) error) err
 	return fn(view)
 }
 
-// AllSecrets is every credential the vault holds: each account's access and refresh token, each refresh token
-// parked on this device and each OAuth client secret.
+// AllSecrets is every credential the vault holds anywhere: each account's access and refresh token, each OAuth
+// client secret, each refresh token parked on this device, and every token or secret in the op log (which
+// covers conflicts and replaced credentials) or kept aside by the upgrade.
 func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
 	var secrets []string
 	rows, err := o.q.QueryContext(ctx, `SELECT account_id, access_token_encrypted, coalesce(refresh_token_encrypted, '') FROM credentials`)
@@ -406,7 +407,14 @@ func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
 		secrets = append(secrets, c.ClientSecret)
 	}
 	parked, err := o.parkedRefreshTokens(ctx)
-	return append(secrets, parked...), err
+	if err != nil {
+		return nil, err
+	}
+	logged, err := o.secretsInLog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(secrets, parked...), logged...), nil
 }
 
 // LastCallID is the id of the newest row, 0 for an empty log.

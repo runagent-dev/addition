@@ -409,6 +409,10 @@ func (s *Service) openOrCreateVault(ctx context.Context, keyFile bool) (*vault.S
 	if err != nil {
 		return nil, vaultError(err)
 	}
+	if err := s.classifyRefreshTokens(ctx, st); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
 	return st, nil
 }
 

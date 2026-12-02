@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 func homeRefreshSlot(connectionID string) slot {
@@ -98,4 +99,53 @@ func (o ops) parkedRefreshTokens(ctx context.Context) ([]string, error) {
 		out = append(out, p.Token)
 	}
 	return out, nil
+}
+
+// secretsInLog is every token and client secret the op log and the upgrade's parked rows still hold.
+func (o ops) secretsInLog(ctx context.Context) ([]string, error) {
+	ops, err := o.loadOps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, op := range ops {
+		switch op.Body.Kind {
+		case OpConnection:
+			var f ConnectionFields
+			if json.Unmarshal(op.Body.Fields, &f) == nil && f.Credential != nil {
+				out = append(out, f.Credential.AccessToken, f.Credential.RefreshToken)
+			}
+		case OpClient:
+			var f ClientFields
+			if json.Unmarshal(op.Body.Fields, &f) == nil {
+				out = append(out, f.ClientSecret)
+			}
+		}
+	}
+	rows, err := o.q.QueryContext(ctx, `SELECT record_id, body_encrypted FROM upgrade_parked`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var record, sealed string
+		if err := rows.Scan(&record, &sealed); err != nil {
+			return nil, err
+		}
+		plain, err := o.open(slot{"upgrade_parked", record, "body_encrypted"}, sealed)
+		if err != nil {
+			return nil, err
+		}
+		var legacy parkedLegacy
+		if err := json.Unmarshal([]byte(plain), &legacy); err != nil {
+			return nil, fmt.Errorf("%w: a parked legacy row is malformed", ErrCorrupt)
+		}
+		if legacy.Credential != nil {
+			out = append(out, legacy.Credential.AccessToken, legacy.Credential.RefreshToken)
+		}
+		if legacy.Client != nil {
+			out = append(out, legacy.Client.ClientSecret)
+		}
+	}
+	return slices.DeleteFunc(out, func(s string) bool { return s == "" }), rows.Err()
 }

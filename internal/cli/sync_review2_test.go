@@ -24,7 +24,9 @@ func TestARemoveIsRefusedWhenTheAccountWasReconnectedMeanwhile(t *testing.T) {
 	}
 }
 
-func TestOnlySiblingsOfTheRevokedClientAreInvalidated(t *testing.T) {
+// Google can revoke across the clients of one Cloud project, so a sibling with another or no stamp is still
+// treated as affected, and flagged as unverified.
+func TestSiblingsOfAnotherOrUnknownClientAreInvalidatedAndFlagged(t *testing.T) {
 	c, _ := googleSiblingsHarness(t)
 	c.attachApp("google-calendar", "work", workSubject)
 	c.stampedBy("google-drive", "work", "another-client.apps.googleusercontent.com")
@@ -35,11 +37,12 @@ func TestOnlySiblingsOfTheRevokedClientAreInvalidated(t *testing.T) {
 		Unverified      []string `json:"unverified_issuer"`
 	}](t, c.mustRun("accounts", "remove", "gmail:work", "--revoke", "--and-siblings"))
 
-	if !slices.Equal(out.AlsoInvalidated, []string{"google-calendar:work"}) || !slices.Equal(out.Unverified, []string{"google-calendar:work"}) {
-		t.Errorf("also_invalidated = %v, unverified_issuer = %v; want only the unstamped sibling, flagged as unverified", out.AlsoInvalidated, out.Unverified)
+	both := []string{"google-calendar:work", "google-drive:work"}
+	if !slices.Equal(out.AlsoInvalidated, both) || !slices.Equal(out.Unverified, both) {
+		t.Errorf("also_invalidated = %v, unverified_issuer = %v; want both siblings, both flagged", out.AlsoInvalidated, out.Unverified)
 	}
-	if got := statusOf(t, c, "google-drive:work"); got != "active" {
-		t.Errorf("drive status = %q; its grant came from another client, which the revocation does not reach", got)
+	if got := statusOf(t, c, "google-drive:work"); got != "needs-reauth" {
+		t.Errorf("drive status = %q, want needs-reauth", got)
 	}
 }
 

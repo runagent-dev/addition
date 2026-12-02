@@ -484,8 +484,9 @@ func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, n
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if newConnection || err != nil || !sameSyncedCredential(old, c) {
-		entry.connection = true
+	rotatedHome := err == nil && c.RefreshToken != "" && !c.RefreshPortable && old.RefreshToken != c.RefreshToken
+	if newConnection || err != nil || !sameSyncedCredential(old, c) || rotatedHome {
+		entry.connection = true // a rotated home refresh token gets a place in the log, though no op carries it
 	}
 	connection := acct.ConnectionID
 	if newConnection {

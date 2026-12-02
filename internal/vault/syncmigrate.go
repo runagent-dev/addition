@@ -111,9 +111,11 @@ func (s *Store) RefreshClassificationPending(ctx context.Context) (bool, error) 
 }
 
 // ClassifyRefreshTokens marks portable every OAuth refresh token kept home whose provider portable says does
-// not rotate, so it syncs; the others stay home. It runs once after an upgrade.
+// not rotate, so it syncs; the others stay home. A token whose op would be too large stays home too, with an
+// upgrade note, so classification never fails on a legacy row. It runs once after an upgrade.
 func (s *Store) ClassifyRefreshTokens(ctx context.Context, portable func(provider string) bool) error {
 	return s.WithImmediateTx(ctx, func(tx *Tx) error {
+		var notes []string
 		accounts, err := tx.ListAccounts(ctx, "")
 		if err != nil {
 			return err
@@ -127,13 +129,36 @@ func (s *Store) ClassifyRefreshTokens(ctx context.Context, portable func(provide
 				return err
 			}
 			cred.RefreshPortable = true
+			if !legacyConnectionFits(a, cred, true) {
+				notes = append(notes, fmt.Sprintf("%s:%s has a refresh token too large to sync; it stays on this device", a.Provider, a.Alias))
+				continue
+			}
 			if err := tx.RefreshCredential(ctx, a.ID, cred); err != nil {
 				return err
 			}
 		}
+		if err := tx.addUpgradeNotes(ctx, notes); err != nil {
+			return err
+		}
 		_, err = tx.q.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaRefreshUnclassified)
 		return err
 	})
+}
+
+// addUpgradeNotes appends notes to what the upgrade has to tell doctor.
+func (o ops) addUpgradeNotes(ctx context.Context, notes []string) error {
+	if len(notes) == 0 {
+		return nil
+	}
+	held, err := o.upgradeNotes(ctx)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(append(held, notes...))
+	if err != nil {
+		return err
+	}
+	return setMeta(ctx, o.q, metaUpgradeNotes, string(data))
 }
 
 func (o ops) assignRecordIDs(ctx context.Context) error {
@@ -273,14 +298,7 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 		notes = append(notes, fmt.Sprintf("%s:%s held more than one sync op can carry; it was kept aside and needs a reconnect: run `addition connect %s --as %s`",
 			a.Provider, a.Alias, a.Provider, a.Alias))
 	}
-	if len(notes) == 0 {
-		return nil
-	}
-	data, err := json.Marshal(notes)
-	if err != nil {
-		return err
-	}
-	return setMeta(ctx, o.q, metaUpgradeNotes, string(data))
+	return o.addUpgradeNotes(ctx, notes)
 }
 
 // legacyConnectionFits reports whether the account's connection op, as the seed will write it, passes validation.
@@ -330,8 +348,10 @@ func (o ops) parkLegacy(ctx context.Context, record string, legacy parkedLegacy)
 }
 
 // UpgradeNotes says what the upgrade to sync had to drop and what to do about it.
-func (s *Store) UpgradeNotes(ctx context.Context) ([]string, error) {
-	raw, err := getMeta(ctx, s.q, metaUpgradeNotes)
+func (s *Store) UpgradeNotes(ctx context.Context) ([]string, error) { return s.upgradeNotes(ctx) }
+
+func (o ops) upgradeNotes(ctx context.Context) ([]string, error) {
+	raw, err := getMeta(ctx, o.q, metaUpgradeNotes)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}

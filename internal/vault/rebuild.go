@@ -278,8 +278,8 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, w Accou
 	if f.refreshable() && held && sameConnection && existing.RefreshToken == next.RefreshToken {
 		next.AccessToken, next.ExpiresAt = existing.AccessToken, existing.ExpiresAt
 	}
-	if held && sameCredential(existing, next) {
-		return nil
+	if held && sameConnection && sameCredential(existing, next) {
+		return nil // a new connection always gets a new revision, even with the same token
 	}
 	next, err = normalizeCredential(next)
 	if err != nil {

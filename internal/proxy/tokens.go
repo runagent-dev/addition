@@ -102,10 +102,10 @@ func (m *TokenManager) access(ctx context.Context, retried bool) (string, error)
 
 // issuerReplaced reports whether cred's refresh token was issued by a client other than the stored one, which
 // makes even its unexpired access token unusable here. With no stored client the issuer cannot be confirmed,
-// so it counts as replaced; a client that cannot be read is an error. A token never refreshed is exempt.
+// so it counts as replaced; a client that cannot be read is an error. Only a credential with no refresh token
+// is exempt, whatever the provider says about refreshing.
 func (m *TokenManager) issuerReplaced(ctx context.Context, store credentialReader, cred vault.Credential) (bool, error) {
-	if cred.Kind == vault.KindAPIKey || cred.RefreshToken == "" || cred.IssuerClientID == "" ||
-		m.Provider.OAuth2 == nil || !m.Provider.OAuth2.RefreshSupported {
+	if cred.Kind == vault.KindAPIKey || cred.RefreshToken == "" || cred.IssuerClientID == "" {
 		return false, nil
 	}
 	client, err := store.GetOAuthClient(ctx, m.Provider.IdentityRoot)
@@ -295,8 +295,8 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			_, err := tx.UpdateAccount(ctx, acct)
 			return err
 		}
-		if cred.RefreshToken == "" {
-			failure = ErrNoRefreshToken
+		if cred.RefreshToken == "" || m.Provider.OAuth2 == nil || !m.Provider.OAuth2.RefreshSupported {
+			failure = ErrNoRefreshToken // a provider that never refreshes is never sent a refresh token
 			return nil
 		}
 		client, err := tx.GetOAuthClient(ctx, m.Provider.IdentityRoot)

@@ -163,7 +163,7 @@ func (a *accountSession) grantSiblings(ctx context.Context, acct vault.Account, 
 	for _, other := range all {
 		otherProvider, known := a.catalog.Provider(other.Provider)
 		if other.ID != acct.ID && known && otherProvider.IdentityRoot == provider.IdentityRoot && sameIdentity(acct, other) &&
-			a.holdsGrant(ctx, other) && a.mayShareGrant(ctx, other, cred.IssuerClientID) {
+			a.holdsGrant(ctx, other) {
 			siblings = append(siblings, other)
 		}
 	}
@@ -177,17 +177,11 @@ func (a *accountSession) holdsGrant(ctx context.Context, acct vault.Account) boo
 	return err != nil || !found || cred.Kind != vault.KindAPIKey
 }
 
-// mayShareGrant reports whether other's credential could come from the same grant as one issued by issuer:
-// not when both stamps are known and differ, since a grant belongs to one client.
-func (a *accountSession) mayShareGrant(ctx context.Context, other vault.Account, issuer string) bool {
-	cred, found, err := a.credential(ctx, other)
-	return err != nil || !found || issuer == "" || cred.IssuerClientID == "" || cred.IssuerClientID == issuer
-}
-
-// issuerUnknown reports whether the revoked credential or other's lacks a stamp, so their sharing a grant is a guess.
+// issuerUnknown reports whether other's grant is not known to come from the revoked credential's client: either
+// lacks a stamp, or they differ. Google revokes across the clients of one Cloud project, so it is still marked.
 func (a *accountSession) issuerUnknown(ctx context.Context, other vault.Account, issuer string) bool {
 	cred, found, err := a.credential(ctx, other)
-	return issuer == "" || err != nil || !found || cred.IssuerClientID == ""
+	return issuer == "" || err != nil || !found || cred.IssuerClientID != issuer
 }
 
 // sameIdentity compares stable subjects; when either account lacks one it falls back to the display identity.

@@ -321,10 +321,20 @@ Details the sections above leave open, fixed by S1a (`internal/vault`):
   together.
 - **Upgrades** normalise legacy rows (token types, long identities). A connection whose whole op would be too large
   is kept sealed in `upgrade_parked`, slimmed to what syncs, marked needs-reauth, and `doctor` shows why. Every
-  command that opens the vault, `doctor` included, classifies the upgraded refresh tokens once. Export bundles now carry each credential's issuing client (an optional
+  command that opens the vault, `doctor` and `vault import` included, classifies the upgraded refresh tokens once; a
+  token whose portable op would be too large stays home with a note, and classification never blocks a command. Export bundles now carry each credential's issuing client (an optional
   field; older bundles import unstamped).
-- **Revocation siblings** are only accounts whose grant can share the revoked one's client: a sibling stamped with
-  another client is left alone, and an unstamped one is marked but listed as `unverified_issuer`.
+- **Revocation siblings** are every account of the same identity root and subject: Google can revoke across the
+  clients of one Cloud project, so a sibling stamped with another client, or none, is marked too and listed as
+  `unverified_issuer`.
+- **Stamps** belong to the refresh token: a reconnect that keeps the old one keeps its stamp; with no refresh token old
+  or new, the stamp is the client that issued the new access token. A provider with `refresh_supported: false` is
+  never sent a refresh token, and the issuer check covers every credential that holds one.
+- **Positions:** a rotated home refresh token appends a connection op (no token in it), and a merged connection with
+  a new connection id always bumps the local credential revision, so a judgement of the old connection never lands
+  on the new one.
+- **Redaction** covers every secret the vault holds anywhere: the tables, the op log, parked home tokens and the
+  upgrade's parked rows.
 - **Import** appends ops like any local write and keeps the stamp a bundle carries.
 - **Credential history** holds one entry per connection id: the time of its first op, the fields of its newest, and
   the newest issuer known, ties broken as derivation breaks them, so arrival order never changes it.

@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"strings"
@@ -217,5 +218,62 @@ func TestAMissingClientFailsClosedForAStampedCredential(t *testing.T) {
 
 	if err == nil || got != "" || f.status() != vault.AccountNeedsReauth {
 		t.Errorf("Access = %q, %v, status %s; with no client the issuer cannot be confirmed, so nothing is sent", got, err, f.status())
+	}
+}
+
+// noRefreshProvider is the fixture's provider marked as one that never refreshes, as GitHub OAuth is.
+func noRefreshProvider(f *vaultFixture) {
+	p := *f.provider
+	oauth2 := *p.OAuth2
+	oauth2.RefreshSupported = false
+	p.OAuth2 = &oauth2
+	f.provider = &p
+}
+
+func TestAProviderThatNeverRefreshesNeverSubmitsARefreshToken(t *testing.T) {
+	f := newVaultFixture(t, stamped(clientID))
+	noRefreshProvider(f)
+
+	if _, err := f.manager(f.store).Access(context.Background()); err == nil {
+		t.Error("an expired token of a provider that cannot refresh was handed out")
+	}
+	if f.endpoint.hits.Load() != 0 {
+		t.Errorf("the token endpoint saw %d requests from a provider with refresh_supported: false", f.endpoint.hits.Load())
+	}
+}
+
+func TestTheIssuerCheckCoversEveryRefreshTokenWhateverTheProvider(t *testing.T) {
+	cred := stamped("old-client.apps.example")
+	cred.ExpiresAt = t0.Add(time.Hour)
+	f := newVaultFixture(t, cred)
+	noRefreshProvider(f)
+
+	if _, err := f.manager(f.store).Access(context.Background()); !errors.Is(err, proxy.ErrClientChanged) {
+		t.Errorf("err = %v, want ErrClientChanged for a refresh token from a replaced client", err)
+	}
+}
+
+func TestAMergedReconnectWithTheSameTokenIsANewRevision(t *testing.T) {
+	ctx := context.Background()
+	f := newVaultFixture(t, vault.Credential{Kind: vault.KindAPIKey, AccessToken: oldAccess})
+	m := f.manager(f.store)
+	if _, err := m.Access(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acct, _ := f.store.GetAccount(ctx, "gmail", "work")
+	fields, _ := json.Marshal(vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: "00000000-0000-4000-8000-00000000c0de",
+		Identity: acct.Identity, Scopes: acct.Scopes, Status: vault.AccountActive,
+		Credential: &vault.CredentialFields{Kind: vault.KindAPIKey, TokenType: "Bearer", AccessToken: oldAccess}})
+	reconnect := vault.Op{Author: "00000000-0000-4000-8000-0000000000aa", Seq: 1, Body: vault.OpBody{Version: vault.OpVersion,
+		HLC: vault.HLC{Wall: t0.Add(time.Minute).UnixMilli()}, Origin: "00000000-0000-4000-8000-0000000000aa", Record: acct.RecordID,
+		Kind: vault.OpConnection, Fields: fields}}
+	if err := f.store.MergeOps(ctx, []vault.Op{reconnect}, func(string) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = m.Renew(ctx, oldAccess)
+
+	if f.status() != vault.AccountActive {
+		t.Error("a 401 judged on the old connection marked the new connection needs-reauth")
 	}
 }

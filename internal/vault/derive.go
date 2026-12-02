@@ -304,12 +304,15 @@ func resolveClients(puts []clientPut) (ClientRecord, []clientPut) {
 		}
 		current = &put
 		currentIDs[put.Record] = true
+		for record, p := range lost {
+			if sameClient(p, put) { // the winning line adopted this loser's client: resolved for good
+				delete(lost, record)
+			}
+		}
 	}
 	out := make([]clientPut, 0, len(lost))
 	for _, put := range lost {
-		if !sameClient(*current, put) { // a line that ended on the winner's exact client is not in conflict
-			out = append(out, put)
-		}
+		out = append(out, put)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Record < out[j].Record })
 	return ClientRecord{RecordID: current.Record, ClientFields: current.Fields}, out

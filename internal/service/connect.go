@@ -458,7 +458,7 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 			IssuerClientID: t.client.ID, RefreshPortable: !t.provider.OAuth2.RotatesRefreshTokens()}
 		if cred.RefreshToken == "" && saved.sameSubject {
 			// The stamp belongs to the refresh token: the one kept keeps the client that issued it.
-			if old, err := tx.GetCredential(ctx, acct.ID); err == nil {
+			if old, err := tx.GetCredential(ctx, acct.ID); err == nil && old.RefreshToken != "" {
 				cred.RefreshToken, cred.IssuerClientID = old.RefreshToken, old.IssuerClientID
 			}
 		}
