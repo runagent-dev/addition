@@ -317,7 +317,7 @@ func newVaultImportCmd(d deps) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&o.skipExisting, "skip-existing", false, "keep accounts and clients already here, and skip the bundle's")
 	cmd.Flags().BoolVar(&o.replace, "replace", false, "replace accounts and clients already here with the bundle's")
-	cmd.Flags().BoolVar(&o.keyFile, "key-file", false, "when this creates the vault, keep its master key in a 0600 file (as `addition init --key-file`)")
+	cmd.Flags().BoolVar(&o.keyFile, "key-file", false, "when this creates the vault, keep its master key in a 0600 file, as init --key-file does")
 	cmd.MarkFlagsMutuallyExclusive("skip-existing", "replace")
 	return cmd
 }
