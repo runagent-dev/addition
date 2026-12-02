@@ -96,6 +96,7 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, err
 	}
 	defer st.Close()
+	s.syncBeforeRead(ctx, c, st, false)
 	target, err := loadTarget(ctx, st, provider, f.Alias)
 	if err != nil {
 		return ConnectOutcome{}, err

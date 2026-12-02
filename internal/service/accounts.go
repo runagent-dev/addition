@@ -41,6 +41,8 @@ type accountSession struct {
 	store   *vault.Store
 	// clients caches the stored OAuth clients by identity root, read on first need.
 	clients map[string]vault.OAuthClient
+	// pullOnce pulls from the sync mailbox, once per session, when an alias is not found; nil without sync.
+	pullOnce func(context.Context) bool
 }
 
 func (s *Service) openAccountSession(ctx context.Context) (*accountSession, error) {
@@ -52,7 +54,25 @@ func (s *Service) openAccountSession(ctx context.Context) (*accountSession, erro
 	if err != nil {
 		return nil, err
 	}
-	return &accountSession{catalog: c, store: st}, nil
+	s.syncBeforeRead(ctx, c, st, false)
+	pulled := false
+	pull := func(ctx context.Context) bool {
+		if pulled {
+			return false
+		}
+		pulled = true
+		return s.syncBeforeRead(ctx, c, st, true)
+	}
+	return &accountSession{catalog: c, store: st, pullOnce: pull}, nil
+}
+
+// getAccount reads provider:alias, pulling from the mailbox once when it is unknown here.
+func (a *accountSession) getAccount(ctx context.Context, provider, alias string) (vault.Account, error) {
+	acct, err := a.store.GetAccount(ctx, provider, alias)
+	if errors.Is(err, vault.ErrNotFound) && a.pullOnce != nil && a.pullOnce(ctx) {
+		acct, err = a.store.GetAccount(ctx, provider, alias)
+	}
+	return acct, err
 }
 
 // account loads the app account a reference names. An account stored under an identity root, as
@@ -74,7 +94,7 @@ func (a *accountSession) storedAccount(ctx context.Context, ref string) (vault.A
 	if err != nil {
 		return vault.Account{}, err
 	}
-	acct, err := a.store.GetAccount(ctx, r.provider, r.alias)
+	acct, err := a.getAccount(ctx, r.provider, r.alias)
 	if errors.Is(err, vault.ErrNotFound) {
 		return vault.Account{}, a.missingAccount(r)
 	}

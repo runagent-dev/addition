@@ -13,6 +13,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/runagent-dev/addition/internal/service"
 )
 
 // Run executes addition with args and returns the process exit code. Cancelling ctx interrupts the command.
@@ -39,7 +41,8 @@ func executeContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	out := &trackingWriter{w: stdout}
 
-	root := newRoot(d)
+	s := d.service()
+	root := newRootFor(d, s)
 	root.SetArgs(args)
 	root.SetOut(out)
 	root.SetErr(stderr)
@@ -47,7 +50,10 @@ func executeContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		root.SetIn(d.stdin)
 	}
 
-	err := root.ExecuteContext(ctx)
+	ran, err := root.ExecuteContextC(ctx)
+	if ran != nil {
+		pushAfterWrite(ran, s)
+	}
 	if out.err != nil {
 		err = &Error{Code: "output", Message: "writing output: " + out.err.Error(), Exit: ExitInternal}
 	}
@@ -59,8 +65,9 @@ func executeContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	return ExitOK
 }
 
-func newRoot(d deps) *cobra.Command {
-	s := d.service()
+func newRoot(d deps) *cobra.Command { return newRootFor(d, d.service()) }
+
+func newRootFor(d deps, s *service.Service) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "addition",
 		Short:         "Give coding agents authenticated access to your accounts",
@@ -82,7 +89,16 @@ func newRoot(d deps) *cobra.Command {
 		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
 		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
 	)
-	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s), newUICmd(s, d))
+	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s), newUICmd(s, d), newSyncCmd(s))
+	for _, c := range root.Commands() {
+		switch c.Name() {
+		case "connect", "accounts", "auth", "client", "call", "tools", "vault":
+			if c.Annotations == nil {
+				c.Annotations = map[string]string{}
+			}
+			c.Annotations[syncAnnotation] = syncWrites
+		}
+	}
 	return root
 }
 

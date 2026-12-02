@@ -20,7 +20,16 @@ var (
 	// ErrClientChanged is a refresh token issued by an OAuth client other than the stored one, which is never
 	// refreshed with the stored one. It is a kind of ErrNeedsReauth.
 	ErrClientChanged = fmt.Errorf("the credential was issued by an OAuth client that has since been replaced: %w", ErrNeedsReauth)
+	// ErrRefreshOwnedElsewhere is a rotating refresh token another device of the sync group keeps.
+	ErrRefreshOwnedElsewhere = errors.New("the refresh token stays on another device")
 )
+
+// OwnedElsewhere names the device that keeps the refresh token; it is ErrRefreshOwnedElsewhere.
+type OwnedElsewhere struct{ Home string }
+
+func (e *OwnedElsewhere) Error() string { return ErrRefreshOwnedElsewhere.Error() }
+
+func (e *OwnedElsewhere) Is(target error) bool { return target == ErrRefreshOwnedElsewhere }
 
 // RequestError is a request addition refuses to send. Code is a stable machine-readable identifier
 // and Message never repeats the caller's path, query, header values or URL userinfo.
