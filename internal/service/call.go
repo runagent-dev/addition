@@ -195,8 +195,7 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	if err != nil {
 		failure := callFailure(acct, provider, err)
 		attempted, sent := errors.AsType[*proxy.Attempted](err)
-		_, unrenewed := errors.AsType[*proxy.AuthFailure](err)
-		if sent && unrenewed {
+		if sent && answered(attempted.Attempts) {
 			calls.finishUnread(ctx, attempted.Status, attempted.Attempts, failure)
 			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
 		} else if sent {
@@ -222,6 +221,10 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	}
 	return saved, nil
 }
+
+// answered reports a call whose last attempt got a response, such as a 401 that could not be renewed or a
+// 429 whose wait was interrupted: it is logged as finished with that status.
+func answered(attempts []int) bool { return len(attempts) > 0 && attempts[len(attempts)-1] != 0 }
 
 // sealCallError lets only addition's own errors out of a call whose request was sent, so no Go or upstream error text can reach the user.
 func sealCallError(ctx context.Context, err error) *Error {

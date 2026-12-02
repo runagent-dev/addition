@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS call_log (
     created_at         TEXT NOT NULL,
     purged_through     TEXT NOT NULL DEFAULT '',
     purged_rows        INTEGER NOT NULL DEFAULT 0,
+    details_withheld   INTEGER NOT NULL DEFAULT 0,
     sealed             TEXT NOT NULL DEFAULT '',
     prev_hash          TEXT NOT NULL DEFAULT '',
     row_hash           TEXT NOT NULL DEFAULT ''
@@ -27,6 +28,3 @@ CREATE TABLE IF NOT EXISTS call_log (
 
 CREATE INDEX IF NOT EXISTS call_log_by_call ON call_log (call_id);
 CREATE INDEX IF NOT EXISTS call_log_by_time ON call_log (created_at);
-
--- The head is sealed with a MAC once the vault is unlocked; until then it awaits its genesis value.
-INSERT INTO meta (key, value) VALUES ('call_log_head', 'pending') ON CONFLICT (key) DO NOTHING;

@@ -37,7 +37,8 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `upstream-error`, `unsupported-encoding` | 4 or 5 | Read the body on stdout; a compressed response is withheld |
 | `network`, `credential-echo` | 5 | Retry later |
 | `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
-| `vault-busy`, `log-unavailable` | 1 | Retry; nothing was sent |
+| `log-unavailable` | 1 | Nothing was sent; retry |
+| `vault-busy` | 1 | Another process holds the vault. A request may already have gone out (a renewal after a 401 can hit this): ask the user to check `addition log` before retrying a write |
 | `log-tampered` | 1 | The call log was changed outside addition: tell the user |
 | `not-initialized` | 2 | `addition init` |
 | `human-only`, `no-terminal` | 6 | Only a person at a terminal may run this: give the user the command |

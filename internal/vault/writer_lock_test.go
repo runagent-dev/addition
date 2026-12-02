@@ -13,12 +13,12 @@ func TestWriterLockOutlivesCallerCancellation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, dbFile), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	holder, err := openDB(context.Background(), home)
+	holder, err := openDB(context.Background(), &homeDir{path: home}, Env{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer holder.Close()
-	contender, err := openDB(context.Background(), home)
+	contender, err := openDB(context.Background(), &homeDir{path: home}, Env{})
 	if err != nil {
 		t.Fatal(err)
 	}

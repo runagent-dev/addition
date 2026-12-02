@@ -275,10 +275,19 @@ func logUnavailable(err error) *Error {
 		Message: "the call could not be recorded in the call log, so it was not sent; `addition doctor` checks the vault"}
 }
 
-// sealed is the row for event with d as its details, every value scrubbed of secrets.
+// sealed is the row for event with d as its details, every value scrubbed of secrets. When the vault's
+// credentials could not be read, nothing can be scrubbed for sure: the row keeps its plain columns only,
+// without the claimed agent or a refused call's host, and is marked as withheld.
 func (l *callLog) sealed(event string, d CallDetails, secrets []string) (vault.CallRecord, error) {
 	row := l.row
 	row.Event = event
+	if l.unsure {
+		row.DetailsWithheld, row.ClaimedAgent = true, ""
+		if event == vault.CallRefused {
+			row.Host = ""
+		}
+		return row, nil
+	}
 	row.Host, row.ClaimedAgent = scrub(row.Host, secrets), scrub(row.ClaimedAgent, secrets)
 	d.Path, d.Cwd, d.ParentProcess, d.Error = scrub(d.Path, secrets), scrub(d.Cwd, secrets), scrub(d.ParentProcess, secrets), scrub(d.Error, secrets)
 	details, err := json.Marshal(d)
@@ -364,9 +373,11 @@ func scrubName(name string, secrets []string) string {
 
 // credentialHeaders carry credentials by definition; the log keeps their names only.
 var credentialHeaders = map[string]bool{
-	"Authorization": true, "Proxy-Authorization": true, "Cookie": true, "Set-Cookie": true,
-	"Proxy-Authenticate": true, "Www-Authenticate": true,
+	"Cookie": true, "Set-Cookie": true, "Proxy-Authenticate": true, "Www-Authenticate": true,
 }
+
+// omittedHeaders carry the token itself, so the log keeps not even their names.
+var omittedHeaders = map[string]bool{"Authorization": true, "Proxy-Authorization": true}
 
 func scrubHeader(h http.Header, secrets []string) http.Header {
 	if len(h) == 0 {
@@ -374,6 +385,9 @@ func scrubHeader(h http.Header, secrets []string) http.Header {
 	}
 	out := make(http.Header, len(h))
 	for name, values := range h {
+		if omittedHeaders[http.CanonicalHeaderKey(name)] {
+			continue
+		}
 		key := scrubName(name, secrets)
 		for _, v := range values {
 			if credentialHeaders[http.CanonicalHeaderKey(name)] {

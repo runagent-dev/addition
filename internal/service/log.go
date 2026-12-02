@@ -59,6 +59,8 @@ type LoggedEvent struct {
 	ResponseTruncated bool      `json:"response_truncated,omitempty"`
 	ClaimedAgent      string    `json:"claimed_agent,omitempty"`
 	PurgedRows        int64     `json:"purged_rows,omitempty"`
+	// DetailsWithheld marks an event stored without details, because the vault's credentials could not be read to scrub them.
+	DetailsWithheld bool `json:"details_withheld,omitempty"`
 }
 
 // LoggedEventDetail is an event with its sealed details opened.
@@ -147,7 +149,7 @@ func (l *callLogSession) event(r vault.CallRecord) LoggedEvent {
 		AccountID: r.AccountID, Operation: r.OperationID, Method: r.Method, Host: r.Host, Status: r.Status,
 		DurationMS: r.DurationMS, RequestBytes: r.RequestBytes, ResponseBytes: r.ResponseBytes,
 		RequestTruncated: r.RequestTruncated, ResponseTruncated: r.ResponseTruncated, ClaimedAgent: r.ClaimedAgent,
-		PurgedRows: r.PurgedRows,
+		PurgedRows: r.PurgedRows, DetailsWithheld: r.DetailsWithheld,
 	}
 }
 
@@ -297,11 +299,19 @@ func statusMatcher(status string) (func(CallSummary) bool, error) {
 	return nil, usageError("--status takes an HTTP status (404), a class (4xx) or finished, failed, refused, incomplete")
 }
 
-// FollowCallLog passes each new event to emit, in order, until ctx ends. Only app, account and agent filter it.
+// FollowCallLog passes each new event to emit, in order, until ctx ends; ending that way, at any point, is
+// not an error. Only app, account and agent filter it.
 func (s *Service) FollowCallLog(ctx context.Context, f LogFilter, emit func(LoggedEvent) error) error {
 	if f.Status != "" || !f.Since.IsZero() || !f.Until.IsZero() || f.Limit != 0 {
 		return usageError("--follow takes only --app, --account and --agent")
 	}
+	if err := s.follow(ctx, f, emit); err != nil && ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) follow(ctx context.Context, f LogFilter, emit func(LoggedEvent) error) error {
 	l, err := s.openCallLog(ctx)
 	if err != nil {
 		return err
@@ -548,6 +558,9 @@ func inDataDir(env vault.Env, root *os.Root) bool {
 	home, err := vault.ResolveHome(env)
 	if err != nil {
 		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		home = resolved
 	}
 	found := false
 	_ = filepath.WalkDir(home, func(_ string, d fs.DirEntry, err error) error {

@@ -15,6 +15,8 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/runagent-dev/addition/internal/crypto"
 )
 
 const dbFile = "addition.db"
@@ -80,12 +82,12 @@ func mustLoadMigrations() []migration {
 	return out
 }
 
-func openDB(ctx context.Context, home string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dsn(home))
+func openDB(ctx context.Context, home *homeDir, env Env) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dsn(home.path))
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(ctx, db); err != nil {
+	if err := migrate(ctx, db, func(rec initRecords) (crypto.Key, error) { return unlock(env, home, rec) }); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -154,9 +156,13 @@ func withWriterLock(ctx context.Context, db *sql.DB, fn func() error) error {
 	return fn()
 }
 
-// migrate applies pending migrations forward-only, inside one immediate transaction.
-// Cancelling ctx stops the wait for the lock; a migration that holds it runs to its commit.
-func migrate(ctx context.Context, db *sql.DB) error {
+// callLogMigration creates the call log, whose genesis head needs the master key.
+const callLogMigration = 5
+
+// migrate applies pending migrations forward-only, inside one immediate transaction. The call log's genesis
+// head is sealed in the same transaction, with the key unlockKey resolves for an initialised vault; a vault
+// whose key cannot be had is not migrated. Cancelling ctx stops the wait for the lock; a migration that holds it runs to its commit.
+func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypto.Key, error)) error {
 	tx, err := beginInterruptibleWriterTx(ctx, db)
 	if err != nil {
 		return fmt.Errorf("open vault database: %w", err)
@@ -181,11 +187,35 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 			return fmt.Errorf("apply migration %03d: %w", m.version, err)
 		}
+		if m.version == callLogMigration {
+			if err := sealMigratedGenesis(ctx, tx, unlockKey); err != nil {
+				return err
+			}
+		}
 	}
 	if err := setMeta(ctx, tx, metaSchemaVersion, strconv.Itoa(SchemaVersion)); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// sealMigratedGenesis writes the genesis head of an initialised vault's new call log. An empty vault has
+// no key yet; init seals its genesis head with the key it creates.
+func sealMigratedGenesis(ctx context.Context, tx *sql.Tx, unlockKey func(initRecords) (crypto.Key, error)) error {
+	if _, err := getMeta(ctx, tx, metaVaultID); errors.Is(err, ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	rec, found, err := loadInitRecords(ctx, tx)
+	if err != nil || !found {
+		return err
+	}
+	key, err := unlockKey(rec)
+	if err != nil {
+		return fmt.Errorf("upgrading the vault needs its master key: %w", err)
+	}
+	return ops{q: tx, key: key, vaultID: rec.vaultID}.sealGenesisHead(ctx)
 }
 
 func schemaVersion(ctx context.Context, q querier) (int, error) {

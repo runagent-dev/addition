@@ -63,7 +63,9 @@ type CallRecord struct {
 	// PurgedThrough is, on a purged row, the row_hash of the last row the purge removed.
 	PurgedThrough string
 	PurgedRows    int64
-	Details       []byte
+	// DetailsWithheld marks a row stored without its sealed details, because they could not be made safe to keep.
+	DetailsWithheld bool
+	Details         []byte
 }
 
 func callSlot(id int64) slot { return slot{"call_log", strconv.FormatInt(id, 10), "sealed"} }
@@ -112,10 +114,11 @@ func (o ops) appendRow(ctx context.Context, r CallRecord, prev string) (int64, e
 	_, err = o.q.ExecContext(ctx, `
 		UPDATE call_log SET account_id = ?, provider = ?, operation_id = ?, method = ?, host = ?, status = ?,
 			duration_ms = ?, request_bytes = ?, response_bytes = ?, request_truncated = ?, response_truncated = ?,
-			claimed_agent = ?, purged_through = ?, purged_rows = ?, sealed = ?, prev_hash = ?, row_hash = ?
+			claimed_agent = ?, purged_through = ?, purged_rows = ?, details_withheld = ?, sealed = ?, prev_hash = ?, row_hash = ?
 		WHERE id = ?`,
 		r.AccountID, r.Provider, r.OperationID, r.Method, r.Host, r.Status, r.DurationMS, r.RequestBytes, r.ResponseBytes,
-		r.RequestTruncated, r.ResponseTruncated, r.ClaimedAgent, r.PurgedThrough, r.PurgedRows, row.sealed, row.prevHash, row.rowHash, row.ID)
+		r.RequestTruncated, r.ResponseTruncated, r.ClaimedAgent, r.PurgedThrough, r.PurgedRows, r.DetailsWithheld,
+		row.sealed, row.prevHash, row.rowHash, row.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -128,32 +131,11 @@ func (o ops) callLogHeadValue(id int64, rowHash string) string {
 	return ref + ":" + o.chainMAC("head", ref)
 }
 
-// pendingGenesis is the head the migration writes, before the vault's key can seal the genesis head.
-const pendingGenesis = "pending"
-
 // genesisHead is the head of a log that never held a row.
 func (o ops) genesisHead() string { return o.callLogHeadValue(0, "") }
 
 func (o ops) sealGenesisHead(ctx context.Context) error {
 	return setMeta(ctx, o.q, metaCallLogHead, o.genesisHead())
-}
-
-// sealPendingGenesis replaces the head a migration left with the genesis head, once, while the log is empty.
-func (s *Store) sealPendingGenesis(ctx context.Context) error {
-	if head, err := getMeta(ctx, s.q, metaCallLogHead); err != nil || head != pendingGenesis {
-		return nil
-	}
-	return s.WithImmediateTx(ctx, func(tx *Tx) error {
-		head, err := getMeta(ctx, tx.q, metaCallLogHead)
-		if err != nil || head != pendingGenesis {
-			return err
-		}
-		var rows int
-		if err := tx.q.QueryRowContext(ctx, `SELECT count(*) FROM call_log`).Scan(&rows); err != nil || rows > 0 {
-			return err
-		}
-		return tx.sealGenesisHead(ctx)
-	})
 }
 
 // checkedHead is the row_hash the next row links to: the newest row's, once the head's MAC holds, the head
@@ -197,7 +179,7 @@ func (o ops) callRowHash(r storedCall) string {
 		r.OperationID, r.Method, r.Host, strconv.Itoa(r.Status), strconv.FormatInt(r.DurationMS, 10),
 		strconv.FormatInt(r.RequestBytes, 10), strconv.FormatInt(r.ResponseBytes, 10),
 		strconv.FormatBool(r.RequestTruncated), strconv.FormatBool(r.ResponseTruncated), r.ClaimedAgent,
-		r.createdAt, r.PurgedThrough, strconv.FormatInt(r.PurgedRows, 10), r.sealed)
+		r.createdAt, r.PurgedThrough, strconv.FormatInt(r.PurgedRows, 10), strconv.FormatBool(r.DetailsWithheld), r.sealed)
 }
 
 // chainMAC is an HMAC over length-prefixed parts, keyed by the chain key.
@@ -236,7 +218,7 @@ type CallQuery struct {
 
 const callColumns = `id, call_id, event, account_id, provider, operation_id, method, host, status, duration_ms,
 	request_bytes, response_bytes, request_truncated, response_truncated, claimed_agent, created_at,
-	purged_through, purged_rows, sealed, prev_hash, row_hash`
+	purged_through, purged_rows, details_withheld, sealed, prev_hash, row_hash`
 
 // CallEvents passes each matching row to fn, newest first unless q.Ascending, until fn returns false.
 func (o ops) CallEvents(ctx context.Context, q CallQuery, fn func(CallRecord) bool) error {
@@ -321,7 +303,7 @@ func scanCall(row scanner) (storedCall, error) {
 	var r storedCall
 	err := row.Scan(&r.ID, &r.CallID, &r.Event, &r.AccountID, &r.Provider, &r.OperationID, &r.Method, &r.Host, &r.Status,
 		&r.DurationMS, &r.RequestBytes, &r.ResponseBytes, &r.RequestTruncated, &r.ResponseTruncated, &r.ClaimedAgent,
-		&r.createdAt, &r.PurgedThrough, &r.PurgedRows, &r.sealed, &r.prevHash, &r.rowHash)
+		&r.createdAt, &r.PurgedThrough, &r.PurgedRows, &r.DetailsWithheld, &r.sealed, &r.prevHash, &r.rowHash)
 	if err != nil {
 		return r, err
 	}
@@ -441,8 +423,13 @@ func (s *Store) VerifyCallLog(ctx context.Context) (int, error) {
 	if err != nil {
 		return count, err
 	}
-	_, err = o.checkedHead(ctx)
-	return count, err
+	if _, err = o.checkedHead(ctx); err != nil {
+		return count, err
+	}
+	if _, authentic, err := o.callLogRetention(ctx); err != nil || !authentic {
+		return count, errors.Join(err, fmt.Errorf("%w (its retention record)", ErrCallLogTampered))
+	}
+	return count, nil
 }
 
 // walkChain checks every row up to id through, from the start of the chain, and counts them.
@@ -483,110 +470,140 @@ func (o ops) walkChain(ctx context.Context, through int64) (int, error) {
 	return count, nil
 }
 
-// CallLogRetention is how many days calls are kept.
+// CallLogRetention is how many days calls are kept; a retention record whose MAC fails is reported as tamper.
 func (s *Store) CallLogRetention(ctx context.Context) (int, error) {
-	return callLogRetention(ctx, s.q)
+	days, authentic, err := s.callLogRetention(ctx)
+	if err == nil && !authentic {
+		err = fmt.Errorf("%w (its retention record)", ErrCallLogTampered)
+	}
+	return days, err
 }
 
-func callLogRetention(ctx context.Context, q querier) (int, error) {
-	raw, err := getMeta(ctx, q, metaCallLogRetention)
+// callLogRetention reads the retention; one whose MAC fails reads as the default, so a forged record cannot
+// make pruning remove more.
+func (o ops) callLogRetention(ctx context.Context) (days int, authentic bool, err error) {
+	raw, err := getMeta(ctx, o.q, metaCallLogRetention)
 	if errors.Is(err, ErrNotFound) {
-		return DefaultCallLogRetentionDays, nil
+		return DefaultCallLogRetentionDays, true, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	days, err := strconv.Atoi(raw)
-	if err != nil || days < 1 || days > MaxCallLogRetentionDays {
-		return 0, fmt.Errorf("%w: the call log retention is not a valid number of days", ErrCorrupt)
+	value, mac, _ := strings.Cut(raw, ":")
+	days, parseErr := strconv.Atoi(value)
+	if parseErr != nil || days < 1 || days > MaxCallLogRetentionDays || !hmac.Equal([]byte(mac), []byte(o.chainMAC("retention", value))) {
+		return DefaultCallLogRetentionDays, false, nil
 	}
-	return days, nil
+	return days, true, nil
 }
 
-// SetCallLogRetention keeps calls for days and, in the same transaction, purges the ones already older.
+func (o ops) setCallLogRetention(ctx context.Context, days int) error {
+	value := strconv.Itoa(days)
+	return setMeta(ctx, o.q, metaCallLogRetention, value+":"+o.chainMAC("retention", value))
+}
+
+// SetCallLogRetention keeps calls for days and purges the ones already older; the setting and the first
+// batch of that purge commit together.
 func (s *Store) SetCallLogRetention(ctx context.Context, days int) (int64, error) {
 	if days < 1 || days > MaxCallLogRetentionDays {
 		return 0, ErrInvalidRetention
 	}
-	var removed int64
-	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
-		if err := setMeta(ctx, tx.q, metaCallLogRetention, strconv.Itoa(days)); err != nil {
-			return err
-		}
-		var err error
-		removed, err = tx.purgeCalls(ctx, tx.now().AddDate(0, 0, -days))
-		return err
+	return s.purgeInBatches(ctx, func(tx *Tx) (time.Time, error) {
+		return tx.now().AddDate(0, 0, -days), tx.setCallLogRetention(ctx, days)
 	})
-	return removed, err
 }
 
-// PurgeCalls removes every row up to the newest one written before the cut-off, and records that in a purged row.
+// PurgeCalls removes the rows written before the cut-off, as purgeCalls describes.
 func (s *Store) PurgeCalls(ctx context.Context, before time.Time) (int64, error) {
-	var removed int64
-	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
-		var err error
-		removed, err = tx.purgeCalls(ctx, before)
-		return err
-	})
-	return removed, err
+	return s.purgeInBatches(ctx, func(*Tx) (time.Time, error) { return before, nil })
 }
 
 // PruneCalls purges the rows older than the retention.
 func (s *Store) PruneCalls(ctx context.Context) (int64, error) {
-	var removed int64
+	return s.purgeInBatches(ctx, func(tx *Tx) (time.Time, error) {
+		days, _, err := tx.callLogRetention(ctx)
+		return tx.now().AddDate(0, 0, -days), err
+	})
+}
+
+// callPurgeBatch is the most rows one purge transaction removes, so the writer lock is never held for long.
+var callPurgeBatch = 1000
+
+// purgeInBatches finds the rows to remove in its first transaction, cutoff giving the cut-off, then removes
+// them a batch per transaction, each verified and closed by its own purged row.
+func (s *Store) purgeInBatches(ctx context.Context, cutoff func(*Tx) (time.Time, error)) (int64, error) {
+	var total, end int64
+	more := false
 	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
-		days, err := callLogRetention(ctx, tx.q)
+		before, err := cutoff(tx)
 		if err != nil {
 			return err
 		}
-		removed, err = tx.purgeCalls(ctx, tx.now().AddDate(0, 0, -days))
+		if end, err = tx.purgeEnd(ctx, before); err != nil || end < 1 {
+			return err
+		}
+		total, more, err = tx.purgeBatch(ctx, end)
 		return err
 	})
-	return removed, err
+	for err == nil && more {
+		err = s.WithImmediateTx(ctx, func(tx *Tx) error {
+			removed, next, err := tx.purgeBatch(ctx, end)
+			total, more = total+removed, next
+			return err
+		})
+	}
+	return total, err
 }
 
 // staleIncomplete is how long a started row with no closing row is taken for a call still in flight.
 const staleIncomplete = 24 * time.Hour
 
-// purgeCalls removes the oldest rows up to the first one written at or after the cut-off, so a clock that
-// went backwards never removes a newer row. It shrinks that prefix so no call loses only some of its
-// events and no call still in flight loses its start, and deletes nothing unless those rows and the head verify.
-func (o ops) purgeCalls(ctx context.Context, before time.Time) (int64, error) {
+// purgeEnd is the last row a purge may remove: the one before the first row written at or after the
+// cut-off, so a clock that went backwards never removes a newer row; 0 when there is none.
+func (o ops) purgeEnd(ctx context.Context, before time.Time) (int64, error) {
 	var end sql.NullInt64
 	err := o.q.QueryRowContext(ctx, `SELECT coalesce((SELECT min(id) FROM call_log WHERE created_at >= ?) - 1, (SELECT max(id) FROM call_log))`,
 		formatSortable(before)).Scan(&end)
-	if err != nil || !end.Valid {
-		return 0, err
+	return end.Int64, err
+}
+
+// purgeBatch removes at most callPurgeBatch of the oldest rows up to end, shrunk so no call loses only some
+// of its events and no call still in flight loses its start, and only once those rows and the head verify.
+// more reports rows left before end.
+func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more bool, err error) {
+	var first sql.NullInt64
+	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
+		return 0, false, err
 	}
-	last, err := o.purgeBoundary(ctx, end.Int64)
-	if err != nil || last < 1 {
-		return 0, err
+	limit := min(end, first.Int64+int64(callPurgeBatch)-1)
+	last, err := o.purgeBoundary(ctx, limit)
+	for err == nil && last < first.Int64 && limit < end {
+		limit = min(end, limit+int64(callPurgeBatch))
+		last, err = o.purgeBoundary(ctx, limit)
+	}
+	if err != nil || last < first.Int64 {
+		return 0, false, err
 	}
 	var lastHash string
-	err = o.q.QueryRowContext(ctx, `SELECT row_hash FROM call_log WHERE id <= ? ORDER BY id DESC LIMIT 1`, last).Scan(&lastHash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
+	if err := o.q.QueryRowContext(ctx, `SELECT row_hash FROM call_log WHERE id = (SELECT max(id) FROM call_log WHERE id <= ?)`, last).Scan(&lastHash); err != nil {
+		return 0, false, err
 	}
 	if _, err := o.walkChain(ctx, last); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	head, err := o.checkedHead(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	res, err := o.q.ExecContext(ctx, `DELETE FROM call_log WHERE id <= ?`, last)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	removed, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	if removed, err = res.RowsAffected(); err != nil {
+		return 0, false, err
 	}
 	_, err = o.appendRow(ctx, CallRecord{Event: CallPurged, PurgedThrough: lastHash, PurgedRows: removed}, head)
-	return removed, err
+	return removed, last < end, err
 }
 
 // purgeBoundary moves last down until no call has events on both sides of it and no started row of a

@@ -54,7 +54,7 @@ func Init(ctx context.Context, env Env, opts InitOptions) (InitResult, error) {
 	if err := prepareDBFiles(home); err != nil {
 		return InitResult{}, err
 	}
-	db, err := openDB(ctx, home.path)
+	db, err := openDB(ctx, home, env)
 	if err != nil {
 		return InitResult{}, err
 	}
@@ -183,7 +183,7 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	db, err := openDB(ctx, home.path)
+	db, err := openDB(ctx, home, env)
 	if err != nil {
 		return nil, err
 	}
@@ -200,15 +200,11 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 	if err == nil {
 		key, err = unlock(env, home, rec)
 	}
-	st := &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db}
-	if err == nil {
-		err = st.sealPendingGenesis(ctx)
-	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return st, nil
+	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
