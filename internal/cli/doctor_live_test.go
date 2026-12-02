@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -133,9 +134,20 @@ func writeClientFileWithID(t *testing.T, clientID string) string {
 	return path
 }
 
+// stampedBy records clientID as the issuer of the account's refresh token, as if it had been connected with it.
+func (h *harness) stampedBy(provider, alias, clientID string) {
+	h.t.Helper()
+	acct, cred := h.storedCredential(provider, alias)
+	cred.IssuerClientID = clientID
+	if err := h.openVault().RefreshCredential(context.Background(), acct.ID, cred); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func TestDoctorLiveActivationLinkNamesTheProjectOfTheClientID(t *testing.T) {
 	c := newCallHarness(t)
 	c.mustRun("client", "add", "google", "--file", writeClientFileWithID(t, numberedClientID))
+	c.stampedBy("gmail", "work", numberedClientID)
 	c.api.respond(status(403, serviceDisabledBody, "Content-Type", "application/json"))
 
 	rep, _ := c.liveReport()
@@ -155,6 +167,7 @@ func TestDoctorLiveActivationLinkOmitsAProjectItCannotDerive(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := newCallHarness(t)
 			c.mustRun("client", "add", "google", "--file", writeClientFileWithID(t, clientID))
+			c.stampedBy("gmail", "work", clientID)
 			c.api.respond(status(403, serviceDisabledBody, "Content-Type", "application/json"))
 
 			rep, _ := c.liveReport()

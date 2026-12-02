@@ -75,10 +75,42 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 		return "", err
 	}
 	m.remember(cred)
+	if m.issuedByReplacedClient(ctx, cred) {
+		return "", m.refuseReplacedClient(ctx, cred)
+	}
 	if cred.Kind == vault.KindAPIKey || !m.expiring(cred) {
 		return cred.AccessToken, nil
 	}
 	return m.refresh(ctx, seen{revision: cred.Revision, haveRevision: true})
+}
+
+// issuedByReplacedClient reports whether cred's refresh token was issued by a client other than the stored
+// one, which makes even its unexpired access token unusable here. A token that is never refreshed is exempt.
+func (m *TokenManager) issuedByReplacedClient(ctx context.Context, cred vault.Credential) bool {
+	if cred.Kind == vault.KindAPIKey || m.Provider.OAuth2 == nil || !m.Provider.OAuth2.RefreshSupported {
+		return false
+	}
+	client, err := m.Store.GetOAuthClient(ctx, m.Provider.IdentityRoot)
+	return err == nil && issuedByAnother(cred, client)
+}
+
+// refuseReplacedClient records the account as needing a reconnect, naming the connection that was judged.
+func (m *TokenManager) refuseReplacedClient(ctx context.Context, judged vault.Credential) error {
+	err := m.Store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		acct, err := tx.GetAccount(ctx, m.Account.Provider, m.Account.Alias)
+		if err != nil || acct.ID != m.Account.ID || acct.Status != vault.AccountActive {
+			return nil
+		}
+		cred, err := tx.GetCredential(ctx, acct.ID)
+		if err != nil || cred.Revision != judged.Revision {
+			return nil
+		}
+		return recordRefreshFailure(ctx, tx, acct, true)
+	})
+	if err != nil {
+		return err
+	}
+	return ErrClientChanged
 }
 
 // Renew replaces an access token the API rejected. If another process committed a refresh since
@@ -245,7 +277,7 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			}
 			return recordRefreshFailure(settle, tx, acct, isDeadGrant(err))
 		}
-		if err := storeRefreshed(settle, tx, acct, cred, client.ClientID, fresh, m.now()); err != nil {
+		if err := storeRefreshed(settle, tx, acct, cred, client.ClientID, !m.Provider.OAuth2.RotatesRefreshTokens(), fresh, m.now()); err != nil {
 			return err
 		}
 		latest, err = tx.GetCredential(settle, acct.ID)
@@ -265,9 +297,10 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 }
 
 // storeRefreshed keeps the credential's connection; the client that refreshed it is its issuer from now on.
-func storeRefreshed(ctx context.Context, tx *vault.Tx, acct vault.Account, old vault.Credential, issuer string, fresh oauth.Tokens, now time.Time) error {
+// Whether the refresh token may sync is read from the provider data each time.
+func storeRefreshed(ctx context.Context, tx *vault.Tx, acct vault.Account, old vault.Credential, issuer string, portable bool, fresh oauth.Tokens, now time.Time) error {
 	next := vault.Credential{AccessToken: fresh.AccessToken, RefreshToken: old.RefreshToken, TokenType: old.TokenType,
-		IssuerClientID: issuer, RefreshPortable: old.RefreshPortable}
+		IssuerClientID: issuer, RefreshPortable: portable}
 	if fresh.RefreshToken != "" {
 		next.RefreshToken = fresh.RefreshToken
 	}

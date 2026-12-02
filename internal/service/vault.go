@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/runagent-dev/addition/internal/bundle"
 	"github.com/runagent-dev/addition/internal/catalog"
@@ -446,7 +447,7 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 		}
 		return root
 	}
-	tokenAccounts, err := apiKeyAccounts(ctx, tx, existingAccounts)
+	tokenAccounts, neverRefreshed, err := credentialKinds(ctx, tx, existingAccounts)
 	if err != nil {
 		return importPlan{}, err
 	}
@@ -479,7 +480,7 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 		case o.Replace && p.ClientsOnly:
 			plan.clients = append(plan.clients, cl)
 			for _, a := range existingAccounts {
-				if usesClient(a, cl.Provider) {
+				if usesClient(a, cl.Provider) && !neverRefreshed[a.ID] {
 					plan.needsReauth = append(plan.needsReauth, a)
 				}
 			}
@@ -524,19 +525,22 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 	return plan, nil
 }
 
-func apiKeyAccounts(ctx context.Context, tx *vault.Tx, accounts []vault.Account) (map[int64]bool, error) {
-	out := map[int64]bool{}
+// credentialKinds reports which accounts hold a token the user created, and which hold an OAuth access token
+// with no refresh token: neither depends on the OAuth client.
+func credentialKinds(ctx context.Context, tx *vault.Tx, accounts []vault.Account) (apiKeys, neverRefreshed map[int64]bool, err error) {
+	apiKeys, neverRefreshed = map[int64]bool{}, map[int64]bool{}
 	for _, a := range accounts {
 		cred, err := tx.GetCredential(ctx, a.ID)
 		if errors.Is(err, vault.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		out[a.ID] = cred.Kind == vault.KindAPIKey
+		apiKeys[a.ID] = cred.Kind == vault.KindAPIKey
+		neverRefreshed[a.ID] = cred.Kind != vault.KindAPIKey && cred.RefreshToken == ""
 	}
-	return out, nil
+	return apiKeys, neverRefreshed, nil
 }
 
 func (plan importPlan) apply(ctx context.Context, tx *vault.Tx, c *catalog.Catalog) (ImportSummary, error) {
@@ -597,8 +601,9 @@ func (plan importPlan) applyDefaults(ctx context.Context, tx *vault.Tx) error {
 	return nil
 }
 
-// forgetRefreshToken drops a refresh token issued to a client that was replaced: it can never refresh again,
-// and a reconnect that returns none must not fall back to it.
+// forgetRefreshToken drops a refresh token issued to a client that was replaced, with the access token it
+// renewed: it can never refresh again, a reconnect that returns none must not fall back to it, and the
+// access token, this device's cache, must not become the synced credential.
 func forgetRefreshToken(ctx context.Context, tx *vault.Tx, accountID int64) error {
 	cred, err := tx.GetCredential(ctx, accountID)
 	if errors.Is(err, vault.ErrNotFound) || err == nil && cred.RefreshToken == "" {
@@ -607,7 +612,7 @@ func forgetRefreshToken(ctx context.Context, tx *vault.Tx, accountID int64) erro
 	if err != nil {
 		return err
 	}
-	cred.RefreshToken, cred.IssuerClientID = "", ""
+	cred.RefreshToken, cred.IssuerClientID, cred.AccessToken, cred.ExpiresAt = "", "", "", time.Time{}
 	return tx.RefreshCredential(ctx, accountID, cred)
 }
 

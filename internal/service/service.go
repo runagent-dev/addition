@@ -122,7 +122,31 @@ func (s *Service) openVault(ctx context.Context) (*vault.Store, error) {
 	if err != nil {
 		return nil, vaultError(err)
 	}
+	if err := s.classifyRefreshTokens(ctx, st); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
 	return st, nil
+}
+
+// classifyRefreshTokens tells an upgraded vault, once, which refresh tokens may sync: those of providers
+// that do not rotate them. Only the catalog knows.
+func (s *Service) classifyRefreshTokens(ctx context.Context, st *vault.Store) error {
+	pending, err := st.RefreshClassificationPending(ctx)
+	if err != nil {
+		return vaultError(err)
+	}
+	if !pending {
+		return nil
+	}
+	c, err := s.loadCatalog()
+	if err != nil {
+		return err
+	}
+	if err := st.ClassifyRefreshTokens(ctx, func(provider string) bool { return refreshPortable(c, provider) }); err != nil {
+		return vaultError(err)
+	}
+	return nil
 }
 
 func (s *Service) userAgent() string { return "addition/" + s.d.Version }

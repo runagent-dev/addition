@@ -294,10 +294,19 @@ Details the sections above leave open, fixed by S1a (`internal/vault`):
 - **Tombstones** win over older writes only: a connection written after a removal brings the record back (last write wins).
 - **Status ops** apply only when they name the record's current connection and are newer than it.
 - **Upgrading a vault** gives every record its ids, makes the device keys and seeds the log from the existing data.
-  Existing credentials are unstamped, and their refresh tokens count as staying home until reconnected, since the vault
-  cannot tell which providers rotate; S1b can reclassify them from provider data when sync is turned on.
+  Existing credentials are unstamped. Their refresh tokens are kept home until the first command after the upgrade
+  reads the catalog and marks those of non-rotating providers portable (once, recorded); every refresh classifies again.
+- **Home refresh tokens** are parked in a device-local sealed table by connection id and issuing client, apart from the
+  account row. A rebuild reattaches one only to its own connection under the same stamp, so an account that loses
+  its alias and later wins it back gets its token again.
+- **Local writes re-derive:** a transaction that appended ops rebuilds the tables from the log before it commits, so
+  alias ownership and conflicts after a local removal or `vault import --replace` are what a rebuild gives.
+- **Validation:** every op is checked before it is stored or applied (UUID ids, known kind and status, valid provider
+  and alias, the credential shapes above, a short word as token type, size caps); one bad op refuses its whole batch.
+- **HLC:** a full logical counter carries into the next millisecond.
 - **Import** appends ops like any local write; bundles are unchanged and carry no stamp, so imported credentials are unstamped.
-- **Credential history** holds one entry per connection id, timed by its op.
+- **Credential history** holds one entry per connection id: the time of its first op, the fields of its newest, and
+  the newest issuer known, so arrival order never changes it.
 
 ### 5.3 Pairing and recovery
 

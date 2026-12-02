@@ -108,25 +108,19 @@ func nonNilStrings(s []string) []string {
 
 func accountName(acct vault.Account) string { return acct.Provider + ":" + acct.Alias }
 
-// markNeedsReauth records that acct's grant is gone and audits it; it reports false if the account was removed meanwhile.
+// markNeedsReauth records that acct's grant is gone and audits it. It reports false, changing nothing, if the
+// account was removed or reconnected since it was chosen: the new connection was not revoked.
 func markNeedsReauth(ctx context.Context, tx *vault.Tx, acct vault.Account) (bool, error) {
-	current, err := tx.GetAccount(ctx, acct.Provider, acct.Alias)
-	if errors.Is(err, vault.ErrNotFound) || err == nil && current.ID != acct.ID {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if cred, err := tx.GetCredential(ctx, current.ID); err == nil && cred.Kind == vault.KindAPIKey {
+	if cred, err := tx.GetCredential(ctx, acct.ID); err == nil && cred.Kind == vault.KindAPIKey {
 		return false, nil
 	} else if err != nil && !errors.Is(err, vault.ErrNotFound) {
 		return false, err
 	}
-	current.Status = vault.AccountNeedsReauth
-	if _, err := tx.UpdateAccount(ctx, current); err != nil {
+	marked, err := tx.MarkNeedsReauth(ctx, acct)
+	if err != nil || !marked {
 		return false, err
 	}
-	return true, tx.Audit(ctx, vault.RevokeEvent{AccountID: current.ID})
+	return true, tx.Audit(ctx, vault.RevokeEvent{AccountID: acct.ID})
 }
 
 // grantSiblings lists the other accounts a revocation of acct reaches: where the provider revokes a

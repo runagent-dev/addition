@@ -31,7 +31,7 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) error {
 	if err := ctx.Err(); err != nil && !handle.settled {
 		return err
 	}
-	if err := handle.flushJournal(context.WithoutCancel(ctx)); err != nil {
+	if err := handle.commitJournal(context.WithoutCancel(ctx)); err != nil {
 		return err
 	}
 	return tx.Commit()

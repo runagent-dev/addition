@@ -116,3 +116,33 @@ func TestARefreshThatOnlyRenewsTheAccessTokenAppendsNoOp(t *testing.T) {
 		t.Errorf("a routine refresh appended %d ops; a refreshable access token is each device's own cache", len(after)-len(before))
 	}
 }
+
+func TestAnUnexpiredTokenFromAReplacedClientIsNotUsed(t *testing.T) {
+	cred := stamped("old-client.apps.example")
+	cred.ExpiresAt = t0.Add(time.Hour)
+	f := newVaultFixture(t, cred)
+
+	got, err := f.manager(f.store).Access(context.Background())
+
+	if !errors.Is(err, proxy.ErrClientChanged) || got != "" {
+		t.Fatalf("Access = %q, %v; want ErrClientChanged before the token is used", got, err)
+	}
+	if f.status() != vault.AccountNeedsReauth || f.endpoint.hits.Load() != 0 {
+		t.Errorf("status %s, %d token requests; want needs-reauth and nothing sent", f.status(), f.endpoint.hits.Load())
+	}
+}
+
+func TestARefreshClassifiesTheRefreshTokenFromProviderData(t *testing.T) {
+	f := newVaultFixture(t, expiringIn(-time.Minute))
+	if f.credential().RefreshPortable {
+		t.Fatal("setup: the credential starts home-only")
+	}
+
+	if _, err := f.manager(f.store).Access(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if !f.credential().RefreshPortable {
+		t.Error("a Google refresh token does not rotate; the refresh must mark it portable")
+	}
+}

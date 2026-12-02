@@ -43,6 +43,13 @@ func opsText(t *testing.T, ops []vault.Op) string {
 	return string(data)
 }
 
+// tid is a fixed UUID for a short test name; names order as their ids do.
+func tid(name string) string {
+	b := make([]byte, 6)
+	copy(b, name)
+	return fmt.Sprintf("00000000-0000-4000-8000-%x", b)
+}
+
 // mkOp builds an op by hand, as another device would have written it.
 func mkOp(t *testing.T, author string, seq int64, wall int64, record string, kind vault.OpKind, fields any) vault.Op {
 	t.Helper()

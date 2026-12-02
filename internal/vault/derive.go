@@ -105,9 +105,9 @@ type defaultOp struct {
 	account string
 }
 
-// Apply adds op; an op it cannot read is ignored, as one from a newer binary would be.
+// Apply adds op; an op that fails validation is ignored.
 func (r *Replica) Apply(op Op) {
-	if op.Body.Version != OpVersion {
+	if validateOp(op) != nil {
 		return
 	}
 	if r.accounts == nil {

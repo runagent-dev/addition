@@ -59,7 +59,74 @@ func migrateForSync(ctx context.Context, tx *sql.Tx, unlockKey func(initRecords)
 	if err := o.ensureDevice(ctx); err != nil {
 		return err
 	}
+	if err := o.parkMigratedRefreshTokens(ctx); err != nil {
+		return err
+	}
 	return o.seedOpLog(ctx)
+}
+
+// parkMigratedRefreshTokens parks every refresh token that is not known to be portable, and leaves a
+// mark for ClassifyRefreshTokens, since only the catalog knows which providers rotate theirs.
+func (o ops) parkMigratedRefreshTokens(ctx context.Context) error {
+	accounts, err := o.ListAccounts(ctx, "")
+	if err != nil {
+		return err
+	}
+	pending := false
+	for _, a := range accounts {
+		cred, err := o.GetCredential(ctx, a.ID)
+		if errors.Is(err, ErrNotFound) || err == nil && (cred.RefreshToken == "" || cred.RefreshPortable || cred.Kind == KindAPIKey) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := o.parkHomeRefreshToken(ctx, a.ConnectionID, cred); err != nil {
+			return err
+		}
+		pending = true
+	}
+	if !pending {
+		return nil
+	}
+	return setMeta(ctx, o.q, metaRefreshUnclassified, "1")
+}
+
+const metaRefreshUnclassified = "sync_refresh_unclassified"
+
+// RefreshClassificationPending reports whether an upgrade left refresh tokens for ClassifyRefreshTokens.
+func (s *Store) RefreshClassificationPending(ctx context.Context) (bool, error) {
+	_, err := getMeta(ctx, s.q, metaRefreshUnclassified)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ClassifyRefreshTokens marks portable every OAuth refresh token kept home whose provider portable says does
+// not rotate, so it syncs; the others stay home. It runs once after an upgrade.
+func (s *Store) ClassifyRefreshTokens(ctx context.Context, portable func(provider string) bool) error {
+	return s.WithImmediateTx(ctx, func(tx *Tx) error {
+		accounts, err := tx.ListAccounts(ctx, "")
+		if err != nil {
+			return err
+		}
+		for _, a := range accounts {
+			cred, err := tx.GetCredential(ctx, a.ID)
+			if errors.Is(err, ErrNotFound) || err == nil && (cred.RefreshToken == "" || cred.RefreshPortable || cred.Kind == KindAPIKey || !portable(a.Provider)) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			cred.RefreshPortable = true
+			if err := tx.RefreshCredential(ctx, a.ID, cred); err != nil {
+				return err
+			}
+		}
+		_, err = tx.q.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaRefreshUnclassified)
+		return err
+	})
 }
 
 func (o ops) assignRecordIDs(ctx context.Context) error {
@@ -117,7 +184,7 @@ func (o ops) seedOpLog(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		entry.connection, entry.newHistory = true, true
+		entry.connection = true
 	}
 	defaults, err := readDefaults(ctx, o.q)
 	if err != nil {
@@ -128,5 +195,6 @@ func (o ops) seedOpLog(ctx context.Context) error {
 			return err
 		}
 	}
-	return o.flushJournal(ctx)
+	_, err = o.flushJournal(ctx)
+	return err
 }

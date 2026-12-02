@@ -20,13 +20,16 @@ func (s *Store) RebuildFromLog(ctx context.Context) error {
 	return s.WithImmediateTx(ctx, func(tx *Tx) error { return tx.rebuild(ctx) })
 }
 
-// MergeOps adds other devices' ops to the log, skipping any it already has, and rebuilds the state.
+// MergeOps adds other devices' ops to the log, skipping any it already has, and rebuilds the state. One
+// malformed op refuses the whole batch before anything is stored.
 func (s *Store) MergeOps(ctx context.Context, incoming []Op) error {
+	for _, op := range incoming {
+		if err := validateOp(op); err != nil {
+			return err
+		}
+	}
 	return s.WithImmediateTx(ctx, func(tx *Tx) error {
 		for _, op := range incoming {
-			if err := checkOp(op); err != nil {
-				return err
-			}
 			var held int
 			if err := tx.q.QueryRowContext(ctx, `SELECT count(*) FROM sync_ops WHERE author = ? AND seq = ?`, op.Author, op.Seq).Scan(&held); err != nil {
 				return err
@@ -48,14 +51,6 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op) error {
 		}
 		return tx.rebuild(ctx)
 	})
-}
-
-func checkOp(op Op) error {
-	known := map[OpKind]bool{OpClient: true, OpConnection: true, OpStatus: true, OpTombstone: true, OpDefault: true}
-	if op.Author == "" || op.Seq < 1 || op.Body.Version != OpVersion || op.Body.Origin == "" || op.Body.Record == "" || !known[op.Body.Kind] {
-		return fmt.Errorf("%w: it lacks an author, seq, origin or record, or has an unknown version or kind", ErrInvalidOp)
-	}
-	return nil
 }
 
 func (o ops) rebuild(ctx context.Context) error {
@@ -165,15 +160,17 @@ func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRec
 				return err
 			}
 		}
-		if err := o.materializeCredential(ctx, a.ID, w.Credential, sameConnection, home); err != nil {
+		if err := o.materializeCredential(ctx, a.ID, w.ConnectionID, w.Credential, sameConnection, home); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// materializeCredential stores the synced credential f, keeping this device's cache of the same connection.
-func (o ops) materializeCredential(ctx context.Context, accountID int64, f *CredentialFields, sameConnection bool, home string) error {
+// materializeCredential stores the synced credential f of connection. This device's cached access token is
+// kept while the connection stays current; a refresh token kept home comes from the parked ones, and only
+// under the stamp it was issued with.
+func (o ops) materializeCredential(ctx context.Context, accountID int64, connection string, f *CredentialFields, sameConnection bool, home string) error {
 	existing, err := o.GetCredential(ctx, accountID)
 	held := err == nil
 	if err != nil && !errors.Is(err, ErrNotFound) {
@@ -186,25 +183,32 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, f *Cred
 		_, err := o.q.ExecContext(ctx, `DELETE FROM credentials WHERE account_id = ?`, accountID)
 		return err
 	}
-	cached := held && sameConnection
 	next := Credential{Kind: f.Kind, TokenType: f.TokenType, IssuerClientID: f.IssuerClientID}
 	switch {
 	case !f.refreshable():
 		next.AccessToken, next.ExpiresAt = f.AccessToken, f.ExpiresAt
 	case f.RefreshToken != "":
 		next.RefreshToken, next.RefreshPortable = f.RefreshToken, true
-	case f.RefreshHome == home && cached:
-		next.RefreshToken = existing.RefreshToken
+	case f.RefreshHome == home:
+		token, found, err := o.homeRefreshToken(ctx, connection, f.IssuerClientID)
+		if err != nil {
+			return err
+		}
+		if found {
+			next.RefreshToken = token
+		}
 	}
-	if f.refreshable() && cached {
+	if f.refreshable() && held && sameConnection && existing.RefreshToken == next.RefreshToken {
 		next.AccessToken, next.ExpiresAt = existing.AccessToken, existing.ExpiresAt
 	}
 	if held && sameCredential(existing, next) {
 		return nil
 	}
-	quiet := o
-	quiet.journal = newJournal() // state derived from the log is not a new write
-	return quiet.RefreshCredential(ctx, accountID, next)
+	next, err = normalizeCredential(next)
+	if err != nil {
+		return err
+	}
+	return o.writeCredentialRow(ctx, accountID, next)
 }
 
 func sameCredential(a, b Credential) bool {

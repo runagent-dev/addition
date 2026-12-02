@@ -433,6 +433,9 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 	// A provider that echoed the grant into the identity or scopes must not leave a token in a stored field,
 	// where no later scrub could recognise it once the token is refreshed away.
 	forms := secretForms([]string{g.tokens.AccessToken, g.tokens.RefreshToken, t.client.Secret})
+	if scrub(g.identity.Subject, forms) != g.identity.Subject {
+		return ConnectResult{}, identityEcho()
+	}
 	result := ConnectResult{Provider: t.provider.ID, Alias: t.alias, Identity: scrub(g.identity.Display, forms),
 		Scopes: scrubEach(granted, forms), Method: catalog.MethodOAuth2}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
@@ -580,4 +583,11 @@ var providerErrorCodes = map[string]string{
 	oauth.OpExchange: "token-exchange-rejected",
 	oauth.OpIdentity: "identity-rejected",
 	oauth.OpRevoke:   "revoke-rejected",
+}
+
+// identityEcho refuses a grant whose identity repeated a token or the client secret in its stable subject,
+// which, unlike a display name, cannot be scrubbed without changing whose account it is.
+func identityEcho() *Error {
+	return &Error{Code: "credential-echo", Exit: ExitUpstreamServer,
+		Message: "the provider's identity response repeated a token or the client secret, so nothing was stored; connect again"}
 }

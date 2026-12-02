@@ -118,11 +118,11 @@ type journal struct {
 type journalEntry struct {
 	kind OpKind
 	// accounts
-	accountID                      int64
-	connection, status, newHistory bool
-	removed                        bool
-	tombstone                      TombstoneFields
-	record                         string
+	accountID          int64
+	connection, status bool
+	removed            bool
+	tombstone          TombstoneFields
+	record             string
 	// clients: the client record the root held before this transaction
 	root, replaces string
 	// defaults
@@ -183,35 +183,47 @@ func (o ops) noteDefault(provider string) error {
 	return nil
 }
 
-// flushJournal appends the transaction's ops, in the order their records were first written.
-func (o ops) flushJournal(ctx context.Context) error {
+// flushJournal appends the transaction's ops, in the order their records were first written, and reports how many.
+func (o ops) flushJournal(ctx context.Context) (int, error) {
 	if o.journal == nil || len(o.journal.entries) == 0 {
-		return nil
+		return 0, nil
 	}
 	author, err := o.deviceID(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	appended := 0
 	for _, e := range o.journal.entries {
 		record, kind, fields, err := o.journalOp(ctx, author, e)
 		if err != nil {
-			return err
+			return appended, err
 		}
 		if fields == nil {
 			continue
 		}
 		op, err := o.appendLocalOp(ctx, author, record, kind, fields)
 		if err != nil {
-			return err
+			return appended, err
 		}
-		if e.newHistory {
+		appended++
+		if op.Body.Kind == OpConnection {
 			if err := o.recordHistory(ctx, op); err != nil {
-				return err
+				return appended, err
 			}
 		}
 	}
 	o.journal.entries = nil
-	return nil
+	return appended, nil
+}
+
+// commitJournal appends the transaction's ops and, if there were any, re-derives the tables from the log,
+// so a local write settles alias ownership and conflicts exactly as a rebuild would.
+func (o ops) commitJournal(ctx context.Context) error {
+	appended, err := o.flushJournal(ctx)
+	if err != nil || appended == 0 {
+		return err
+	}
+	return o.rebuild(ctx)
 }
 
 // journalOp reads the record's state as the transaction leaves it; nil fields means no op.
@@ -301,6 +313,9 @@ func (o ops) appendLocalOp(ctx context.Context, author, record string, kind OpKi
 		return Op{}, err
 	}
 	op := Op{Author: author, Seq: last + 1, Body: OpBody{Version: OpVersion, HLC: hlc, Origin: author, Record: record, Kind: kind, Fields: data}}
+	if err := validateOp(op); err != nil {
+		return Op{}, err
+	}
 	return op, o.insertOp(ctx, op)
 }
 

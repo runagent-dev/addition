@@ -311,47 +311,47 @@ func TestAStatusOpNamingAnOldConnectionIsIgnored(t *testing.T) {
 		return vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: id, Status: vault.AccountActive}
 	}
 	ops := []vault.Op{
-		mkOp(t, "dev-a", 1, 100, "rec-1", vault.OpConnection, conn("conn-1")),
-		mkOp(t, "dev-a", 2, 300, "rec-1", vault.OpConnection, conn("conn-2")),
-		mkOp(t, "dev-b", 1, 400, "rec-1", vault.OpStatus, vault.StatusFields{ConnectionID: "conn-1", Status: vault.AccountNeedsReauth}),
+		mkOp(t, tid("dev-a"), 1, 100, tid("rec-1"), vault.OpConnection, conn(tid("conn-1"))),
+		mkOp(t, tid("dev-a"), 2, 300, tid("rec-1"), vault.OpConnection, conn(tid("conn-2"))),
+		mkOp(t, tid("dev-b"), 1, 400, tid("rec-1"), vault.OpStatus, vault.StatusFields{ConnectionID: tid("conn-1"), Status: vault.AccountNeedsReauth}),
 	}
-	if got := vault.Derive(ops).Accounts["rec-1"]; got.Status != vault.AccountActive || got.ConnectionID != "conn-2" {
+	if got := vault.Derive(ops).Accounts[tid("rec-1")]; got.Status != vault.AccountActive || got.ConnectionID != tid("conn-2") {
 		t.Errorf("account = %+v; a status judging conn-1 must not touch the newer conn-2", got)
 	}
-	ops = append(ops, mkOp(t, "dev-b", 2, 500, "rec-1", vault.OpStatus, vault.StatusFields{ConnectionID: "conn-2", Status: vault.AccountNeedsReauth}))
-	if got := vault.Derive(ops).Accounts["rec-1"]; got.Status != vault.AccountNeedsReauth {
+	ops = append(ops, mkOp(t, tid("dev-b"), 2, 500, tid("rec-1"), vault.OpStatus, vault.StatusFields{ConnectionID: tid("conn-2"), Status: vault.AccountNeedsReauth}))
+	if got := vault.Derive(ops).Accounts[tid("rec-1")]; got.Status != vault.AccountNeedsReauth {
 		t.Errorf("status = %s, want a status naming the current connection applied", got.Status)
 	}
 }
 
 func TestATombstoneBeatsAnOlderRepublishedCreate(t *testing.T) {
-	create := mkOp(t, "dev-a", 1, 100, "rec-1", vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: "c1", Status: vault.AccountActive})
-	tomb := mkOp(t, "dev-b", 1, 200, "rec-1", vault.OpTombstone, vault.TombstoneFields{Provider: "gmail", Alias: "work"})
+	create := mkOp(t, tid("dev-a"), 1, 100, tid("rec-1"), vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: tid("c1"), Status: vault.AccountActive})
+	tomb := mkOp(t, tid("dev-b"), 1, 200, tid("rec-1"), vault.OpTombstone, vault.TombstoneFields{Provider: "gmail", Alias: "work"})
 	republished := create
-	republished.Author, republished.Seq = "dev-a-rejoined", 1 // a new device id, the original author and time kept
+	republished.Author, republished.Seq = tid("dev-a-rejoined"), 1 // a new device id, the original author and time kept
 
 	state := vault.Derive([]vault.Op{create, tomb, republished})
-	if _, live := state.Accounts["rec-1"]; live {
+	if _, live := state.Accounts[tid("rec-1")]; live {
 		t.Error("a re-published older create brought a deleted account back")
 	}
-	if _, kept := state.Tombstones["rec-1"]; !kept {
+	if _, kept := state.Tombstones[tid("rec-1")]; !kept {
 		t.Error("the tombstone was not kept")
 	}
-	newer := mkOp(t, "dev-a", 2, 300, "rec-1", vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: "c2", Status: vault.AccountActive})
-	if _, live := vault.Derive([]vault.Op{create, tomb, newer}).Accounts["rec-1"]; !live {
+	newer := mkOp(t, tid("dev-a"), 2, 300, tid("rec-1"), vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: tid("c2"), Status: vault.AccountActive})
+	if _, live := vault.Derive([]vault.Op{create, tomb, newer}).Accounts[tid("rec-1")]; !live {
 		t.Error("a connection written after the removal lost to it; the last write wins per record")
 	}
 }
 
 func TestEqualHLCTimesAreOrderedByOriginalAuthor(t *testing.T) {
-	x := mkOp(t, "dev-x", 1, 100, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: "rec-x"})
-	y := mkOp(t, "dev-y", 1, 100, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: "rec-y"})
+	x := mkOp(t, tid("dev-x"), 1, 100, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: tid("rec-x")})
+	y := mkOp(t, tid("dev-y"), 1, 100, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: tid("rec-y")})
 	accounts := []vault.Op{
-		mkOp(t, "dev-x", 2, 50, "rec-x", vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "x", ConnectionID: "cx", Status: vault.AccountActive}),
-		mkOp(t, "dev-y", 2, 50, "rec-y", vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "y", ConnectionID: "cy", Status: vault.AccountActive}),
+		mkOp(t, tid("dev-x"), 2, 50, tid("rec-x"), vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "x", ConnectionID: tid("cx"), Status: vault.AccountActive}),
+		mkOp(t, tid("dev-y"), 2, 50, tid("rec-y"), vault.OpConnection, vault.ConnectionFields{Provider: "gmail", Alias: "y", ConnectionID: tid("cy"), Status: vault.AccountActive}),
 	}
 	republishedX := x
-	republishedX.Author = "dev-z" // re-published by a rejoined device: the original author still decides
+	republishedX.Author = tid("dev-z") // re-published by a rejoined device: the original author still decides
 	for _, order := range [][]vault.Op{{x, y}, {y, x}, {y, republishedX}} {
 		if got := vault.Derive(append(order, accounts...)).Defaults["gmail"]; got != "y" {
 			t.Errorf("default = %q, want the higher original author to win a tie", got)
@@ -493,7 +493,7 @@ func TestMergingObservesTheRemoteClock(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newStore(t)
 	future := testNow.Add(24 * time.Hour).UnixMilli()
-	remote := mkOp(t, "dev-remote", 1, future, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: "rec-x"})
+	remote := mkOp(t, tid("dev-remote"), 1, future, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: tid("rec-x")})
 	if err := s.MergeOps(ctx, []vault.Op{remote}); err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +585,7 @@ func TestMigratingASchemaFiveVaultKeepsItsDataAndAssignsIDs(t *testing.T) {
 	_ = s.SetDefaultAccount(ctx, "gmail", "work")
 	_ = s.Close()
 	if _, err := rawDB(t, f.home).Exec(`
-		DROP TABLE sync_ops; DROP TABLE sync_conflicts; DROP TABLE credential_history;
+		DROP TABLE sync_ops; DROP TABLE sync_conflicts; DROP TABLE credential_history; DROP TABLE home_refresh_tokens;
 		DROP INDEX accounts_by_record;
 		ALTER TABLE accounts DROP COLUMN record_id; ALTER TABLE accounts DROP COLUMN connection_id;
 		ALTER TABLE oauth_clients DROP COLUMN record_id;

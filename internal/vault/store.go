@@ -366,6 +366,21 @@ func (o ops) UpdateAccount(ctx context.Context, a Account) (Account, error) {
 	return o.GetAccount(ctx, a.Provider, a.Alias)
 }
 
+// MarkNeedsReauth marks the account judged in acct as needing a reconnect, naming the connection that was
+// judged. It changes nothing and reports false when the account was removed or reconnected since.
+func (o ops) MarkNeedsReauth(ctx context.Context, judged Account) (bool, error) {
+	current, err := o.GetAccount(ctx, judged.Provider, judged.Alias)
+	if errors.Is(err, ErrNotFound) || err == nil && (current.ID != judged.ID || current.ConnectionID != judged.ConnectionID) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	current.Status = AccountNeedsReauth
+	_, err = o.UpdateAccount(ctx, current)
+	return err == nil, err
+}
+
 // RemoveAccount deletes the account, by cascade its credential, and its default marker, leaving a tombstone.
 func (o ops) RemoveAccount(ctx context.Context, provider, alias string) error {
 	acct, err := o.GetAccount(ctx, provider, alias)
@@ -377,6 +392,9 @@ func (o ops) RemoveAccount(ctx context.Context, provider, alias string) error {
 	}
 	res, err := o.q.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, acct.ID)
 	if err := requireOneRow(res, err, provider, alias); err != nil {
+		return err
+	}
+	if _, err := o.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, acct.ConnectionID); err != nil {
 		return err
 	}
 	_, err = o.q.ExecContext(ctx, `DELETE FROM meta WHERE key = ? AND value = ?`, defaultAccountKey(provider), alias)
@@ -450,13 +468,61 @@ func (o ops) RefreshCredential(ctx context.Context, accountID int64, c Credentia
 }
 
 func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, newConnection bool) error {
+	c, err := normalizeCredential(c)
+	if err != nil {
+		return err
+	}
+	acct, err := o.accountByID(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	entry, err := o.noteAccount(accountID)
+	if err != nil {
+		return err
+	}
+	old, err := o.GetCredential(ctx, accountID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if newConnection || err != nil || !sameSyncedCredential(old, c) {
+		entry.connection = true
+	}
+	connection := acct.ConnectionID
+	if newConnection {
+		connection = newUUID()
+		if _, err := o.q.ExecContext(ctx, `UPDATE accounts SET connection_id = ? WHERE id = ?`, connection, accountID); err != nil {
+			return err
+		}
+	}
+	if err := o.writeCredentialRow(ctx, accountID, c); err != nil {
+		return err
+	}
+	return o.parkHomeRefreshToken(ctx, connection, c)
+}
+
+var tokenTypePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,31}$`)
+
+// normalizeCredential checks c's kind and fills the defaults; a token type that is not a short word is
+// provider text that could carry anything, so Bearer takes its place.
+func normalizeCredential(c Credential) (Credential, error) {
 	switch c.Kind {
 	case "":
 		c.Kind = KindOAuth2
 	case KindOAuth2, KindAPIKey:
 	default:
-		return fmt.Errorf("%w: unknown credential kind", ErrInvalidCredential)
+		return Credential{}, fmt.Errorf("%w: unknown credential kind", ErrInvalidCredential)
 	}
+	if !tokenTypePattern.MatchString(c.TokenType) {
+		c.TokenType = "Bearer"
+	}
+	if c.RefreshToken == "" {
+		c.RefreshPortable = false
+	}
+	return c, nil
+}
+
+// writeCredentialRow stores c as the account's credential row, bumping its revision; it records no op.
+func (o ops) writeCredentialRow(ctx context.Context, accountID int64, c Credential) error {
 	access, err := o.seal(accessTokenSlot(accountID), c.AccessToken)
 	if err != nil {
 		return err
@@ -471,23 +537,6 @@ func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, n
 	}
 	if !c.ExpiresAt.IsZero() {
 		expires = sql.NullString{String: formatTime(c.ExpiresAt), Valid: true}
-	}
-	if c.TokenType == "" {
-		c.TokenType = "Bearer"
-	}
-	if c.RefreshToken == "" {
-		c.RefreshPortable = false
-	}
-	entry, err := o.noteAccount(accountID)
-	if err != nil {
-		return err
-	}
-	old, err := o.GetCredential(ctx, accountID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	if newConnection || err != nil || !sameSyncedCredential(old, c) {
-		entry.connection = true
 	}
 	_, err = o.q.ExecContext(ctx, `
 		INSERT INTO credentials (account_id, access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, kind,
@@ -507,11 +556,6 @@ func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, n
 	if isForeignKeyViolation(err) {
 		return fmt.Errorf("account %d: %w", accountID, ErrNotFound)
 	}
-	if err != nil || !newConnection {
-		return err
-	}
-	entry.newHistory = true
-	_, err = o.q.ExecContext(ctx, `UPDATE accounts SET connection_id = ? WHERE id = ?`, newUUID(), accountID)
 	return err
 }
 

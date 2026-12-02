@@ -20,3 +20,11 @@ CREATE TABLE IF NOT EXISTS credential_history (
     connection_id  TEXT NOT NULL UNIQUE,
     body_encrypted TEXT NOT NULL
 );
+
+-- Refresh tokens that stay on this device (their provider rotates them), by connection and issuing
+-- client. They outlive their account row, so a record that wins its alias back gets its token again.
+CREATE TABLE IF NOT EXISTS home_refresh_tokens (
+    connection_id    TEXT PRIMARY KEY,
+    issuer_client_id TEXT NOT NULL,
+    token_encrypted  TEXT NOT NULL
+);

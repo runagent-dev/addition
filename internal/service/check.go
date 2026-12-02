@@ -64,7 +64,14 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 	rows := []AccountCheck{}
 	for _, acct := range accts {
 		reason := ""
-		if live {
+		conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
+		if err != nil {
+			return nil, vaultError(err)
+		}
+		switch {
+		case live && conflict:
+			reason = "alias-conflict" // two accounts claim the alias; neither credential is sent
+		case live:
 			reason = a.liveCheck(ctx, s, acct)
 			if acct, err = a.store.GetAccount(ctx, acct.Provider, acct.Alias); err != nil {
 				return nil, vaultError(err)

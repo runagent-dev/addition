@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -20,6 +21,14 @@ func (h HLC) Less(o HLC) bool {
 		return h.Wall < o.Wall
 	}
 	return h.Logical < o.Logical
+}
+
+// successor is the least time after h; a full logical counter carries into the next millisecond.
+func (h HLC) successor() HLC {
+	if h.Logical == math.MaxUint32 {
+		return HLC{Wall: h.Wall + 1}
+	}
+	return HLC{Wall: h.Wall, Logical: h.Logical + 1}
 }
 
 func (h HLC) String() string { return fmt.Sprintf("%d.%d", h.Wall, h.Logical) }
@@ -56,7 +65,7 @@ func (o ops) tickHLC(ctx context.Context) (HLC, error) {
 	}
 	next := HLC{Wall: o.now().UnixMilli()}
 	if !last.Less(next) {
-		next = HLC{Wall: last.Wall, Logical: last.Logical + 1}
+		next = last.successor()
 	}
 	return next, setMeta(ctx, o.q, metaHLC, next.String())
 }
