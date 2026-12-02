@@ -69,7 +69,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, b
 		if r.Header.Get("X-Addition-Background") == "1" || r.URL.Path == "/api/v1/events" {
 			state = s.sessions.check
 		}
-		switch state(cookie.Value, s.now()) {
+		switch state(cookie.Value) {
 		case sessionLive:
 			return cookie.Value, true
 		case sessionExpired:
@@ -110,7 +110,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 		_ = stream.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 		var err error
 		switch {
-		case s.sessions.check(id, s.now()) != sessionLive:
+		case s.sessions.check(id) != sessionLive:
 			_, _ = fmt.Fprint(w, "event: session-ended\ndata: {}\n\n")
 			_ = stream.Flush()
 			return errSessionEnded

@@ -12,6 +12,10 @@ import (
 )
 
 const (
+	// codeSkew is how far beyond its lifetime a code's expiry may lie; spentKept is how long after its expiry a
+	// spent code is remembered, so a replay after the clock goes back still fails.
+	codeSkew  = 30 * time.Second
+	spentKept = time.Hour
 	nonceSize = 16
 	macSize   = 16
 	codeSize  = nonceSize + 8 + macSize
@@ -42,14 +46,15 @@ type sessions struct {
 	secret []byte
 	idle   time.Duration
 	ttl    time.Duration
+	now    func() time.Time
 
 	mu       sync.Mutex
 	used     map[string]time.Time
 	lastSeen map[string]time.Time
 }
 
-func newSessions(secret []byte, idle, ttl time.Duration) *sessions {
-	return &sessions{secret: secret, idle: idle, ttl: ttl, used: map[string]time.Time{}, lastSeen: map[string]time.Time{}}
+func newSessions(secret []byte, idle, ttl time.Duration, now func() time.Time) *sessions {
+	return &sessions{secret: secret, idle: idle, ttl: ttl, now: now, used: map[string]time.Time{}, lastSeen: map[string]time.Time{}}
 }
 
 // loginCode is a decoded code; its MAC is not checked yet.
@@ -71,7 +76,7 @@ func parseCode(code string) (loginCode, bool) {
 }
 
 // redeem spends code and opens a session for it, returning the session's cookie value and the code's nonce.
-func (s *sessions) redeem(code string, now time.Time) (string, []byte, error) {
+func (s *sessions) redeem(code string) (string, []byte, error) {
 	c, ok := parseCode(code)
 	if !ok || !hmac.Equal(c.mac, codeMAC(s.secret, c.payload)) {
 		return "", nil, errBadCode
@@ -82,15 +87,16 @@ func (s *sessions) redeem(code string, now time.Time) (string, []byte, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 	s.sweep(now)
-	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl {
+	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl+codeSkew {
 		return "", nil, errBadCode
 	}
 	nonce := string(c.nonce)
 	if _, spent := s.used[nonce]; spent {
 		return "", nil, errBadCode
 	}
-	s.used[nonce] = c.expires
+	s.used[nonce] = c.expires.Add(spentKept)
 	s.lastSeen[id] = now
 	return id, c.nonce, nil
 }
@@ -104,15 +110,16 @@ const (
 )
 
 // touch reports the session's state and, when it is live, counts now as activity.
-func (s *sessions) touch(id string, now time.Time) sessionState { return s.state(id, now, true) }
+func (s *sessions) touch(id string) sessionState { return s.state(id, true) }
 
 // check reports the session's state without counting as activity.
-func (s *sessions) check(id string, now time.Time) sessionState { return s.state(id, now, false) }
+func (s *sessions) check(id string) sessionState { return s.state(id, false) }
 
 // state ends a session idle for longer than the timeout.
-func (s *sessions) state(id string, now time.Time, active bool) sessionState {
+func (s *sessions) state(id string, active bool) sessionState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 	seen, ok := s.lastSeen[id]
 	s.sweep(now)
 	if !ok {
@@ -127,7 +134,7 @@ func (s *sessions) state(id string, now time.Time, active bool) sessionState {
 	return sessionLive
 }
 
-// sweep drops idle sessions and the spent codes that have expired anyway; the caller holds mu.
+// sweep drops idle sessions and the spent codes remembered long enough; the caller holds mu.
 func (s *sessions) sweep(now time.Time) {
 	for id, seen := range s.lastSeen {
 		if now.Sub(seen) > s.idle {

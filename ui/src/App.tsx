@@ -15,18 +15,48 @@ interface Overview {
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // useOverview loads the doctor report and accounts, and reloads them in the background whenever the server's
-// event stream (re)starts or says the vault changed. Only the newest answer is shown, and once the session has
-// ended nothing is loaded or reopened again.
+// event stream (re)starts or says the vault changed. Only the newest answer is shown. When the server says the
+// session is gone, one more check decides: a session the browser has since replaced keeps the page going; else
+// the page shows that the session ended and nothing is loaded or reopened again.
 function useOverview(): Overview {
   const [state, setState] = useState<Overview>({ session: "loading", connected: false });
+  const [stream, setStream] = useState(0);
   const requested = useRef(0);
   const applied = useRef(0);
   const ended = useRef(false);
+  const checking = useRef(false);
+  const shown = useRef(false);
 
-  const endSession = useCallback((wasLoading: boolean) => {
-    ended.current = true;
-    setState((s) => ({ ...s, session: wasLoading && s.session === "loading" ? "needed" : "ended", connected: false }));
+  const show = useCallback((doctor: DoctorReport, accounts: PromiseSettledResult<Account[]>) => {
+    shown.current = true;
+    setState((s) => ({
+      ...s,
+      session: "live",
+      doctor,
+      accounts: accounts.status === "fulfilled" ? accounts.value : s.accounts,
+      accountsError: accounts.status === "rejected" ? message(accounts.reason) : undefined,
+      error: undefined,
+    }));
   }, []);
+
+  const confirmEnded = useCallback(async () => {
+    if (ended.current || checking.current) return;
+    checking.current = true;
+    setState((s) => ({ ...s, connected: false }));
+    const seq = ++requested.current;
+    const [doctor, accounts] = await Promise.allSettled([getDoctor(true), getAccounts(true)]);
+    checking.current = false;
+    if (doctor.status === "fulfilled") {
+      if (seq >= applied.current) {
+        applied.current = seq;
+        show(doctor.value, accounts);
+      }
+      setStream((n) => n + 1);
+      return;
+    }
+    ended.current = true;
+    setState((s) => ({ ...s, session: "ended", connected: false }));
+  }, [show]);
 
   const load = useCallback(
     async (background: boolean) => {
@@ -37,23 +67,21 @@ function useOverview(): Overview {
       applied.current = seq;
       const failures = [doctor, accounts].flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
       if (failures.some((e) => e instanceof APIError && e.needsSession)) {
-        endSession(true);
+        if (shown.current) {
+          void confirmEnded();
+          return;
+        }
+        ended.current = true;
+        setState((s) => ({ ...s, session: "needed" }));
         return;
       }
       if (doctor.status === "rejected") {
         setState((s) => ({ ...s, session: s.session === "loading" ? "failed" : s.session, error: message(doctor.reason) }));
         return;
       }
-      setState((s) => ({
-        ...s,
-        session: "live",
-        doctor: doctor.value,
-        accounts: accounts.status === "fulfilled" ? accounts.value : s.accounts,
-        accountsError: accounts.status === "rejected" ? message(accounts.reason) : undefined,
-        error: undefined,
-      }));
+      show(doctor.value, accounts);
     },
-    [endSession],
+    [confirmEnded, show],
   );
 
   useEffect(() => {
@@ -76,10 +104,10 @@ function useOverview(): Overview {
     });
     events.addEventListener("session-ended", () => {
       events.close();
-      endSession(false);
+      void confirmEnded();
     });
     return () => events.close();
-  }, [live, load, endSession]);
+  }, [live, stream, load, confirmEnded]);
 
   return state;
 }

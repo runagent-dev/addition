@@ -181,6 +181,8 @@ func TestASecondLaunchDoesNotTrustAStaleRecord(t *testing.T) {
 		"another instance": func(m map[string]any) { m["instance"] = "0123456789abcdef0123" },
 		"a dead address":   func(m map[string]any) { m["url"] = dead.URL },
 		"another server":   func(m map[string]any) { m["url"] = impostor.URL },
+		"a name":           func(m map[string]any) { m["url"] = strings.Replace(info["url"].(string), "127.0.0.1", "localhost", 1) },
+		"a foreign IP":     func(m map[string]any) { m["url"] = "http://192.0.2.1:9" },
 	} {
 		stale := map[string]any{}
 		for k, v := range info {
@@ -251,5 +253,21 @@ func TestLaunchRefusesADataDirOthersCanReach(t *testing.T) {
 	wantCode(t, err, "insecure-home")
 	if _, err := os.Stat(filepath.Join(f.home, "ui.lock")); !os.IsNotExist(err) {
 		t.Errorf("a refused launch wrote ui.lock: %v", err)
+	}
+}
+
+func TestBehindAnHTTPSProxyTheBrowserOpensTheProxiedName(t *testing.T) {
+	f := newFixture(t)
+	inst := f.running(f.config(func(c *uiserver.Config) {
+		c.AllowHosts = []string{"box.tailnet.ts.net"}
+		c.HTTPSProxy = true
+	}))
+	login, err := inst.NewLogin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := os.ReadFile(login.Page)
+	if !strings.Contains(string(page), "https://box.tailnet.ts.net/login?code=") || !strings.HasPrefix(login.URL, "http://127.0.0.1:") {
+		t.Errorf("page %q and link %q, want the page through the proxy and the link on loopback", page, login.URL)
 	}
 }

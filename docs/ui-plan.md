@@ -167,7 +167,9 @@ The UI is for your own machine, reached by your own route. Addition runs no rela
   device. A phone SSH app that supports port forwarding works. The UI never listens on the network.
 - **Tailscale:** preferred is `tailscale serve`, which keeps the UI on loopback and adds HTTPS and tailnet-only
   access: `tailscale serve --bg <port>` with `addition ui --port <port> --allow-host <name> --https-proxy`, which
-  expects https origins on that name and sets a Secure cookie (forwarded headers are never trusted).
+  expects https origins on that name, sets a Secure cookie there and opens the browser on `https://<name>`;
+  loopback beside it stays plain http, and forwarded headers are never trusted. A plain-http address on the
+  network (`--host`) is printed, never opened in a browser.
   `--host <tailscale-ip>` works too and needs `--allow-host <name>` for the `Host` check.
 - **Login** is the single-use link of §4, printed to the terminal where the vault lives. A phone SSH session has a
   pty, so `addition ui` runs there.

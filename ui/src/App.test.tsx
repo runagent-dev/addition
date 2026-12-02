@@ -135,6 +135,7 @@ test("without a session it says how to get one, and stops listening when the ses
   unauthenticated = false;
   await act(async () => root.render(<App key="again" />));
   await settle();
+  unauthenticated = true;
   await act(async () => FakeEventSource.last?.emit("session-ended"));
   await settle();
   expect(container.textContent).toContain("addition ui");
@@ -218,6 +219,7 @@ test("nothing brings the overview back after the session ended", async () => {
   const stream = FakeEventSource.last;
   holding = true;
   await act(async () => stream?.emit("change"));
+  unauthenticated = true;
   await act(async () => stream?.emit("session-ended"));
   await settle();
   await act(async () => held.forEach((release) => release()));
@@ -236,4 +238,19 @@ test("an accounts error is shown as an error", async () => {
   expect(container.textContent).toContain("cannot read the accounts");
   expect(container.textContent).not.toContain("No accounts yet");
   expect(container.textContent).toContain("the vault is initialised (schema 9)");
+});
+
+test("a session replaced in another tab keeps the page going", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  const first = FakeEventSource.last;
+
+  await act(async () => first?.emit("session-ended"));
+  await settle();
+
+  expect(container.textContent).not.toContain("Your session ended");
+  expect(container.textContent).toContain("gmail:work");
+  expect(first?.closed).toBe(true);
+  expect(FakeEventSource.last).not.toBe(first);
+  expect(FakeEventSource.last?.closed).toBe(false);
 });

@@ -21,6 +21,9 @@ import (
 )
 
 const (
+	// No route takes a body; maxRequestBody bounds what a client may send anyway.
+	maxRequestBody     = 64 << 10
+	requestReadTimeout = 10 * time.Second
 	cookiePrefix       = "addition_session_"
 	defaultIdleTimeout = 30 * time.Minute
 	defaultCodeTTL     = 5 * time.Minute
@@ -93,7 +96,7 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	s := &Server{
 		cfg:        cfg,
 		svc:        service.New(cfg.Service),
-		sessions:   newSessions(secret, cfg.IdleTimeout, cfg.CodeTTL),
+		sessions:   newSessions(secret, cfg.IdleTimeout, cfg.CodeTTL, cfg.Service.Env.Now),
 		hosts:      map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true, hostname(cfg.Host): true},
 		proxyNames: map[string]bool{},
 		now:        cfg.Service.Env.Now,
@@ -129,6 +132,11 @@ func hostname(hostport string) string {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w.Header())
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	if r.URL.Path != "/api/v1/events" {
+		// Only the event stream may stay open; anything else that is slow to send its body is cut off.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(requestReadTimeout))
+	}
 	if !s.hosts[hostname(r.Host)] {
 		writeAPIError(w, http.StatusForbidden, "host-not-allowed", "this server answers only on its own address; start addition ui with --allow-host for another name")
 		return
@@ -162,14 +170,13 @@ func (s *Server) allowedOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	if u.Scheme != s.pageScheme(r) || !strings.EqualFold(u.Host, r.Host) || !s.hosts[hostname(u.Host)] {
-		return false
-	}
-	return r.TLS != nil || !s.cfg.HTTPSProxy || s.proxyNames[hostname(u.Host)]
+	return u.Scheme == s.pageScheme(r) && strings.EqualFold(u.Host, r.Host) && s.hosts[hostname(u.Host)]
 }
 
+// pageScheme is the scheme the browser used: https over TLS, or behind --https-proxy on an --allow-host name;
+// loopback beside the proxy stays plain http, so the local link keeps working.
 func (s *Server) pageScheme(r *http.Request) string {
-	if r.TLS != nil || s.cfg.HTTPSProxy {
+	if r.TLS != nil || (s.cfg.HTTPSProxy && s.proxyNames[hostname(r.Host)]) {
 		return "https"
 	}
 	return "http"
@@ -196,16 +203,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusMethodNotAllowed, "method-not-allowed", "open the login link in a browser")
 		return
 	}
-	now := s.now()
-	sweepLoginPages(s.home, now)
-	id, nonce, err := s.sessions.redeem(r.URL.Query().Get("code"), now)
+	sweepLoginPages(s.home, s.sessions.secret, s.now())
+	id, nonce, err := s.sessions.redeem(r.URL.Query().Get("code"))
 	if err != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(loginFailedPage))
 		return
 	}
-	removeLoginPage(s.home, nonce)
+	removeLoginPage(s.home, s.sessions.secret, nonce)
 	http.SetCookie(w, &http.Cookie{
 		Name: s.cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.pageScheme(r) == "https",
 	})

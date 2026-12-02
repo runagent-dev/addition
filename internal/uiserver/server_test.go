@@ -102,15 +102,23 @@ func TestAnHTTPSProxyIsTrustedOnlyWhenTheLauncherSaysSo(t *testing.T) {
 		b.login(f.code())
 		wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Host", host, "Origin", origin), http.StatusForbidden, "origin-not-allowed")
 	}
-	b := newBrowser(t, proxied)
-	b.login(f.code())
-	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Origin", proxied.URL), http.StatusForbidden, "origin-not-allowed")
-	if cookies := newBrowser(t, proxied).get("/login?code=" + f.code()).Cookies(); len(cookies) != 1 || !cookies[0].Secure {
-		t.Errorf("cookies behind --https-proxy = %+v, want one Secure cookie", cookies)
+	if cookies := newBrowser(t, proxied).get("/login?code="+f.code(), "Host", "box.tailnet.ts.net").Cookies(); len(cookies) != 1 || !cookies[0].Secure {
+		t.Errorf("cookies through the proxy = %+v, want one Secure cookie", cookies)
+	}
+
+	local := newBrowser(t, proxied)
+	resp := local.get("/login?code=" + f.code())
+	if cookies := resp.Cookies(); len(cookies) != 1 || cookies[0].Secure {
+		t.Errorf("cookies on loopback beside --https-proxy = %+v, want one plain cookie", cookies)
+	}
+	wantAPIError(t, local.do(http.MethodDelete, "/api/v1/session", "Origin", strings.Replace(proxied.URL, "http://", "https://", 1)),
+		http.StatusForbidden, "origin-not-allowed")
+	if resp := local.do(http.MethodDelete, "/api/v1/session", "Origin", proxied.URL); resp.StatusCode != http.StatusNoContent {
+		t.Errorf("logout on loopback beside --https-proxy: status %d, want 204", resp.StatusCode)
 	}
 
 	direct := f.serve(f.config(func(c *uiserver.Config) { c.AllowHosts = []string{"box.tailnet.ts.net"} }), false)
-	b = newBrowser(t, direct)
+	b := newBrowser(t, direct)
 	b.login(f.code())
 	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Host", "box.tailnet.ts.net", "Origin", "https://box.tailnet.ts.net"),
 		http.StatusForbidden, "origin-not-allowed")

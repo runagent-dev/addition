@@ -121,7 +121,9 @@ func runUI(ctx context.Context, s *service.Service, d deps, o uiOptions) error {
 		status, login.URL, stop); err != nil {
 		return &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "cannot show the login link on the terminal; addition ui stopped"}
 	}
-	if d.openBrowser != nil {
+	if login.Page == "" {
+		_, _ = fmt.Fprintln(tty, "No browser is opened for a plain-http address on the network; open the link yourself.")
+	} else if d.openBrowser != nil {
 		d.openBrowser(login.Page)
 	}
 	if err := inst.Serve(ctx); err != nil {

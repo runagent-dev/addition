@@ -9,9 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +32,9 @@ const (
 	shutdownGrace = 5 * time.Second
 	streamsGrace  = 10 * time.Second
 )
+
+// readHeaderTimeout bounds how long a client may take to send its request headers; a variable for tests.
+var readHeaderTimeout = 10 * time.Second
 
 // errLocked is returned by tryLock when another process holds the lock.
 var errLocked = errors.New("locked")
@@ -48,6 +54,12 @@ type Instance struct {
 	now     func() time.Time
 	codeTTL time.Duration
 	home    string
+	cfg     Config
+	// headerTimeout is readHeaderTimeout as it was at launch.
+	headerTimeout time.Duration
+	// pages are the login pages this process wrote, removed when it stops.
+	pagesMu sync.Mutex
+	pages   []string
 
 	owned    bool
 	lock     *os.File
@@ -72,7 +84,7 @@ func Launch(ctx context.Context, cfg Config) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	inst := &Instance{now: cfg.Service.Env.Now, codeTTL: cfg.CodeTTL, home: home}
+	inst := &Instance{now: cfg.Service.Env.Now, codeTTL: cfg.CodeTTL, home: home, cfg: cfg, headerTimeout: readHeaderTimeout}
 	for attempt := 1; ; attempt++ {
 		inst.lock, err = tryLock(filepath.Join(home, lockFile))
 		if err == nil {
@@ -112,11 +124,12 @@ func wait(ctx context.Context, sleep func(context.Context, time.Duration) error,
 	}
 }
 
-// findRunning trusts the record only when the server at its URL answers with the instance id it names.
+// findRunning trusts the record only when its URL is a loopback IP, or this launch's own --host, and the server
+// there answers with the instance id the record names.
 func (i *Instance) findRunning(ctx context.Context) bool {
 	data, err := os.ReadFile(filepath.Join(i.home, infoFile))
 	var info instanceInfo
-	if err != nil || json.Unmarshal(data, &info) != nil || info.URL == "" || info.Instance == "" {
+	if err != nil || json.Unmarshal(data, &info) != nil || info.Instance == "" || !i.mayProbe(info.URL) {
 		return false
 	}
 	secret, err := hex.DecodeString(info.Secret)
@@ -125,6 +138,39 @@ func (i *Instance) findRunning(ctx context.Context) bool {
 	}
 	i.baseURL, i.secret = info.URL, secret
 	return true
+}
+
+// mayProbe accepts only http://<ip>:<port> where the IP is loopback or the --host this launch was given.
+func (i *Instance) mayProbe(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" || u.Path != "" || u.Port() == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback() || addr.Unmap().String() == hostname(i.cfg.Host)
+}
+
+// browserBase is where the browser launcher may send the person: through the HTTPS proxy when there is one,
+// else the server itself if it is on loopback. A plain-http address on the network is only ever printed.
+func browserBase(cfg Config, base string) string {
+	if cfg.HTTPSProxy && len(cfg.AllowHosts) > 0 {
+		host := hostname(cfg.AllowHosts[0])
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		return "https://" + host
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil && addr.Unmap().IsLoopback() {
+		return base
+	}
+	return ""
 }
 
 func answeringInstance(ctx context.Context, baseURL string) string {
@@ -211,23 +257,31 @@ func (i *Instance) BaseURL() string { return i.baseURL }
 func (i *Instance) Owned() bool { return i.owned }
 
 // NewLogin mints a single-use link and writes the page that leads to it.
+// Page is empty when there is nowhere the browser launcher may safely be sent.
 func (i *Instance) NewLogin() (Login, error) {
 	now := i.now()
-	sweepLoginPages(i.home, now)
+	sweepLoginPages(i.home, i.secret, now)
 	code, err := MintCode(i.secret, now, i.codeTTL)
 	if err != nil {
 		return Login{}, err
+	}
+	login := Login{URL: i.baseURL + "/login?code=" + code}
+	open := browserBase(i.cfg, i.baseURL)
+	if open == "" {
+		return login, nil
 	}
 	pageCode, err := MintCode(i.secret, now, i.codeTTL)
 	if err != nil {
 		return Login{}, err
 	}
 	parsed, _ := parseCode(pageCode)
-	page, err := writeLoginPage(i.home, parsed, i.baseURL+"/login?code="+pageCode)
-	if err != nil {
+	if login.Page, err = writeLoginPage(i.home, i.secret, parsed, open+"/login?code="+pageCode); err != nil {
 		return Login{}, unavailable("cannot write the login page in the data dir")
 	}
-	return Login{URL: i.baseURL + "/login?code=" + code, Page: page}, nil
+	i.pagesMu.Lock()
+	i.pages = append(i.pages, login.Page)
+	i.pagesMu.Unlock()
+	return login, nil
 }
 
 // Serve answers requests until ctx ends, then stops the server, waits for every event stream to end and
@@ -241,7 +295,7 @@ func (i *Instance) Serve(ctx context.Context) error {
 	defer endRequests()
 	srv := &http.Server{
 		Handler:           i.server,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: i.headerTimeout,
 		IdleTimeout:       2 * time.Minute,
 		BaseContext:       func(net.Listener) context.Context { return requests },
 	}
@@ -279,13 +333,18 @@ func (i *Instance) Serve(ctx context.Context) error {
 func (i *Instance) Close() {
 	i.closeMu.Do(func() {
 		if !i.owned {
-			return
+			return // its pages are the running server's to remove, once used or expired
 		}
+		i.pagesMu.Lock()
+		for _, page := range i.pages {
+			_ = os.Remove(page)
+		}
+		i.pagesMu.Unlock()
 		if i.listener != nil {
 			_ = i.listener.Close()
 		}
 		_ = os.Remove(filepath.Join(i.home, infoFile))
-		sweepLoginPages(i.home, time.Time{})
+		sweepLoginPages(i.home, i.secret, time.Time{})
 		unlock(i.lock)
 	})
 }
