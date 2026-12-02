@@ -42,9 +42,9 @@ type uiHarness struct {
 	opened chan string
 }
 
-func newUIHarness(t *testing.T) *uiHarness {
+func newUIHarness(t *testing.T, tweak ...func(*fakeGoogle)) *uiHarness {
 	t.Helper()
-	u := &uiHarness{callHarness: newCallHarness(t), tty: &syncBuffer{}, opened: make(chan string, 4)}
+	u := &uiHarness{callHarness: newCallHarness(t, tweak...), tty: &syncBuffer{}, opened: make(chan string, 4)}
 	u.atTerminal()
 	u.deps.tty = u.tty
 	u.deps.openBrowser = func(url string) <-chan error {
@@ -298,5 +298,32 @@ func TestASecondRunSaysItFollowsTheRunningServersSettings(t *testing.T) {
 	<-u.opened
 	if !strings.Contains(u.tty.String(), "already running with its own settings") {
 		t.Errorf("terminal = %q, want a note that the other flags were not used", u.tty.String())
+	}
+}
+
+func TestATokenTheProviderEchoedIsNeverStoredOrShown(t *testing.T) {
+	u := newUIHarness(t, func(g *fakeGoogle) {
+		g.identity = "user " + fakeAccessToken
+		g.scopeReply = func(granted []string) (any, bool) {
+			return strings.Join(append(granted, "x:"+fakeRefreshToken, "y:"+fakeClientSecret), " "), true
+		}
+	})
+	u.expireToken()
+	u.mustRun("call", "gmail", "GET", "/gmail/v1/users/me/profile")
+	if got := u.slept(); len(u.google.refreshes) == 0 {
+		t.Fatalf("no refresh happened (slept %v)", got)
+	}
+
+	listed := u.mustRun("accounts", "list")
+	if !strings.Contains(listed.stdout, "user [redacted]") {
+		t.Errorf("accounts list = %s, want the echoed token stored redacted", listed.stdout)
+	}
+	link, stop := u.start("ui")
+	defer stop()
+	client, base := session(t, link)
+	_, body := getBody(t, client, base+"/api/v1/accounts")
+	assertNoLeak(t, result{args: []string{"ui", "accounts"}, stdout: body}, fakeAccessToken, fakeRefreshToken, fakeClientSecret)
+	if !strings.Contains(body, "user [redacted]") {
+		t.Errorf("/api/v1/accounts = %s, want the identity redacted", body)
 	}
 }

@@ -424,6 +424,7 @@ func TestTheAPIReportsAVaultProblemAsAnError(t *testing.T) {
 		t.Fatalf("accounts with the wrong key: status %d, want an error", resp.StatusCode)
 	}
 	wantAPIError(t, resp, resp.StatusCode, "wrong-master-key")
+	wantAPIError(t, b.get("/api/v1/doctor"), http.StatusServiceUnavailable, "redaction-unavailable")
 }
 
 func TestEventsPushAChangeCommittedByAnotherProcess(t *testing.T) {

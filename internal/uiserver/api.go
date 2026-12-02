@@ -104,7 +104,8 @@ func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, 
 	}
 	redact, err := s.svc.Redactor(r.Context())
 	if err != nil {
-		respond(w, nil, err)
+		writeAPIError(w, http.StatusServiceUnavailable, "redaction-unavailable",
+			"the vault's credentials could not be read to check this answer, so it is withheld; run addition doctor in your terminal")
 		return
 	}
 	data, err := json.Marshal(v)

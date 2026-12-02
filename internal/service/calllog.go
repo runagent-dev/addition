@@ -378,6 +378,17 @@ func scrub(s string, secrets []string) string {
 	return s
 }
 
+func scrubEach(values, secrets []string) []string {
+	if values == nil {
+		return nil
+	}
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = scrub(v, secrets)
+	}
+	return out
+}
+
 // scrubName removes a secret from a header name, whatever case the name was given in.
 func scrubName(name string, secrets []string) string {
 	for _, secret := range secrets {

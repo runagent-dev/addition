@@ -318,3 +318,20 @@ func TestASecondLaunchUsesTheRunningServersSettings(t *testing.T) {
 		t.Error("a second launch with the same flags said it ignored them")
 	}
 }
+
+func TestTheFirstAllowedHostIsTheOneGivenFirst(t *testing.T) {
+	f := newFixture(t)
+	f.running(f.config(func(c *uiserver.Config) {
+		c.AllowHosts = []string{"zeta.tailnet.ts.net", "alpha.tailnet.ts.net"}
+		c.HTTPSProxy = true
+	}))
+	second, err := uiserver.Launch(context.Background(), f.config(immediate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, _ := second.NewLogin()
+	page, _ := os.ReadFile(login.Page)
+	if !strings.Contains(string(page), "https://zeta.tailnet.ts.net/login") {
+		t.Errorf("page = %q, want the first --allow-host as given", page)
+	}
+}

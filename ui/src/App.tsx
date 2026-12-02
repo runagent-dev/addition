@@ -27,11 +27,12 @@ function useOverview(): Overview {
   const checking = useRef(false);
   const shown = useRef(false);
   const events = useRef<EventSource | null>(null);
+  const backoff = useRef(new Backoff());
 
   // show applies a successful load; the server answered, so a stream that gave up is opened again.
   const show = useCallback((doctor: DoctorReport, accounts: PromiseSettledResult<Account[]>) => {
     shown.current = true;
-    if (events.current?.readyState === EventSource.CLOSED) setStream((n) => n + 1);
+    if (events.current?.readyState === EventSource.CLOSED) backoff.current.schedule(() => setStream((n) => n + 1));
     setState((s) => ({
       ...s,
       session: "live",
@@ -54,11 +55,17 @@ function useOverview(): Overview {
         applied.current = seq;
         show(doctor.value, accounts);
       }
-      setStream((n) => n + 1);
       return;
     }
-    ended.current = true;
-    setState((s) => ({ ...s, session: "ended", connected: false }));
+    if (doctor.reason instanceof APIError && doctor.reason.needsSession) {
+      ended.current = true;
+      backoff.current.cancel();
+      setState((s) => ({ ...s, session: "ended", connected: false }));
+      return;
+    }
+    // Only a 401 ends the session; an unreachable or failing server keeps the page and is asked again later.
+    setState((s) => ({ ...s, error: message(doctor.reason) }));
+    backoff.current.schedule(() => void confirmEnded());
   }, [show]);
 
   const load = useCallback(
@@ -91,12 +98,18 @@ function useOverview(): Overview {
     void load(false);
   }, [load]);
 
+  useEffect(() => {
+    const pending = backoff.current;
+    return () => pending.cancel();
+  }, []);
+
   const live = state.session === "live";
   useEffect(() => {
     if (!live || ended.current) return;
     const source = new EventSource(eventsURL);
     events.current = source;
     source.addEventListener("ready", () => {
+      backoff.current.reset();
       setState((s) => ({ ...s, connected: true }));
       void load(true);
     });
@@ -114,6 +127,31 @@ function useOverview(): Overview {
   }, [live, stream, load, confirmEnded]);
 
   return state;
+}
+
+// Backoff runs one delayed retry at a time, waiting 1 s and doubling to 60 s until reset, so a proxy that
+// refuses the event stream cannot make the page hammer the server.
+class Backoff {
+  private delay = 1000;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  schedule(run: () => void) {
+    if (this.timer !== undefined) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      run();
+    }, this.delay);
+    this.delay = Math.min(this.delay * 2, 60_000);
+  }
+
+  reset() {
+    this.delay = 1000;
+  }
+
+  cancel() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
 }
 
 export function App() {

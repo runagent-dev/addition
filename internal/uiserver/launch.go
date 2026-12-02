@@ -173,13 +173,15 @@ func differentSettings(given, running Config) bool {
 		(given.HTTPSProxy && !running.HTTPSProxy)
 }
 
+// normalizedHosts is hosts in canonical form, in the order given, without repeats.
 func normalizedHosts(hosts []string) []string {
 	out := make([]string, 0, len(hosts))
 	for _, h := range hosts {
-		out = append(out, hostname(h))
+		if h = hostname(h); !slices.Contains(out, h) {
+			out = append(out, h)
+		}
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	return out
 }
 
 // IgnoredSettings reports whether this launch found a running server whose settings differ from the flags it

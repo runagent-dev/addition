@@ -96,13 +96,20 @@ function route(path: string): () => Promise<Response> {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
 });
 
+// settle lets pending fetches and renders finish without timers, so tests may fake the clock.
 async function settle() {
-  for (let i = 0; i < 5; i++) await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  for (let i = 0; i < 20; i++) await act(async () => await Promise.resolve());
+}
+
+async function advance(ms: number) {
+  await act(async () => vi.advanceTimersByTime(ms));
+  await settle();
 }
 
 test("shows the doctor report and the accounts", async () => {
@@ -244,6 +251,7 @@ test("an accounts error is shown as an error", async () => {
 });
 
 test("a session replaced in another tab keeps the page going", async () => {
+  vi.useFakeTimers();
   await act(async () => root.render(<App />));
   await settle();
   const first = FakeEventSource.last;
@@ -254,11 +262,13 @@ test("a session replaced in another tab keeps the page going", async () => {
   expect(container.textContent).not.toContain("Your session ended");
   expect(container.textContent).toContain("gmail:work");
   expect(first?.closed).toBe(true);
+  await advance(1000);
   expect(FakeEventSource.last).not.toBe(first);
   expect(FakeEventSource.last?.closed).toBe(false);
 });
 
-test("a refresh that succeeds after the stream gave up reopens it", async () => {
+test("a refresh that succeeds after the stream gave up reopens it, backing off", async () => {
+  vi.useFakeTimers();
   await act(async () => root.render(<App />));
   await settle();
   const first = FakeEventSource.last!;
@@ -268,11 +278,49 @@ test("a refresh that succeeds after the stream gave up reopens it", async () => 
   first.readyState = 2;
   await act(async () => first.emit("error"));
   await settle();
-
+  expect(FakeEventSource.last).toBe(first);
+  await advance(1000);
   const second = FakeEventSource.last!;
   expect(second).not.toBe(first);
-  await act(async () => second.emit("ready"));
+
+  second.readyState = 2;
+  await act(async () => second.emit("error"));
+  await settle();
+  await advance(1000);
+  expect(FakeEventSource.last).toBe(second);
+  await advance(1000);
+  const third = FakeEventSource.last!;
+  expect(third).not.toBe(second);
+
+  await act(async () => third.emit("ready"));
+  await settle();
+  third.readyState = 2;
+  await act(async () => third.emit("error"));
+  await settle();
+  await advance(1000);
+  expect(FakeEventSource.last).not.toBe(third);
+  await act(async () => FakeEventSource.last!.emit("ready"));
   await settle();
   expect(container.textContent).toContain("Live");
   expect(container.textContent).not.toContain("Reconnecting");
+});
+
+test("a session check the server cannot answer keeps the page and tries again", async () => {
+  vi.useFakeTimers();
+  await act(async () => root.render(<App />));
+  await settle();
+  const first = FakeEventSource.last!;
+
+  failing = true;
+  await act(async () => first.emit("session-ended"));
+  await settle();
+  expect(container.textContent).not.toContain("Your session ended");
+  expect(container.textContent).toContain("the vault database is corrupt");
+  expect(container.textContent).toContain("gmail:work");
+
+  failing = false;
+  await advance(1000);
+  expect(container.textContent).not.toContain("the vault database is corrupt");
+  await advance(2000);
+  expect(FakeEventSource.last).not.toBe(first);
 });
