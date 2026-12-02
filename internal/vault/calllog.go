@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -83,11 +84,16 @@ type storedCall struct {
 	createdAt, sealed, prevHash, rowHash string
 }
 
+// appendCall extends the chain only after checking that its head is authentic and names the newest row.
 func (o ops) appendCall(ctx context.Context, r CallRecord) (int64, error) {
-	prev, err := o.callLogHead(ctx)
+	prev, err := o.checkedHead(ctx)
 	if err != nil {
 		return 0, err
 	}
+	return o.appendRow(ctx, r, prev)
+}
+
+func (o ops) appendRow(ctx context.Context, r CallRecord, prev string) (int64, error) {
 	row := storedCall{CallRecord: r, prevHash: prev, createdAt: formatSortable(o.now())}
 	res, err := o.q.ExecContext(ctx, `INSERT INTO call_log (call_id, event, created_at) VALUES (?, ?, ?)`,
 		r.CallID, r.Event, row.createdAt)
@@ -122,17 +128,35 @@ func (o ops) callLogHeadValue(id int64, rowHash string) string {
 	return ref + ":" + o.chainMAC("head", ref)
 }
 
-// callLogHead is the row_hash of the newest row ever appended, "" for an empty log.
-func (o ops) callLogHead(ctx context.Context) (string, error) {
+// checkedHead is the row_hash the next row links to: the newest row's, once the head's MAC holds, the head
+// names that row and the row itself is intact. An empty log with no head links to nothing.
+func (o ops) checkedHead(ctx context.Context) (string, error) {
 	head, err := getMeta(ctx, o.q, metaCallLogHead)
 	if errors.Is(err, ErrNotFound) {
-		return "", nil
+		head, err = "", nil
 	}
-	parts := strings.Split(head, ":")
-	if len(parts) != 3 {
+	if err != nil {
 		return "", err
 	}
-	return parts[1], err
+	newest, err := scanCall(o.q.QueryRowContext(ctx, `SELECT `+callColumns+` FROM call_log ORDER BY id DESC LIMIT 1`))
+	if errors.Is(err, sql.ErrNoRows) {
+		if head != "" {
+			return "", fmt.Errorf("%w (its newest rows are missing)", ErrCallLogTampered)
+		}
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if head != o.callLogHeadValue(newest.ID, newest.rowHash) || !o.intact(newest) {
+		return "", fmt.Errorf("%w (its newest row or head)", ErrCallLogTampered)
+	}
+	return newest.rowHash, nil
+}
+
+// intact reports a row whose timestamp is canonical and whose hash matches its content.
+func (o ops) intact(r storedCall) bool {
+	return formatSortable(r.CreatedAt) == r.createdAt && o.callRowHash(r) == r.rowHash
 }
 
 // callRowHash is an HMAC keyed from the master key, so only a holder of the key can forge a row.
@@ -164,6 +188,8 @@ func (o ops) callChainKey() []byte {
 
 // CallQuery selects call_log rows; zero fields match everything. AccountIDs, when not nil, must contain the row's account.
 type CallQuery struct {
+	// Events, when set, lists the events to return.
+	Events      []string
 	CallID      string
 	Provider    string
 	AccountIDs  []int64
@@ -216,6 +242,13 @@ func (q CallQuery) filter() (string, []any) {
 		clauses = append(clauses, clause)
 		args = append(args, values...)
 	}
+	if len(q.Events) > 0 {
+		events := make([]any, len(q.Events))
+		for i, e := range q.Events {
+			events[i] = e
+		}
+		add("event IN ("+strings.TrimSuffix(strings.Repeat("?,", len(events)), ",")+")", events...)
+	}
 	if q.CallID != "" {
 		add("call_id = ?", q.CallID)
 	}
@@ -262,6 +295,32 @@ func scanCall(row scanner) (storedCall, error) {
 	return r, nil
 }
 
+// ClosingCall is a call's newest finished or failed row, whatever its time; found is false for none.
+func (s *Store) ClosingCall(ctx context.Context, callID string) (r CallRecord, found bool, err error) {
+	row, err := scanCall(s.q.QueryRowContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE call_id = ? AND event IN (?, ?)
+		ORDER BY id DESC LIMIT 1`, callID, CallFinished, CallFailed))
+	if errors.Is(err, sql.ErrNoRows) {
+		return CallRecord{}, false, nil
+	}
+	return row.CallRecord, err == nil, err
+}
+
+// CallDetails opens the sealed details of one row; a row with none has nil details.
+func (s *Store) CallDetails(ctx context.Context, id int64) ([]byte, error) {
+	var sealed string
+	if err := s.q.QueryRowContext(ctx, `SELECT sealed FROM call_log WHERE id = ?`, id).Scan(&sealed); err != nil {
+		return nil, err
+	}
+	if sealed == "" {
+		return nil, nil
+	}
+	plaintext, err := s.open(callSlot(id), sealed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, id)
+	}
+	return []byte(plaintext), nil
+}
+
 // LastCallID is the id of the newest row, 0 for an empty log.
 func (s *Store) LastCallID(ctx context.Context) (int64, error) {
 	var id sql.NullInt64
@@ -278,41 +337,48 @@ func (s *Store) VerifyCallLog(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 	o := ops{q: tx, key: s.key, vaultID: s.vaultID, now: s.now}
+	count, err := o.walkChain(ctx, math.MaxInt64)
+	if err != nil {
+		return count, err
+	}
+	_, err = o.checkedHead(ctx)
+	return count, err
+}
+
+// walkChain checks every row up to id through, from the start of the chain, and counts them.
+func (o ops) walkChain(ctx context.Context, through int64) (int, error) {
 	var prev string
-	err = tx.QueryRowContext(ctx, `SELECT purged_through FROM call_log WHERE event = ? ORDER BY id DESC LIMIT 1`, CallPurged).Scan(&prev)
+	err := o.q.QueryRowContext(ctx, `SELECT purged_through FROM call_log WHERE event = ? ORDER BY id DESC LIMIT 1`, CallPurged).Scan(&prev)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+callColumns+` FROM call_log ORDER BY id`)
+	rows, err := o.q.QueryContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE id <= ? ORDER BY id`, through)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	count, last := 0, ""
+	count := 0
 	for rows.Next() {
 		r, err := scanCall(rows)
 		if err != nil {
 			return count, err
 		}
-		canonical := formatSortable(r.CreatedAt) == r.createdAt
-		if !canonical || r.prevHash != prev || o.callRowHash(r) != r.rowHash {
+		if r.prevHash != prev || !o.intact(r) {
 			return count, fmt.Errorf("%w (row %d)", ErrCallLogTampered, r.ID)
 		}
-		prev, last = r.rowHash, o.callLogHeadValue(r.ID, r.rowHash)
+		prev = r.rowHash
 		count++
 	}
 	if err := rows.Err(); err != nil {
 		return count, err
 	}
-	head, err := getMeta(ctx, tx, metaCallLogHead)
-	if errors.Is(err, ErrNotFound) {
-		head, err = "", nil
+	var next string
+	err = o.q.QueryRowContext(ctx, `SELECT prev_hash FROM call_log WHERE id > ? ORDER BY id LIMIT 1`, through).Scan(&next)
+	if err == nil && next != prev {
+		return count, fmt.Errorf("%w (after row %d)", ErrCallLogTampered, through)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return count, err
-	}
-	if head != last {
-		return count, fmt.Errorf("%w (its newest rows are missing)", ErrCallLogTampered)
 	}
 	return count, nil
 }
@@ -379,8 +445,12 @@ func (s *Store) PruneCalls(ctx context.Context) (int64, error) {
 	return removed, err
 }
 
+// staleIncomplete is how long a started row with no closing row is taken for a call still in flight.
+const staleIncomplete = 24 * time.Hour
+
 // purgeCalls removes the oldest rows up to the first one written at or after the cut-off, so a clock that
-// went backwards never removes a newer row, and shrinks that prefix so no call loses only some of its events.
+// went backwards never removes a newer row. It shrinks that prefix so no call loses only some of its
+// events and no call still in flight loses its start, and deletes nothing unless those rows and the head verify.
 func (o ops) purgeCalls(ctx context.Context, before time.Time) (int64, error) {
 	var end sql.NullInt64
 	err := o.q.QueryRowContext(ctx, `SELECT coalesce((SELECT min(id) FROM call_log WHERE created_at >= ?) - 1, (SELECT max(id) FROM call_log))`,
@@ -388,24 +458,22 @@ func (o ops) purgeCalls(ctx context.Context, before time.Time) (int64, error) {
 	if err != nil || !end.Valid {
 		return 0, err
 	}
-	last := end.Int64
-	for {
-		var split sql.NullInt64
-		err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log WHERE call_id != '' AND id <= ?
-			AND call_id IN (SELECT call_id FROM call_log WHERE id > ?)`, last, last).Scan(&split)
-		if err != nil {
-			return 0, err
-		}
-		if !split.Valid {
-			break
-		}
-		last = split.Int64 - 1
+	last, err := o.purgeBoundary(ctx, end.Int64)
+	if err != nil || last < 1 {
+		return 0, err
 	}
 	var lastHash string
 	err = o.q.QueryRowContext(ctx, `SELECT row_hash FROM call_log WHERE id <= ? ORDER BY id DESC LIMIT 1`, last).Scan(&lastHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
+	if err != nil {
+		return 0, err
+	}
+	if _, err := o.walkChain(ctx, last); err != nil {
+		return 0, err
+	}
+	head, err := o.checkedHead(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -417,6 +485,34 @@ func (o ops) purgeCalls(ctx context.Context, before time.Time) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	_, err = o.appendCall(ctx, CallRecord{Event: CallPurged, PurgedThrough: lastHash, PurgedRows: removed})
+	_, err = o.appendRow(ctx, CallRecord{Event: CallPurged, PurgedThrough: lastHash, PurgedRows: removed}, head)
 	return removed, err
+}
+
+// purgeBoundary moves last down until no call has events on both sides of it and no started row of a
+// call still in flight lies at or before it.
+func (o ops) purgeBoundary(ctx context.Context, last int64) (int64, error) {
+	inFlightSince := formatSortable(o.now().Add(-staleIncomplete))
+	for last > 0 {
+		var split, inFlight sql.NullInt64
+		err := o.q.QueryRowContext(ctx, `SELECT
+			(SELECT min(id) FROM call_log WHERE call_id != '' AND id <= ?1 AND call_id IN (SELECT call_id FROM call_log WHERE id > ?1)),
+			(SELECT min(s.id) FROM call_log s WHERE s.id <= ?1 AND s.event = ?2 AND s.created_at >= ?3
+				AND NOT EXISTS (SELECT 1 FROM call_log c WHERE c.call_id = s.call_id AND c.event IN (?4, ?5)))`,
+			last, CallStarted, inFlightSince, CallFinished, CallFailed).Scan(&split, &inFlight)
+		if err != nil {
+			return 0, err
+		}
+		if !split.Valid && !inFlight.Valid {
+			return last, nil
+		}
+		next := last
+		for _, id := range []sql.NullInt64{split, inFlight} {
+			if id.Valid {
+				next = min(next, id.Int64-1)
+			}
+		}
+		last = next
+	}
+	return last, nil
 }

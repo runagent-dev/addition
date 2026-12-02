@@ -51,7 +51,9 @@ func (e *AuthFailure) Unwrap() error { return e.Err }
 // the API answered with, 0 if it never answered.
 type Attempted struct {
 	Status int
-	Err    error
+	// Attempts are the statuses of every attempt in order, 0 for one that got no response.
+	Attempts []int
+	Err      error
 }
 
 func (e *Attempted) Error() string { return e.Err.Error() }

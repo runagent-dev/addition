@@ -53,6 +53,8 @@ type CallDetails struct {
 	ParentPID       int           `json:"parent_pid,omitempty"`
 	Reason          string        `json:"reason,omitempty"`
 	Error           string        `json:"error,omitempty"`
+	// Attempts are the statuses of every attempt the call made, in order; 0 is one that got no response.
+	Attempts []int `json:"attempts,omitempty"`
 }
 
 // RecordedBody is a body as logged: its text up to MaxLoggedBody, or only its size and sha256 when it is
@@ -76,13 +78,16 @@ type callLog struct {
 	caller   Caller
 	req      callRequest
 	startAt  time.Time
-	// sent are the access tokens handed to the request; grant marks a target that is an OAuth endpoint.
-	sent  []string
+	// seen is every credential value met during the call, so a token replaced mid-call is still scrubbed;
+	// unsure is set when the vault could not be asked for them, and bodies are then kept as digests only.
+	seen   []string
+	unsure bool
+	// grant marks a target that is one of the provider's OAuth endpoints.
 	grant bool
 }
 
 // newCallLog starts the record of a call; provider and acct may be unknown (nil, zero) for a refusal.
-func (s *Service) newCallLog(a *accountSession, provider *catalog.Provider, acct vault.Account, req callRequest, notices io.Writer) *callLog {
+func (s *Service) newCallLog(ctx context.Context, a *accountSession, provider *catalog.Provider, acct vault.Account, req callRequest, notices io.Writer) *callLog {
 	caller := Caller{}
 	if s.d.Caller != nil {
 		caller = s.d.Caller()
@@ -93,6 +98,7 @@ func (s *Service) newCallLog(a *accountSession, provider *catalog.Provider, acct
 	if provider != nil {
 		l.row.Provider = provider.ID
 	}
+	l.secrets(ctx)
 	return l
 }
 
@@ -139,21 +145,43 @@ func isGrantEndpoint(p *catalog.Provider, target *url.URL) bool {
 	return false
 }
 
-// secrets are every credential the vault holds for the call's account, read now so a refreshed or
-// rotated token is included, and the tokens the request carried.
-func (l *callLog) secrets(ctx context.Context) []string {
-	out := slices.Clone(l.sent)
+// secrets adds the credentials the vault holds now for the call's account to every one seen before, and
+// returns all of them in each form a URL, header or body may carry them.
+func (l *callLog) secrets(ctx context.Context, sent ...string) []string {
+	l.seen = append(l.seen, sent...)
 	if l.row.AccountID != 0 {
-		if cred, err := l.store.GetCredential(ctx, l.row.AccountID); err == nil {
-			out = append(out, cred.AccessToken, cred.RefreshToken)
-		}
+		cred, err := l.store.GetCredential(ctx, l.row.AccountID)
+		l.unsure = l.unsure || err != nil && !errors.Is(err, vault.ErrNotFound)
+		l.seen = append(l.seen, cred.AccessToken, cred.RefreshToken)
 	}
 	if l.provider != nil && l.provider.IdentityRoot != "" {
-		if client, err := l.store.GetOAuthClient(ctx, l.provider.IdentityRoot); err == nil {
-			out = append(out, client.ClientSecret)
+		client, err := l.store.GetOAuthClient(ctx, l.provider.IdentityRoot)
+		l.unsure = l.unsure || err != nil && !errors.Is(err, vault.ErrNotFound)
+		l.seen = append(l.seen, client.ClientSecret)
+	}
+	return secretForms(l.seen)
+}
+
+var percentEscape = regexp.MustCompile(`%[0-9A-F]{2}`)
+
+// secretForms is each secret raw, query-escaped and path-escaped, with upper- and lower-case percent-encoding.
+func secretForms(secrets []string) []string {
+	var forms []string
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+			lower := percentEscape.ReplaceAllStringFunc(form, strings.ToLower)
+			for _, f := range []string{form, lower} {
+				if !slices.Contains(forms, f) {
+					forms = append(forms, f)
+				}
+			}
 		}
 	}
-	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+	slices.SortFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	return forms
 }
 
 // request is what the caller asked to send, before addition attaches a token.
@@ -169,7 +197,7 @@ func (l *callLog) request(target *url.URL, rawPath string, secrets []string) Cal
 		d.Path = scrub(withoutUserinfo(rawPath), secrets)
 	}
 	if !l.grant {
-		d.RequestBody = recordBytes(l.req.body, secrets)
+		d.RequestBody = recordBytes(l.req.body, secrets, !l.unsure)
 	}
 	l.row.RequestBytes = int64(len(l.req.body))
 	l.row.RequestTruncated = d.RequestBody != nil && d.RequestBody.Truncated
@@ -199,6 +227,8 @@ func (l *callLog) refuse(ctx context.Context, c *catalog.Catalog, target *url.UR
 		l.row.Host = parsed.Host
 	}
 	d := l.request(target, rawPath, l.secrets(ctx))
+	d.Query, d.RequestBody = "", nil
+	l.row.RequestTruncated = false
 	d.Reason, d.Error = failure.Code, failure.Message
 	l.settle(ctx, vault.CallRefused, d)
 }
@@ -208,13 +238,11 @@ func (l *callLog) start(ctx context.Context, target *url.URL, token string) erro
 	if l.s.d.BeforeCallLog != nil {
 		l.s.d.BeforeCallLog()
 	}
-	l.sent = append(l.sent, token)
-	details, err := json.Marshal(l.request(target, "", l.secrets(ctx)))
+	secrets := l.secrets(ctx, token)
+	row, err := l.sealed(vault.CallStarted, l.request(target, "", secrets), secrets)
 	if err != nil {
-		return logUnavailable()
+		return logUnavailable(err)
 	}
-	row := l.row
-	row.Event, row.Details = vault.CallStarted, details
 	writeCtx, cancel := context.WithTimeout(ctx, l.s.d.AuditTimeout)
 	defer cancel()
 	l.startAt = l.s.now()
@@ -222,32 +250,46 @@ func (l *callLog) start(ctx context.Context, target *url.URL, token string) erro
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		return logUnavailable()
+		return logUnavailable(err)
 	}
 	return nil
 }
 
-func logUnavailable() *Error {
+func logUnavailable(err error) *Error {
+	if errors.Is(err, vault.ErrCallLogTampered) {
+		return &Error{Code: "log-unavailable", Exit: ExitInternal,
+			Message: "the call log was changed outside addition, so the call was not recorded or sent; ask the user to run `addition log verify`"}
+	}
 	return &Error{Code: "log-unavailable", Exit: ExitInternal,
 		Message: "the call could not be recorded in the call log, so it was not sent; `addition doctor` checks the vault"}
 }
 
+// sealed is the row for event with d as its details, every value scrubbed of secrets.
+func (l *callLog) sealed(event string, d CallDetails, secrets []string) (vault.CallRecord, error) {
+	row := l.row
+	row.Event = event
+	row.Host, row.ClaimedAgent = scrub(row.Host, secrets), scrub(row.ClaimedAgent, secrets)
+	d.Path, d.Cwd, d.ParentProcess, d.Error = scrub(d.Path, secrets), scrub(d.Cwd, secrets), scrub(d.ParentProcess, secrets), scrub(d.Error, secrets)
+	details, err := json.Marshal(d)
+	row.Details = details
+	return row, err
+}
+
 // fail records a call that got no usable response; status is the last one the API answered with, 0 if none.
-func (l *callLog) fail(ctx context.Context, failure *Error, status int) {
+func (l *callLog) fail(ctx context.Context, failure *Error, status int, attempts []int) {
 	l.row.Status = status
-	l.settle(ctx, vault.CallFailed, CallDetails{Reason: failure.Code, Error: failure.Message})
+	l.settle(ctx, vault.CallFailed, CallDetails{Reason: failure.Code, Error: failure.Message, Attempts: attempts})
 }
 
 // finish records the response: its status, headers and what addition read of its body, and why delivering
 // it failed, if it did.
 func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCapture, failure *Error) {
-	l.sent = append(l.sent, resp.Tokens...)
-	secrets := l.secrets(ctx)
+	secrets := l.secrets(ctx, resp.Tokens...)
 	l.row.Status = resp.Status
 	l.row.ResponseBytes = body.read
-	d := CallDetails{ResponseHeaders: scrubHeader(resp.Header, secrets)}
+	d := CallDetails{ResponseHeaders: scrubHeader(resp.Header, secrets), Attempts: resp.Attempts}
 	if !l.grant {
-		d.ResponseBody = body.recorded(secrets)
+		d.ResponseBody = body.recorded(secrets, !l.unsure)
 	}
 	l.row.ResponseTruncated = d.ResponseBody != nil && d.ResponseBody.Truncated
 	if failure != nil {
@@ -261,8 +303,7 @@ func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCa
 func (l *callLog) settle(ctx context.Context, event string, d CallDetails) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.s.d.AuditTimeout)
 	defer cancel()
-	row := l.row
-	row.Event = event
+	row, err := l.sealed(event, d, l.secrets(ctx))
 	if !l.startAt.IsZero() {
 		row.DurationMS = l.s.now().Sub(l.startAt).Milliseconds()
 	}
@@ -272,18 +313,19 @@ func (l *callLog) settle(ctx context.Context, event string, d CallDetails) {
 	if event != vault.CallRefused {
 		row.RequestBytes, row.RequestTruncated = 0, false
 	}
-	details, err := json.Marshal(d)
 	if err == nil {
-		row.Details = details
 		_, err = l.store.AppendCall(ctx, row)
 	}
-	if err != nil {
-		if l.notices != nil {
-			_ = writeJSON(l.notices, map[string]string{"notice": "log-failed"})
-		}
-		return
+	if err == nil {
+		_, err = l.store.PruneCalls(ctx)
 	}
-	_, _ = l.store.PruneCalls(ctx)
+	switch {
+	case err == nil || l.notices == nil:
+	case errors.Is(err, vault.ErrCallLogTampered):
+		_ = writeJSON(l.notices, map[string]string{"notice": "log-tampered"})
+	default:
+		_ = writeJSON(l.notices, map[string]string{"notice": "log-failed"})
+	}
 }
 
 func scrub(s string, secrets []string) string {
@@ -325,17 +367,17 @@ func scrubHeader(h http.Header, secrets []string) http.Header {
 }
 
 // recordBytes logs a body held whole in memory.
-func recordBytes(data []byte, secrets []string) *RecordedBody {
+func recordBytes(data []byte, secrets []string, textAllowed bool) *RecordedBody {
 	if len(data) == 0 {
 		return nil
 	}
 	sum := sha256.Sum256(data)
-	return textOrDigest(data, int64(len(data)), true, hex.EncodeToString(sum[:]), secrets)
+	return textOrDigest(data, int64(len(data)), true, hex.EncodeToString(sum[:]), secrets, textAllowed)
 }
 
 // textOrDigest keeps data as scrubbed text up to MaxLoggedBody beside the body's size and digest, or only
-// those when it is not text. complete is false when data is less than the whole body.
-func textOrDigest(data []byte, size int64, complete bool, digest string, secrets []string) *RecordedBody {
+// those when it is not text or text is not allowed. complete is false when data is less than the whole body.
+func textOrDigest(data []byte, size int64, complete bool, digest string, secrets []string, textAllowed bool) *RecordedBody {
 	for _, secret := range secrets {
 		data = bytes.ReplaceAll(data, []byte(secret), []byte(redacted))
 	}
@@ -343,6 +385,9 @@ func textOrDigest(data []byte, size int64, complete bool, digest string, secrets
 	data = trimPartialRune(data[:min(len(data), MaxLoggedBody)], truncated)
 	if !utf8.Valid(data) {
 		return &RecordedBody{Bytes: size, SHA256: digest, Binary: true, Truncated: truncated}
+	}
+	if !textAllowed {
+		return &RecordedBody{Bytes: size, SHA256: digest, Truncated: truncated}
 	}
 	return &RecordedBody{Text: string(data), Bytes: size, SHA256: digest, Truncated: truncated}
 }
@@ -390,7 +435,7 @@ func (c *bodyCapture) Read(p []byte) (int, error) {
 
 func (c *bodyCapture) Close() error { return c.src.Close() }
 
-func (c *bodyCapture) recorded(secrets []string) *RecordedBody {
+func (c *bodyCapture) recorded(secrets []string, textAllowed bool) *RecordedBody {
 	if c.read == 0 && c.eof {
 		return nil
 	}
@@ -402,7 +447,7 @@ func (c *bodyCapture) recorded(secrets []string) *RecordedBody {
 		return nil
 	}
 	complete := c.eof && int64(len(c.kept)) == c.read
-	return textOrDigest(c.kept, c.read, complete, digest, secrets)
+	return textOrDigest(c.kept, c.read, complete, digest, secrets, textAllowed)
 }
 
 var pathParam = regexp.MustCompile(`\{[^}]*\}`)

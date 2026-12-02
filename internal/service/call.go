@@ -105,7 +105,7 @@ func (s *Service) refuseUnsent(ctx context.Context, f CallOptions, req callReque
 	} else if found, accountErr := a.callAccount(ctx, provider, f.Account); accountErr == nil {
 		acct = found
 	}
-	s.newCallLog(a, provider, acct, req, f.Notices).refuse(ctx, a.catalog, nil, f.Path, failure)
+	s.newCallLog(ctx, a, provider, acct, req, f.Notices).refuse(ctx, a.catalog, nil, f.Path, failure)
 }
 
 // AppRequired reports a call that starts with a method, so names no app. The message is fixed:
@@ -163,7 +163,7 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
 	}
-	calls := s.newCallLog(a, provider, acct, req, f.Notices)
+	calls := s.newCallLog(ctx, a, provider, acct, req, f.Notices)
 	target, err := proxy.ResolveURL(provider.API, f.Path, f.Query)
 	if err == nil {
 		calls.aimAt(a.catalog, target)
@@ -196,10 +196,10 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		failure := callFailure(acct, provider, err)
 		attempted, sent := errors.AsType[*proxy.Attempted](err)
 		if sent {
-			calls.fail(ctx, failure, attempted.Status)
+			calls.fail(ctx, failure, attempted.Status, attempted.Attempts)
 			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
 		} else {
-			calls.fail(ctx, failure, 0)
+			calls.fail(ctx, failure, 0, nil)
 		}
 		return nil, failure
 	}

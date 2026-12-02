@@ -23,6 +23,8 @@ type fakeEnv struct {
 	vars map[string]string
 	home string
 	goos string
+	// now, when set, replaces testNow as the vault's clock.
+	now time.Time
 }
 
 func newFakeEnv(t *testing.T) *fakeEnv {
@@ -40,7 +42,12 @@ func (f *fakeEnv) env() vault.Env {
 	return vault.Env{
 		LookupEnv: func(k string) (string, bool) { v, ok := f.vars[k]; return v, ok },
 		GOOS:      f.goos,
-		Now:       func() time.Time { return testNow },
+		Now: func() time.Time {
+			if f.now.IsZero() {
+				return testNow
+			}
+			return f.now
+		},
 	}
 }
 

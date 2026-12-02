@@ -104,24 +104,38 @@ func (s *Service) openCallLog(ctx context.Context) (*callLogSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) {
+	// A busy or tampered log is not pruned now; reading it still works, and `log verify` reports a tamper.
+	if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) && !errors.Is(err, vault.ErrCallLogTampered) {
 		_ = st.Close()
 		return nil, vaultError(err)
 	}
-	return s.callLogSession(ctx, st)
+	l := &callLogSession{store: st}
+	if err := l.loadAccounts(ctx); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	return l, nil
 }
 
-func (s *Service) callLogSession(ctx context.Context, st *vault.Store) (*callLogSession, error) {
-	accts, err := st.ListAccounts(ctx, "")
+// loadAccounts names the accounts as they are now, so one connected or re-created since is found.
+func (l *callLogSession) loadAccounts(ctx context.Context) error {
+	accts, err := l.store.ListAccounts(ctx, "")
 	if err != nil {
-		_ = st.Close()
-		return nil, vaultError(err)
+		return vaultError(err)
 	}
-	names := map[int64]string{}
+	l.accounts = map[int64]string{}
 	for _, a := range accts {
-		names[a.ID] = a.Provider + ":" + a.Alias
+		l.accounts[a.ID] = a.Provider + ":" + a.Alias
 	}
-	return &callLogSession{store: st, accounts: names}, nil
+	return nil
+}
+
+// logError reports a tampered call log as such, and any other vault failure as usual.
+func logError(err error) *Error {
+	if errors.Is(err, vault.ErrCallLogTampered) {
+		return &Error{Code: "log-tampered", Exit: ExitInternal, Message: err.Error() + "; nothing was removed"}
+	}
+	return vaultError(err)
 }
 
 func (l *callLogSession) event(r vault.CallRecord) LoggedEvent {
@@ -136,7 +150,7 @@ func (l *callLogSession) event(r vault.CallRecord) LoggedEvent {
 
 // query turns the filter's app, account and agent into a vault query.
 func (l *callLogSession) query(f LogFilter) vault.CallQuery {
-	q := vault.CallQuery{Provider: f.App, Agent: f.Agent, Since: f.Since}
+	q := vault.CallQuery{Provider: f.App, Agent: f.Agent, Since: f.Since, Until: f.Until}
 	if f.Account != "" {
 		q.AccountIDs = []int64{}
 		for id, ref := range l.accounts {
@@ -165,52 +179,78 @@ func (s *Service) CallLog(ctx context.Context, f LogFilter) ([]CallSummary, erro
 	}
 	defer l.store.Close()
 	q := l.query(f)
-	q.WithDetails = true
-	closings := map[string]vault.CallRecord{}
-	calls := []CallSummary{}
-	err = l.store.CallEvents(ctx, q, func(r vault.CallRecord) bool {
-		switch r.Event {
-		case vault.CallFinished, vault.CallFailed:
-			closings[r.CallID] = r
-			return true
-		case vault.CallStarted, vault.CallRefused:
-		default:
-			return true
+	q.Events = []string{vault.CallStarted, vault.CallRefused}
+	var calls []listedCall
+	var lookupErr error
+	err = l.store.CallEvents(ctx, q, func(first vault.CallRecord) bool {
+		var closing vault.CallRecord
+		if first.Event == vault.CallStarted {
+			if closing, _, lookupErr = l.store.ClosingCall(ctx, first.CallID); lookupErr != nil {
+				return false
+			}
 		}
-		if !f.Until.IsZero() && r.CreatedAt.After(f.Until) {
-			return true
-		}
-		call := l.summary(r, closings[r.CallID])
-		if matches(call) {
+		call := l.summary(first, closing)
+		if matches(call.CallSummary) {
 			calls = append(calls, call)
 		}
 		return len(calls) < limit
 	})
-	if err != nil {
+	if err = errors.Join(err, lookupErr); err != nil {
 		return nil, vaultError(err)
 	}
-	return calls, nil
+	out := make([]CallSummary, len(calls))
+	for i, call := range calls {
+		if err := l.openDetails(ctx, &call); err != nil {
+			return nil, vaultError(err)
+		}
+		out[i] = call.CallSummary
+	}
+	return out, nil
 }
 
-func (l *callLogSession) summary(first, closing vault.CallRecord) CallSummary {
-	call := CallSummary{
+// listedCall is a call to list and the rows whose sealed details complete it.
+type listedCall struct {
+	CallSummary
+	firstID, closingID int64
+}
+
+// summary describes a call from its plain columns: the call's first row (started or refused) and its closing row.
+func (l *callLogSession) summary(first, closing vault.CallRecord) listedCall {
+	call := listedCall{firstID: first.ID, closingID: closing.ID, CallSummary: CallSummary{
 		CallID: first.CallID, StartedAt: first.CreatedAt, App: first.Provider, Account: l.accounts[first.AccountID],
 		AccountID: first.AccountID, Operation: first.OperationID, Method: first.Method, Host: first.Host,
 		RequestBytes: first.RequestBytes, ClaimedAgent: first.ClaimedAgent, Outcome: OutcomeIncomplete,
-	}
-	var opened CallDetails
-	_ = json.Unmarshal(first.Details, &opened)
-	call.Path = opened.Path
+	}}
 	switch {
 	case first.Event == vault.CallRefused:
-		call.Outcome, call.Reason = OutcomeRefused, opened.Reason
+		call.Outcome = OutcomeRefused
 	case closing.Event != "":
-		var closed CallDetails
-		_ = json.Unmarshal(closing.Details, &closed)
-		call.Outcome, call.Status, call.Reason = closing.Event, closing.Status, closed.Reason
+		call.Outcome, call.Status = closing.Event, closing.Status
 		call.DurationMS, call.ResponseBytes = closing.DurationMS, closing.ResponseBytes
 	}
 	return call
+}
+
+// openDetails adds what only the sealed details hold: the path, and why a call was refused or failed.
+func (l *callLogSession) openDetails(ctx context.Context, call *listedCall) error {
+	for _, id := range []int64{call.firstID, call.closingID} {
+		if id == 0 {
+			continue
+		}
+		raw, err := l.store.CallDetails(ctx, id)
+		if err != nil {
+			return err
+		}
+		var d CallDetails
+		_ = json.Unmarshal(raw, &d)
+		if d.Path != "" {
+			call.Path = d.Path
+		}
+		if d.Reason != "" {
+			call.Reason = d.Reason
+		}
+	}
+	return nil
 }
 
 // statusMatcher reads --status: an HTTP status, a class such as 4xx, or an outcome.
@@ -247,6 +287,12 @@ func (s *Service) FollowCallLog(ctx context.Context, f LogFilter, emit func(Logg
 		return vaultError(err)
 	}
 	for {
+		if err := l.loadAccounts(ctx); err != nil {
+			return err
+		}
+		after := q.AfterID
+		q = l.query(f)
+		q.Ascending, q.AfterID = true, after
 		var failed error
 		err := l.store.CallEvents(ctx, q, func(r vault.CallRecord) bool {
 			q.AfterID = r.ID
@@ -362,7 +408,7 @@ func (s *Service) SetCallLogRetention(ctx context.Context, days int) (LogRetenti
 	defer st.Close()
 	removed, err := st.SetCallLogRetention(ctx, days)
 	if err != nil {
-		return LogRetention{}, vaultError(err)
+		return LogRetention{}, logError(err)
 	}
 	return LogRetention{Days: days, Removed: &removed}, nil
 }
@@ -381,7 +427,7 @@ func (s *Service) PurgeCallLog(ctx context.Context, before time.Time) (LogPurge,
 	defer st.Close()
 	removed, err := st.PurgeCalls(ctx, before)
 	if err != nil {
-		return LogPurge{}, vaultError(err)
+		return LogPurge{}, logError(err)
 	}
 	return LogPurge{Removed: removed}, nil
 }
@@ -408,13 +454,13 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 	if o.Output == "" || o.Output == "-" {
 		return LogExport{}, usageError("log export needs -o <file>")
 	}
-	if err := outsideDataDir(s.d.Env, o.Output); err != nil {
+	dir, name, err := pinnedParent(s.d.Env, o.Output)
+	if err != nil {
 		return LogExport{}, err
 	}
-	if !o.Force {
-		if _, err := os.Lstat(o.Output); err == nil {
-			return LogExport{}, &Error{Code: "file-exists", Exit: ExitUsage, Message: o.Output + " exists; pass --force to replace it"}
-		}
+	defer dir.Close()
+	if _, err := dir.Lstat(name); err == nil && !o.Force {
+		return LogExport{}, &Error{Code: "file-exists", Exit: ExitUsage, Message: o.Output + " exists; pass --force to replace it"}
 	}
 	l, err := s.openCallLog(ctx)
 	if err != nil {
@@ -422,7 +468,7 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 	}
 	defer l.store.Close()
 	events := 0
-	err = streamPrivateFile(o.Output, o.Force, func(w io.Writer) error {
+	err = writeInRoot(dir, name, o.Force, s.d.LinkInDirectory, func(w io.Writer) error {
 		var encodeErr error
 		err := l.store.CallEvents(ctx, vault.CallQuery{Ascending: true, WithDetails: true}, func(r vault.CallRecord) bool {
 			events++
@@ -445,23 +491,57 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 		"%s holds the request and response of every call in plaintext, but never a token; keep it private", file)}, nil
 }
 
-// streamPrivateFile has write fill a 0600 temp file beside path, then publishes it: without force by a hard
-// link that never replaces a file, with force by a rename over it. Nothing is left behind on failure.
-func streamPrivateFile(path string, force bool, write func(io.Writer) error) error {
-	fail := func(err error) error {
-		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "writing " + path + ": " + err.Error()}
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".addition-*")
+// pinnedParent resolves the directory path names, refuses it inside the data dir, and opens it as a root,
+// so a symlink or a directory swapped in later cannot redirect what is written there.
+func pinnedParent(env vault.Env, path string) (*os.Root, string, error) {
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return fail(err)
+		return nil, "", badOutput("bad-output", "cannot resolve %s", path)
 	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fail(err)
+	name := filepath.Base(abs)
+	if name == "." || name == ".." || name == string(filepath.Separator) {
+		return nil, "", badOutput("bad-output", "%s is not a file name", abs)
 	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return nil, "", badOutput("bad-output", "cannot open the directory of %s: %v", abs, err)
+	}
+	if err := outsideDataDir(env, filepath.Join(parent, name)); err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, "", badOutput("bad-output", "cannot open the directory of %s: %v", abs, err)
+	}
+	return root, name, nil
+}
+
+// writeInRoot has write fill a 0600 temp file in dir, then publishes it as name: without force by a link
+// that never replaces a file, with force by a rename over it. Nothing is left behind on failure.
+func writeInRoot(dir *os.Root, name string, force bool, link func(dir *os.Root, oldName, newName string) error, write func(io.Writer) error) error {
+	fail := func(err error) error {
+		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "writing " + name + ": " + err.Error()}
+	}
+	var tmp *os.File
+	var tmpName string
+	for range 10 {
+		tmpName = ".addition-" + randomSuffix() + ".part"
+		f, err := dir.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return fail(err)
+		}
+		tmp = f
+		break
+	}
+	if tmp == nil {
+		return fail(errors.New("no free temporary name"))
+	}
+	defer func() { _ = dir.Remove(tmpName) }()
 	buffered := bufio.NewWriter(tmp)
-	err = write(buffered)
+	err := write(buffered)
 	if err == nil {
 		err = buffered.Flush()
 	}
@@ -478,14 +558,14 @@ func streamPrivateFile(path string, force bool, write func(io.Writer) error) err
 		return fail(err)
 	}
 	if force {
-		if err := os.Rename(tmp.Name(), path); err != nil {
+		if err := dir.Rename(tmpName, name); err != nil {
 			return fail(err)
 		}
 		return nil
 	}
-	if err := os.Link(tmp.Name(), path); err != nil {
+	if err := link(dir, tmpName, name); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return &Error{Code: "file-exists", Exit: ExitUsage, Message: path + " exists; pass --force to replace it"}
+			return &Error{Code: "file-exists", Exit: ExitUsage, Message: name + " exists; pass --force to replace it"}
 		}
 		return fail(err)
 	}

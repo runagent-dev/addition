@@ -131,6 +131,7 @@ type shownEvent struct {
 		ParentProcess   string              `json:"parent_process"`
 		ParentPID       int                 `json:"parent_pid"`
 		Reason          string              `json:"reason"`
+		Attempts        []int               `json:"attempts"`
 	} `json:"details"`
 }
 

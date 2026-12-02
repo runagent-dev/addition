@@ -108,12 +108,13 @@ func TestVerifyDetectsAChangedRemovedOrReorderedRow(t *testing.T) {
 
 func TestAPurgeKeepsTheChainVerifiable(t *testing.T) {
 	s, f := newStore(t)
-	for i := range 6 {
-		appendCall(t, s, fmt.Sprintf("c%d", i), vault.CallStarted, `{}`)
+	f.now = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 3 {
+		appendCall(t, s, fmt.Sprintf("old%d", i), vault.CallFinished, `{}`)
 	}
-	// Rows 1-3 are older than the cut-off.
-	if _, err := rawDB(t, f.home).Exec(`UPDATE call_log SET created_at = '2026-01-01T00:00:00.000000000Z' WHERE id <= 3`); err != nil {
-		t.Fatal(err)
+	f.now = testNow
+	for i := range 3 {
+		appendCall(t, s, fmt.Sprintf("new%d", i), vault.CallFinished, `{}`)
 	}
 	removed, err := s.PurgeCalls(context.Background(), time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil || removed != 3 {
@@ -143,16 +144,15 @@ func TestRetentionDefaultsTo90DaysAndPrunesThroughAPurge(t *testing.T) {
 	if _, err := s.SetCallLogRetention(ctx, 0); err == nil {
 		t.Error("a retention of 0 days was accepted")
 	}
-	if _, err := s.SetCallLogRetention(ctx, 30); err != nil {
-		t.Fatal(err)
+	f.now = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	appendCall(t, s, "old", vault.CallFinished, `{}`)
+	f.now = testNow
+	appendCall(t, s, "new", vault.CallFinished, `{}`)
+	if removed, err := s.SetCallLogRetention(ctx, 30); err != nil || removed != 1 {
+		t.Fatalf("SetCallLogRetention = %d, %v; want the row older than 30 days removed", removed, err)
 	}
-	appendCall(t, s, "old", vault.CallStarted, `{}`)
-	appendCall(t, s, "new", vault.CallStarted, `{}`)
-	if _, err := rawDB(t, f.home).Exec(`UPDATE call_log SET created_at = '2026-10-01T00:00:00.000000000Z' WHERE call_id = 'old'`); err != nil {
-		t.Fatal(err)
-	}
-	if removed, err := s.PruneCalls(ctx); err != nil || removed != 1 {
-		t.Fatalf("PruneCalls = %d, %v; want the row older than 30 days removed", removed, err)
+	if removed, err := s.PruneCalls(ctx); err != nil || removed != 0 {
+		t.Errorf("PruneCalls = %d, %v; want nothing left to remove", removed, err)
 	}
 	if days, _ := s.CallLogRetention(ctx); days != 30 {
 		t.Errorf("retention = %d, want 30", days)
