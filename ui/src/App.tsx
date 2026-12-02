@@ -26,9 +26,12 @@ function useOverview(): Overview {
   const ended = useRef(false);
   const checking = useRef(false);
   const shown = useRef(false);
+  const events = useRef<EventSource | null>(null);
 
+  // show applies a successful load; the server answered, so a stream that gave up is opened again.
   const show = useCallback((doctor: DoctorReport, accounts: PromiseSettledResult<Account[]>) => {
     shown.current = true;
+    if (events.current?.readyState === EventSource.CLOSED) setStream((n) => n + 1);
     setState((s) => ({
       ...s,
       session: "live",
@@ -91,22 +94,23 @@ function useOverview(): Overview {
   const live = state.session === "live";
   useEffect(() => {
     if (!live || ended.current) return;
-    const events = new EventSource(eventsURL);
-    events.addEventListener("ready", () => {
+    const source = new EventSource(eventsURL);
+    events.current = source;
+    source.addEventListener("ready", () => {
       setState((s) => ({ ...s, connected: true }));
       void load(true);
     });
-    events.addEventListener("change", () => void load(true));
+    source.addEventListener("change", () => void load(true));
     // A lost stream may mean the session ended; a refresh answered 401 says so.
-    events.addEventListener("error", () => {
+    source.addEventListener("error", () => {
       setState((s) => ({ ...s, connected: false }));
       void load(true);
     });
-    events.addEventListener("session-ended", () => {
-      events.close();
+    source.addEventListener("session-ended", () => {
+      source.close();
       void confirmEnded();
     });
-    return () => events.close();
+    return () => source.close();
   }, [live, stream, load, confirmEnded]);
 
   return state;

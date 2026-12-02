@@ -6,8 +6,10 @@ import { App } from "./App";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 class FakeEventSource {
+  static readonly CLOSED = 2;
   static last: FakeEventSource | undefined;
   closed = false;
+  readyState = 1;
   private listeners = new Map<string, ((e: MessageEvent) => void)[]>();
   constructor(readonly url: string) {
     FakeEventSource.last = this;
@@ -17,6 +19,7 @@ class FakeEventSource {
   }
   close() {
     this.closed = true;
+    this.readyState = 2;
   }
   emit(name: string, data = "{}") {
     for (const fn of this.listeners.get(name) ?? []) fn(new MessageEvent(name, { data }));
@@ -253,4 +256,23 @@ test("a session replaced in another tab keeps the page going", async () => {
   expect(first?.closed).toBe(true);
   expect(FakeEventSource.last).not.toBe(first);
   expect(FakeEventSource.last?.closed).toBe(false);
+});
+
+test("a refresh that succeeds after the stream gave up reopens it", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  const first = FakeEventSource.last!;
+  await act(async () => first.emit("ready"));
+  await settle();
+
+  first.readyState = 2;
+  await act(async () => first.emit("error"));
+  await settle();
+
+  const second = FakeEventSource.last!;
+  expect(second).not.toBe(first);
+  await act(async () => second.emit("ready"));
+  await settle();
+  expect(container.textContent).toContain("Live");
+  expect(container.textContent).not.toContain("Reconnecting");
 });

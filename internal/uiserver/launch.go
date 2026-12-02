@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +46,11 @@ type instanceInfo struct {
 	URL      string `json:"url"`
 	Instance string `json:"instance"`
 	Secret   string `json:"secret"`
+	// The running server's settings, which a second launch follows instead of its own.
+	Host       string   `json:"host"`
+	Port       int      `json:"port"`
+	AllowHosts []string `json:"allow_hosts"`
+	HTTPSProxy bool     `json:"https_proxy"`
 }
 
 // Instance is a running UI server: this process's own, or the one another launch already started.
@@ -55,6 +61,8 @@ type Instance struct {
 	codeTTL time.Duration
 	home    string
 	cfg     Config
+	// ignored is set when a running server was found whose settings differ from those this launch was given.
+	ignored bool
 	// headerTimeout is readHeaderTimeout as it was at launch.
 	headerTimeout time.Duration
 	// pages are the login pages this process wrote, removed when it stops.
@@ -129,20 +137,23 @@ func wait(ctx context.Context, sleep func(context.Context, time.Duration) error,
 func (i *Instance) findRunning(ctx context.Context) bool {
 	data, err := os.ReadFile(filepath.Join(i.home, infoFile))
 	var info instanceInfo
-	if err != nil || json.Unmarshal(data, &info) != nil || info.Instance == "" || !i.mayProbe(info.URL) {
+	if err != nil || json.Unmarshal(data, &info) != nil || info.Instance == "" || !mayProbe(info) {
 		return false
 	}
 	secret, err := hex.DecodeString(info.Secret)
 	if err != nil || instanceID(secret) != info.Instance || answeringInstance(ctx, info.URL) != info.Instance {
 		return false
 	}
-	i.baseURL, i.secret = info.URL, secret
+	running := i.cfg
+	running.Host, running.Port, running.AllowHosts, running.HTTPSProxy = info.Host, info.Port, info.AllowHosts, info.HTTPSProxy
+	i.ignored = differentSettings(i.cfg, running)
+	i.baseURL, i.secret, i.cfg = info.URL, secret, running
 	return true
 }
 
-// mayProbe accepts only http://<ip>:<port> where the IP is loopback or the --host this launch was given.
-func (i *Instance) mayProbe(base string) bool {
-	u, err := url.Parse(base)
+// mayProbe accepts only http://<ip>:<port> where the IP is loopback or the bind IP the record names.
+func mayProbe(info instanceInfo) bool {
+	u, err := url.Parse(info.URL)
 	if err != nil || u.Scheme != "http" || u.Path != "" || u.Port() == "" {
 		return false
 	}
@@ -150,8 +161,30 @@ func (i *Instance) mayProbe(base string) bool {
 	if err != nil {
 		return false
 	}
-	return addr.Unmap().IsLoopback() || addr.Unmap().String() == hostname(i.cfg.Host)
+	return addr.Unmap().IsLoopback() || addr.Unmap().String() == hostname(info.Host)
 }
+
+// differentSettings reports whether a second launch was given flags that the running server does not have.
+func differentSettings(given, running Config) bool {
+	sameHosts := slices.Equal(normalizedHosts(given.AllowHosts), normalizedHosts(running.AllowHosts))
+	return (hostname(given.Host) != "127.0.0.1" && hostname(given.Host) != hostname(running.Host)) ||
+		(given.Port != 0 && given.Port != running.Port) ||
+		(len(given.AllowHosts) > 0 && !sameHosts) ||
+		(given.HTTPSProxy && !running.HTTPSProxy)
+}
+
+func normalizedHosts(hosts []string) []string {
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		out = append(out, hostname(h))
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// IgnoredSettings reports whether this launch found a running server whose settings differ from the flags it
+// was given; the running server's settings are the ones in force.
+func (i *Instance) IgnoredSettings() bool { return i.ignored }
 
 // browserBase is where the browser launcher may send the person: through the HTTPS proxy when there is one,
 // else the server itself if it is on loopback. A plain-http address on the network is only ever printed.
@@ -215,7 +248,9 @@ func (i *Instance) start(ctx context.Context, cfg Config) error {
 		return unavailable("cannot listen on " + address + "; is the port in use?")
 	}
 	i.baseURL = "http://" + i.listener.Addr().String()
-	info, _ := json.Marshal(instanceInfo{PID: os.Getpid(), URL: i.baseURL, Instance: i.server.instanceID, Secret: hex.EncodeToString(i.secret)})
+	port := i.listener.Addr().(*net.TCPAddr).Port
+	info, _ := json.Marshal(instanceInfo{PID: os.Getpid(), URL: i.baseURL, Instance: i.server.instanceID, Secret: hex.EncodeToString(i.secret),
+		Host: hostname(cfg.Host), Port: port, AllowHosts: normalizedHosts(cfg.AllowHosts), HTTPSProxy: cfg.HTTPSProxy})
 	if err := writePrivateFile(filepath.Join(i.home, infoFile), info); err != nil {
 		return unavailable("cannot record the running UI in the data dir")
 	}

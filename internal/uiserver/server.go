@@ -133,10 +133,8 @@ func hostname(hostport string) string {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w.Header())
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
-	if r.URL.Path != "/api/v1/events" {
-		// Only the event stream may stay open; anything else that is slow to send its body is cut off.
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(requestReadTimeout))
-	}
+	// A client slow to send its request is cut off; only an accepted event stream lifts this.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(requestReadTimeout))
 	if !s.hosts[hostname(r.Host)] {
 		writeAPIError(w, http.StatusForbidden, "host-not-allowed", "this server answers only on its own address; start addition ui with --allow-host for another name")
 		return

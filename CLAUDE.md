@@ -159,7 +159,7 @@ cd ui && npm ci --ignore-scripts && npm test && npm run build
 - [ ] Encryption roundtrip tested for code touching the vault.
 - [ ] OAuth `state` validated and deleted after use (for code touching OAuth).
 - [ ] Audit row written for each sensitive event the PR touches.
-- [ ] No new network destination other than the provider APIs the user connected and the sync mailbox or broker the user configured.
+- [ ] No new network destination other than the provider APIs the user connected, the sync mailbox or broker the user configured, the loopback (or recorded `--host`) probe of a running `addition ui` instance, and the HTTPS proxy name the user gave `addition ui` (`--https-proxy` with `--allow-host`).
 - [ ] UI server (`internal/uiserver`): listens on loopback unless `--host` with `--allow-host`; every request checks `Host` against the allow-list; state-changing requests check `Origin`; no CORS headers.
 - [ ] UI sessions: single-use, short-lived login codes from the launcher's secret; a per-launch `HttpOnly`, `SameSite=Strict` cookie (`Secure` over TLS); an idle timeout that background refreshes do not renew; the login link goes only to the terminal, and the browser launcher gets a 0600 page file, never the code.
 - [ ] No `/api/v1` route or SSE event returns a token or client secret (no-leak test); the server's service writes no local file.

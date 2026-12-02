@@ -287,3 +287,16 @@ func TestNoArgumentsAtATerminalOpenTheUI(t *testing.T) {
 		t.Errorf("without a terminal: exit %d, stdout %q; want the help", r.code, r.stdout)
 	}
 }
+
+func TestASecondRunSaysItFollowsTheRunningServersSettings(t *testing.T) {
+	u := newUIHarness(t)
+	_, stop := u.start("ui", "--allow-host", "box.tailnet.ts.net")
+	defer stop()
+	if r := u.run("ui", "--allow-host", "other.tailnet.ts.net"); r.code != ExitOK {
+		t.Fatalf("second ui: exit %d, stderr %q", r.code, r.stderr)
+	}
+	<-u.opened
+	if !strings.Contains(u.tty.String(), "already running with its own settings") {
+		t.Errorf("terminal = %q, want a note that the other flags were not used", u.tty.String())
+	}
+}

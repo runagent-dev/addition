@@ -271,3 +271,50 @@ func TestBehindAnHTTPSProxyTheBrowserOpensTheProxiedName(t *testing.T) {
 		t.Errorf("page %q and link %q, want the page through the proxy and the link on loopback", page, login.URL)
 	}
 }
+
+func TestASecondLaunchUsesTheRunningServersSettings(t *testing.T) {
+	f := newFixture(t)
+	f.running(f.config(func(c *uiserver.Config) {
+		c.AllowHosts = []string{"box.tailnet.ts.net"}
+		c.HTTPSProxy = true
+	}))
+
+	plain, err := uiserver.Launch(context.Background(), f.config(immediate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := plain.NewLogin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := os.ReadFile(login.Page)
+	if plain.Owned() || !strings.Contains(string(page), "https://box.tailnet.ts.net/login?code=") {
+		t.Errorf("a plain second launch: page %q; want the running server's proxied name", page)
+	}
+	if plain.IgnoredSettings() {
+		t.Error("a second launch without flags said it ignored some")
+	}
+
+	other, err := uiserver.Launch(context.Background(), f.config(immediate, func(c *uiserver.Config) {
+		c.AllowHosts = []string{"other.tailnet.ts.net"}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherLogin, _ := other.NewLogin()
+	otherPage, _ := os.ReadFile(otherLogin.Page)
+	if !other.IgnoredSettings() || !strings.Contains(string(otherPage), "https://box.tailnet.ts.net/") {
+		t.Errorf("a second launch with other flags: ignored %v, page %q; want the running server's settings, said so", other.IgnoredSettings(), otherPage)
+	}
+
+	same, err := uiserver.Launch(context.Background(), f.config(immediate, func(c *uiserver.Config) {
+		c.AllowHosts = []string{"box.tailnet.ts.net"}
+		c.HTTPSProxy = true
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.IgnoredSettings() {
+		t.Error("a second launch with the same flags said it ignored them")
+	}
+}

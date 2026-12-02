@@ -119,8 +119,33 @@ func TestExpiredSessionsAreSweptByAnyRequest(t *testing.T) {
 	if n := len(s.lastSeen); n != 0 {
 		t.Errorf("%d idle sessions are still held", n)
 	}
-	if n := len(s.used); n != 0 {
-		t.Errorf("%d long-expired codes are still held", n)
+	if n := len(s.used); n != 50 {
+		t.Errorf("%d spent codes are held, want all 50 for the server's lifetime", n)
+	}
+}
+
+func TestSpentCodesBeyondTheCapCloseOffOlderCodes(t *testing.T) {
+	s, clock := newTestSessions()
+	s.maxSpent = 3
+	start := clock.now
+	var codes []string
+	for i := range 5 {
+		code, _ := MintCode(s.secret, start.Add(time.Duration(i)*time.Second), 5*time.Minute)
+		codes = append(codes, code)
+	}
+	for _, code := range codes[1:] {
+		if _, _, err := s.redeem(code); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(s.used); n != 3 {
+		t.Errorf("%d spent codes held, want the cap of 3", n)
+	}
+	if _, _, err := s.redeem(codes[0]); err == nil {
+		t.Error("a code older than every remembered one was accepted")
+	}
+	if _, _, err := s.redeem(codes[1]); err == nil {
+		t.Error("a spent code dropped at the cap worked again")
 	}
 }
 
@@ -131,7 +156,7 @@ func TestASpentCodeStaysSpentWhenTheClockGoesBack(t *testing.T) {
 	if _, _, err := s.redeem(code); err != nil {
 		t.Fatal(err)
 	}
-	clock.now = start.Add(30 * time.Minute)
+	clock.now = start.Add(3 * time.Hour)
 	s.check("anything") // sweeps
 	clock.now = start
 	if _, _, err := s.redeem(code); err == nil {
@@ -183,7 +208,12 @@ func TestSlowClientsAreDisconnected(t *testing.T) {
 
 func TestOnlyThisLaunchsLoginPagesAreRemoved(t *testing.T) {
 	inst := launchTestInstance(t)
-	foreign := []string{"ui-login-1-deadbeef.html", "ui-login-1-00112233445566778899aabbccddeeff-0011223344556677.html"}
+	foreign := []string{"ui-login-1-deadbeef.html", "ui-login-1-00112233445566778899aabbccddeeff-0011223344556677.html.bak",
+		"ui-login-99999999999-00112233445566778899aabbccddeeff-0011223344556677.html"}
+	crashed := filepath.Join(inst.home, "ui-login-1-00112233445566778899aabbccddeeff-0011223344556677.html")
+	if err := os.WriteFile(crashed, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range foreign {
 		if err := os.WriteFile(filepath.Join(inst.home, name), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
@@ -196,6 +226,9 @@ func TestOnlyThisLaunchsLoginPagesAreRemoved(t *testing.T) {
 	inst.Close()
 	if _, err := os.Stat(login.Page); !os.IsNotExist(err) {
 		t.Errorf("this launch's page outlived it: %v", err)
+	}
+	if _, err := os.Stat(crashed); !os.IsNotExist(err) {
+		t.Errorf("an expired page another launch left behind is still there: %v", err)
 	}
 	for _, name := range foreign {
 		if _, err := os.Stat(filepath.Join(inst.home, name)); err != nil {

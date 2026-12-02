@@ -7,8 +7,8 @@ import (
 	"html"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -44,16 +44,15 @@ func (n loginPageName) String() string {
 	return loginPagePrefix + n.expiry + "-" + n.nonceHash + "-" + n.tag + loginPageSuffix
 }
 
-// parseLoginPageName reads a page's name; ok is false for any other file.
+var loginPageFormat = regexp.MustCompile(`^ui-login-([0-9]{1,19})-([0-9a-f]{32})-([0-9a-f]{16})\.html$`)
+
+// parseLoginPageName reads a page's name; ok is false for any file not in exactly the generated format.
 func parseLoginPageName(name string) (loginPageName, bool) {
-	if !strings.HasPrefix(name, loginPagePrefix) || !strings.HasSuffix(name, loginPageSuffix) {
+	m := loginPageFormat.FindStringSubmatch(name)
+	if m == nil {
 		return loginPageName{}, false
 	}
-	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(name, loginPagePrefix), loginPageSuffix), "-")
-	if len(parts) != 3 {
-		return loginPageName{}, false
-	}
-	return loginPageName{expiry: parts[0], nonceHash: parts[1], tag: parts[2]}, true
+	return loginPageName{expiry: m[1], nonceHash: m[2], tag: m[3]}, true
 }
 
 func (n loginPageName) writtenWith(secret []byte) bool {
@@ -76,22 +75,31 @@ func writeLoginPage(home string, secret []byte, c loginCode, link string) (strin
 // removeLoginPage deletes the page this launch wrote for a spent code.
 func removeLoginPage(home string, secret, nonce []byte) {
 	sum := sha256.Sum256(nonce)
-	removeLoginPages(home, secret, func(n loginPageName) bool { return n.nonceHash == hex.EncodeToString(sum[:16]) })
+	removeLoginPages(home, func(n loginPageName) bool {
+		return n.writtenWith(secret) && n.nonceHash == hex.EncodeToString(sum[:16])
+	})
 }
 
-// sweepLoginPages deletes this launch's pages whose codes expired by now; a zero now deletes them all.
+// sweepLoginPages deletes the pages whose codes expired by now, whichever launch wrote them, since one that
+// crashed cannot; a zero now deletes every page of this launch.
 func sweepLoginPages(home string, secret []byte, now time.Time) {
-	removeLoginPages(home, secret, func(n loginPageName) bool { return now.IsZero() || n.expiredBy(now) })
+	removeLoginPages(home, func(n loginPageName) bool {
+		if now.IsZero() {
+			return n.writtenWith(secret)
+		}
+		return n.expiredBy(now)
+	})
 }
 
-func removeLoginPages(home string, secret []byte, match func(loginPageName) bool) {
+// removeLoginPages deletes the regular files in home that are login pages by name and that match says to.
+func removeLoginPages(home string, match func(loginPageName) bool) {
 	if home == "" {
 		return
 	}
 	entries, _ := os.ReadDir(home)
 	for _, e := range entries {
 		n, ok := parseLoginPageName(e.Name())
-		if ok && e.Type().IsRegular() && n.writtenWith(secret) && match(n) {
+		if ok && e.Type().IsRegular() && match(n) {
 			_ = os.Remove(filepath.Join(home, e.Name()))
 		}
 	}

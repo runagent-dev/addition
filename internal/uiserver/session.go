@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	// codeSkew is how far beyond its lifetime a code's expiry may lie; spentKept is how long after its expiry a
-	// spent code is remembered, so a replay after the clock goes back still fails.
+	// codeSkew is how far beyond its lifetime a code's expiry may lie; maxSpent is how many spent codes are
+	// remembered, for the server's lifetime, so no clock change reopens one.
 	codeSkew  = 30 * time.Second
-	spentKept = time.Hour
+	maxSpent  = 10000
 	nonceSize = 16
 	macSize   = 16
 	codeSize  = nonceSize + 8 + macSize
@@ -51,10 +51,13 @@ type sessions struct {
 	mu       sync.Mutex
 	used     map[string]time.Time
 	lastSeen map[string]time.Time
+	// maxSpent caps used; spentFloor is the newest expiry dropped at the cap, and no code expiring by then is taken.
+	maxSpent   int
+	spentFloor time.Time
 }
 
 func newSessions(secret []byte, idle, ttl time.Duration, now func() time.Time) *sessions {
-	return &sessions{secret: secret, idle: idle, ttl: ttl, now: now, used: map[string]time.Time{}, lastSeen: map[string]time.Time{}}
+	return &sessions{secret: secret, idle: idle, ttl: ttl, now: now, used: map[string]time.Time{}, lastSeen: map[string]time.Time{}, maxSpent: maxSpent}
 }
 
 // loginCode is a decoded code; its MAC is not checked yet.
@@ -89,14 +92,17 @@ func (s *sessions) redeem(code string) (string, []byte, error) {
 	defer s.mu.Unlock()
 	now := s.now()
 	s.sweep(now)
-	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl+codeSkew {
+	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl+codeSkew || !c.expires.After(s.spentFloor) {
 		return "", nil, errBadCode
 	}
 	nonce := string(c.nonce)
 	if _, spent := s.used[nonce]; spent {
 		return "", nil, errBadCode
 	}
-	s.used[nonce] = c.expires.Add(spentKept)
+	if len(s.used) >= s.maxSpent {
+		s.forgetOldestSpent()
+	}
+	s.used[nonce] = c.expires
 	s.lastSeen[id] = now
 	return id, c.nonce, nil
 }
@@ -134,18 +140,28 @@ func (s *sessions) state(id string, active bool) sessionState {
 	return sessionLive
 }
 
-// sweep drops idle sessions and the spent codes remembered long enough; the caller holds mu.
+// sweep drops idle sessions; the caller holds mu.
 func (s *sessions) sweep(now time.Time) {
 	for id, seen := range s.lastSeen {
 		if now.Sub(seen) > s.idle {
 			delete(s.lastSeen, id)
 		}
 	}
-	for nonce, until := range s.used {
-		if !now.Before(until) {
-			delete(s.used, nonce)
+}
+
+// forgetOldestSpent drops the spent code that expires first and refuses every code expiring by then; the
+// caller holds mu.
+func (s *sessions) forgetOldestSpent() {
+	var oldest string
+	for nonce, expires := range s.used {
+		if oldest == "" || expires.Before(s.used[oldest]) {
+			oldest = nonce
 		}
 	}
+	if s.used[oldest].After(s.spentFloor) {
+		s.spentFloor = s.used[oldest]
+	}
+	delete(s.used, oldest)
 }
 
 func (s *sessions) end(id string) {

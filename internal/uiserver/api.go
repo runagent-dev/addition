@@ -23,6 +23,10 @@ var errSessionEnded = errors.New("session ended")
 // client secret, because the service returns none.
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path == "/api/v1/events" && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
+		writeAPIError(w, http.StatusBadRequest, "body-not-allowed", "the event stream takes no request body")
+		return
+	}
 	if r.URL.Path != "/api/v1/events" && r.Header.Get("X-Addition-Request") != "1" {
 		writeAPIError(w, http.StatusForbidden, "request-header-missing", "API requests come from the app, which sends X-Addition-Request: 1")
 		return
@@ -51,7 +55,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		s.doctor(w, r)
 	case "/api/v1/accounts":
 		accounts, err := s.svc.ListAccounts(r.Context())
-		respond(w, accounts, err)
+		s.respondRedacted(w, r, accounts, err)
 	case "/api/v1/events":
 		s.events(w, r, id)
 	case "/api/v1/session":
@@ -85,16 +89,57 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, b
 func (s *Server) doctor(w http.ResponseWriter, r *http.Request) {
 	report, err := s.svc.Doctor(r.Context(), service.DoctorOptions{})
 	if report != nil {
-		respond(w, report, nil)
+		s.respondRedacted(w, r, report, nil)
 		return
 	}
 	respond(w, nil, err)
+}
+
+// respondRedacted answers with v after every string in it has passed the credential scrubber, so text a
+// provider once echoed into a stored field cannot carry a token out.
+func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, err error) {
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	redact, err := s.svc.Redactor(r.Context())
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	data, err := json.Marshal(v)
+	var tree any
+	if err == nil {
+		err = json.Unmarshal(data, &tree)
+	}
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	respond(w, redactStrings(tree, redact), nil)
+}
+
+func redactStrings(v any, redact func(string) string) any {
+	switch t := v.(type) {
+	case string:
+		return redact(t)
+	case []any:
+		for i := range t {
+			t[i] = redactStrings(t[i], redact)
+		}
+	case map[string]any:
+		for k, e := range t {
+			t[k] = redactStrings(e, redact)
+		}
+	}
+	return v
 }
 
 // events streams server-sent events: ready once the vault is watched, change after any process commits to it,
 // and session-ended when the session idles out.
 func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 	stream := http.NewResponseController(w)
+	_ = stream.SetReadDeadline(time.Time{})
 	s.streams.Add(1)
 	s.streamsDone.Add(1)
 	defer func() {

@@ -529,3 +529,44 @@ func TestServesAStubPageWithoutBuiltAssets(t *testing.T) {
 		t.Errorf("stub: status %d, body %q", resp.StatusCode, body)
 	}
 }
+
+func TestTheEventStreamTakesNoBody(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(), false)
+	b := newBrowser(t, srv)
+	b.login(f.code())
+	for name, chunked := range map[string]bool{"sized": false, "chunked": true} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/events", strings.NewReader("x"))
+		if chunked {
+			req.ContentLength = -1
+			req.TransferEncoding = []string{"chunked"}
+		}
+		resp, err := b.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s body: status %d, want 400", name, resp.StatusCode)
+		}
+	}
+}
+
+func TestAPIResponsesNeverRepeatACredentialAStoredFieldEchoed(t *testing.T) {
+	f := newFixture(t)
+	st := f.store()
+	if _, err := st.CreateAccount(context.Background(), vault.Account{Provider: "google-drive", Alias: "echo", Subject: "sub-echo",
+		Identity: "user " + testAccessToken, Scopes: []string{"scope " + testRefreshToken}, Status: vault.AccountActive}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	srv := f.serve(f.config(), false)
+	b := newBrowser(t, srv)
+	b.login(f.code())
+	accounts := readBody(t, b.get("/api/v1/accounts"))
+	assertNoSecret(t, "the accounts list", accounts)
+	if !strings.Contains(accounts, "user [redacted]") {
+		t.Errorf("accounts = %s, want the echoed token redacted", accounts)
+	}
+	assertNoSecret(t, "the doctor report", readBody(t, b.get("/api/v1/doctor")))
+}

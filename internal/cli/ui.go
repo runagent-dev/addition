@@ -115,6 +115,9 @@ func runUI(ctx context.Context, s *service.Service, d deps, o uiOptions) error {
 	status, stop := "addition ui is running", "Press Ctrl-C to stop.\n"
 	if !inst.Owned() {
 		status, stop = "addition ui is already running", ""
+		if inst.IgnoredSettings() {
+			status += " with its own settings (--host, --port, --allow-host, --https-proxy given here are not used; stop it to change them)"
+		}
 	}
 	if _, err := fmt.Fprintf(tty, "%s. Open this link in your browser; it works once, for 5 minutes:\n\n  %s\n\n"+
 		"From another device (SSH forwarding, tailscale serve), open the same /login?code=… path on the forwarded address.\n%s",
