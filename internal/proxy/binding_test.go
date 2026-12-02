@@ -1,0 +1,118 @@
+package proxy_test
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/proxy"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+func stamped(issuer string) vault.Credential {
+	cred := expiringIn(-time.Minute)
+	cred.IssuerClientID = issuer
+	cred.RefreshPortable = true
+	return cred
+}
+
+func TestAStampedCredentialIsNotRefreshedWithAnotherClient(t *testing.T) {
+	f := newVaultFixture(t, stamped("old-client.apps.example"))
+
+	_, err := f.manager(f.store).Access(context.Background())
+
+	if !errors.Is(err, proxy.ErrClientChanged) || !errors.Is(err, proxy.ErrNeedsReauth) {
+		t.Fatalf("err = %v, want ErrClientChanged, a kind of ErrNeedsReauth", err)
+	}
+	if hits := f.endpoint.hits.Load(); hits != 0 {
+		t.Errorf("the token endpoint saw %d requests; a credential is never refreshed with a client that did not issue it", hits)
+	}
+	if f.status() != vault.AccountNeedsReauth {
+		t.Errorf("status = %q, want needs-reauth", f.status())
+	}
+	if got := f.auditDetails("refresh"); len(got) != 1 || got[0] != `{"outcome":"needs-reauth"}` {
+		t.Errorf("refresh audit rows = %v", got)
+	}
+	if strings.Contains(err.Error(), oldRefresh) || strings.Contains(err.Error(), clientSecret) {
+		t.Errorf("the error repeats a secret: %v", err)
+	}
+	if _, err := f.manager(f.open()).Access(context.Background()); !errors.Is(err, proxy.ErrClientChanged) {
+		t.Errorf("a later Access err = %v, want the same reason", err)
+	}
+	if f.endpoint.hits.Load() != 0 {
+		t.Error("a later Access refreshed")
+	}
+}
+
+func TestAStampedCredentialRefreshesWithItsOwnClient(t *testing.T) {
+	f := newVaultFixture(t, stamped(clientID))
+
+	got, err := f.manager(f.store).Access(context.Background())
+
+	if err != nil || got != newAccess || f.endpoint.hits.Load() != 1 {
+		t.Errorf("Access = %q, %v with %d hits; want one refresh", got, err, f.endpoint.hits.Load())
+	}
+	if cred := f.credential(); cred.IssuerClientID != clientID {
+		t.Errorf("stamp = %q, want it kept", cred.IssuerClientID)
+	}
+}
+
+func TestAnUnstampedCredentialIsStampedByItsNextRefresh(t *testing.T) {
+	f := newVaultFixture(t, expiringIn(-time.Minute))
+	opsBefore, _ := f.store.Ops(context.Background())
+
+	if _, err := f.manager(f.store).Access(context.Background()); err != nil {
+		t.Fatalf("Access: %v", err)
+	}
+
+	if f.endpoint.hits.Load() != 1 || f.endpoint.form(0).Get("client_id") != clientID {
+		t.Fatal("the unstamped credential was not tried with the current client")
+	}
+	if cred := f.credential(); cred.IssuerClientID != clientID {
+		t.Errorf("stamp = %q, want the client that refreshed it", cred.IssuerClientID)
+	}
+	ops, _ := f.store.Ops(context.Background())
+	if len(ops) != len(opsBefore)+1 || ops[len(ops)-1].Body.Kind != vault.OpConnection {
+		t.Errorf("stamping appended %d ops, want one connection op carrying the stamp", len(ops)-len(opsBefore))
+	}
+}
+
+func TestAnUnstampedCredentialThatFailsStaysUnstamped(t *testing.T) {
+	f := newVaultFixture(t, expiringIn(-time.Minute))
+	f.endpoint.reply = func(int, url.Values) (int, map[string]any) {
+		return 400, map[string]any{"error": "invalid_grant"}
+	}
+
+	if _, err := f.manager(f.store).Access(context.Background()); !errors.Is(err, proxy.ErrNeedsReauth) || errors.Is(err, proxy.ErrClientChanged) {
+		t.Fatalf("err = %v, want the plain needs-reauth of today", err)
+	}
+	if cred := f.credential(); cred.IssuerClientID != "" {
+		t.Errorf("a failed refresh stamped the credential with %q", cred.IssuerClientID)
+	}
+}
+
+func TestATokenThatCannotBeRefreshedDoesNotDependOnTheClient(t *testing.T) {
+	f := newVaultFixture(t, vault.Credential{AccessToken: oldAccess, IssuerClientID: "old-client.apps.example"})
+
+	got, err := f.manager(f.store).Access(context.Background())
+
+	if err != nil || got != oldAccess || f.endpoint.hits.Load() != 0 {
+		t.Errorf("Access = %q, %v; want the stored token, whatever client is current", got, err)
+	}
+}
+
+func TestARefreshThatOnlyRenewsTheAccessTokenAppendsNoOp(t *testing.T) {
+	f := newVaultFixture(t, stamped(clientID))
+	before, _ := f.store.Ops(context.Background())
+
+	if _, err := f.manager(f.store).Access(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if after, _ := f.store.Ops(context.Background()); len(after) != len(before) {
+		t.Errorf("a routine refresh appended %d ops; a refreshable access token is each device's own cache", len(after)-len(before))
+	}
+}
