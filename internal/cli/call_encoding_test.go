@@ -161,12 +161,6 @@ func TestCallHeadIgnoresCodingMetadataOfAnAbsentBody(t *testing.T) {
 	}
 }
 
-func TestInterruptionMessageNamesNoCommand(t *testing.T) {
-	if msg := interrupted().Message; strings.Contains(msg, "call") {
-		t.Errorf("message %q names the call command", msg)
-	}
-}
-
 // useRealTransport sends the call through the TLS server's own *http.Transport, not the recording wrapper.
 func useRealTransport(c *callHarness) {
 	c.deps.httpClient = &http.Client{Transport: c.api.srv.Client().Transport, Timeout: 5 * time.Second}

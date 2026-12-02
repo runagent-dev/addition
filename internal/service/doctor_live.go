@@ -1,4 +1,4 @@
-package cli
+package service
 
 import (
 	"bytes"
@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"slices"
 	"time"
-
-	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/oauth"
@@ -28,24 +26,22 @@ const (
 	maxProbeErrorBody     = 64 << 10
 )
 
-const defaultProbeTimeout = 15 * time.Second
-
-// probeTimeout bounds one probe request and its error body. A token refresh the probe starts is not
+// DefaultProbeTimeout bounds one probe request and its error body. A token refresh the probe starts is not
 // cut short (CLAUDE.md §6.6: once the exchange starts, it and its commit finish), so a probe may take
-// up to probeTimeout plus the token endpoint's own timeout.
-var probeTimeout = defaultProbeTimeout
+// up to this plus the token endpoint's own timeout.
+const DefaultProbeTimeout = 15 * time.Second
 
 // liveChecks probes each healthy account's app once; the rest are skipped.
-func (a *accountSession) liveChecks(cmd *cobra.Command, d deps, accts checkedAccounts) ([]doctorCheck, error) {
-	var checks []doctorCheck
+func (a *accountSession) liveChecks(ctx context.Context, s *Service, notices io.Writer, accts checkedAccounts) ([]DoctorCheck, error) {
+	var checks []DoctorCheck
 	for _, acct := range accts.all {
 		id := "live:" + acct.Provider + ":" + acct.Alias
 		provider, found := a.catalog.Provider(acct.Provider)
 		switch {
 		case !slices.ContainsFunc(accts.healthy, func(h vault.Account) bool { return h.ID == acct.ID }) || !found:
-			checks = append(checks, doctorCheck{ID: id, Status: checkSkip, Summary: "not probed: the account needs attention first"})
+			checks = append(checks, DoctorCheck{ID: id, Status: checkSkip, Summary: "not probed: the account needs attention first"})
 		default:
-			check, err := a.probe(cmd, d, provider, acct)
+			check, err := a.probe(ctx, s, notices, provider, acct)
 			if err != nil {
 				return nil, err
 			}
@@ -57,15 +53,15 @@ func (a *accountSession) liveChecks(cmd *cobra.Command, d deps, accts checkedAcc
 }
 
 // probe sends the app's probe request through the same path as `addition call` and classifies the answer.
-func (a *accountSession) probe(cmd *cobra.Command, d deps, provider *catalog.Provider, acct vault.Account) (doctorCheck, error) {
-	ctx, cancel := context.WithTimeout(cmd.Context(), probeTimeout)
+func (a *accountSession) probe(ctx context.Context, s *Service, notices io.Writer, provider *catalog.Provider, acct vault.Account) (DoctorCheck, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.d.ProbeTimeout)
 	defer cancel()
 	held := &heldValues{}
 	collect := func() { held.collect(context.WithoutCancel(ctx), a, acct, provider) }
 	collect()
-	tokens := &proxy.TokenManager{Store: a.store, Client: d.httpClient, Provider: provider, Account: acct, Now: d.now}
-	if d.beforeLiveToken != nil {
-		d.beforeLiveToken()
+	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
+	if s.d.BeforeLiveToken != nil {
+		s.d.BeforeLiveToken()
 	}
 	token, err := tokens.Access(ctx)
 	collect()
@@ -78,26 +74,26 @@ func (a *accountSession) probe(cmd *cobra.Command, d deps, provider *catalog.Pro
 	}
 	path := probePathFor(provider, kind)
 	if path == "" {
-		return doctorCheck{Status: checkSkip, Summary: "this app defines no probe request"}, nil
+		return DoctorCheck{Status: checkSkip, Summary: "this app defines no probe request"}, nil
 	}
 	target, err := proxy.ResolveURL(provider.API, path, nil)
 	if err != nil {
-		return doctorCheck{}, callRequestError(err)
+		return DoctorCheck{}, callRequestError(err)
 	}
 	engine := &proxy.Engine{
-		Client: d.httpClient, API: provider.API, AuthMethod: tokens.AuthMethod(), AllowCleartext: d.loopbackProviders,
-		Renewer: collectingRenewer{tokens: tokens, collect: collect}, Now: d.now, Sleep: d.sleep,
+		Client: s.d.HTTPClient, API: provider.API, AuthMethod: tokens.AuthMethod(), AllowCleartext: s.d.LoopbackProviders,
+		Renewer: collectingRenewer{tokens: tokens, collect: collect}, Now: s.now, Sleep: s.d.Sleep,
 	}
-	header := http.Header{"User-Agent": {"addition/" + currentBuild().Version}}
+	header := http.Header{"User-Agent": {s.userAgent()}}
 	resp, err := engine.Do(ctx, proxy.Request{Method: http.MethodGet, URL: target, Header: header}, token)
 	if err != nil {
 		if attempted, sent := errors.AsType[*proxy.Attempted](err); sent {
-			recordCall(cmd, a.store, acct, http.MethodGet, attempted.Status)
+			s.recordCall(ctx, notices, a.store, acct, http.MethodGet, attempted.Status)
 		}
 		return probeFailure(provider, acct, kind, err)
 	}
 	defer resp.Body.Close()
-	recordCall(cmd, a.store, acct, http.MethodGet, resp.Status)
+	s.recordCall(ctx, notices, a.store, acct, http.MethodGet, resp.Status)
 	verdict := probeVerdict(provider, acct, kind, resp, *held)
 	if verdict.Code == probeForbidden && ctx.Err() != nil {
 		return unavailableVerdict("the API did not finish answering in time, so the account could not be checked"), nil
@@ -156,10 +152,10 @@ func nonEmpty(values ...string) []string {
 	return slices.DeleteFunc(slices.Clone(values), func(v string) bool { return v == "" })
 }
 
-func probeVerdict(provider *catalog.Provider, acct vault.Account, kind string, resp *proxy.Response, held heldValues) doctorCheck {
+func probeVerdict(provider *catalog.Provider, acct vault.Account, kind string, resp *proxy.Response, held heldValues) DoctorCheck {
 	switch {
 	case resp.Status >= 200 && resp.Status <= 299:
-		return doctorCheck{Status: checkOK, Code: checkOK, Summary: fmt.Sprintf("the API accepted the account's token (HTTP %d)", resp.Status)}
+		return DoctorCheck{Status: checkOK, Code: checkOK, Summary: fmt.Sprintf("the API accepted the account's token (HTTP %d)", resp.Status)}
 	case resp.Status == http.StatusUnauthorized:
 		return probeNeedsReauth(provider, acct, kind, "the API rejected the account's token (HTTP 401)")
 	case resp.Status == http.StatusForbidden:
@@ -168,27 +164,27 @@ func probeVerdict(provider *catalog.Provider, acct vault.Account, kind string, r
 	return unavailableVerdict(fmt.Sprintf("the API answered HTTP %d, so the account could not be checked", resp.Status))
 }
 
-func probeNeedsReauth(provider *catalog.Provider, acct vault.Account, kind, summary string) doctorCheck {
-	return doctorCheck{Status: checkFail, Code: codeNeedsReauth, Summary: summary, Fix: reconnectCommand(provider, acct, kind)}
+func probeNeedsReauth(provider *catalog.Provider, acct vault.Account, kind, summary string) DoctorCheck {
+	return DoctorCheck{Status: checkFail, Code: codeNeedsReauth, Summary: summary, Fix: reconnectCommand(provider, acct, kind)}
 }
 
-func unavailableVerdict(summary string) doctorCheck {
-	return doctorCheck{Status: checkWarn, Code: probeUnavailable, Summary: summary}
+func unavailableVerdict(summary string) DoctorCheck {
+	return DoctorCheck{Status: checkWarn, Code: probeUnavailable, Summary: summary}
 }
 
-func forbiddenVerdict(provider *catalog.Provider, acct vault.Account, kind string, resp *proxy.Response, held heldValues) doctorCheck {
+func forbiddenVerdict(provider *catalog.Provider, acct vault.Account, kind string, resp *proxy.Response, held heldValues) DoctorCheck {
 	api := provider.API
 	disabled, err := serviceDisabled(resp, held.secrets)
 	if err != nil && !errors.Is(err, proxy.ErrCredentialEcho) {
 		return unavailableVerdict("the API did not finish answering, so the account could not be checked")
 	}
 	if disabled && api.Service != "" {
-		return doctorCheck{
+		return DoctorCheck{
 			Status: checkFail, Code: probeAPIDisabled, Fix: "enable " + api.Service + " in the Cloud project", Hint: activationURL(api.Service, held.clientID),
 			Summary: "the " + api.Service + " API is not enabled in the OAuth client's Cloud project",
 		}
 	}
-	return doctorCheck{Status: checkFail, Code: probeForbidden, Fix: reconnectCommand(provider, acct, kind), Summary: "the API refused the account (HTTP 403)"}
+	return DoctorCheck{Status: checkFail, Code: probeForbidden, Fix: reconnectCommand(provider, acct, kind), Summary: "the API refused the account (HTTP 403)"}
 }
 
 type errorDetail struct {
@@ -278,13 +274,13 @@ func trustedJSON(data []byte, guard *proxy.EchoGuard) bool {
 }
 
 // probeFailure classifies a failure before or while sending the probe; only addition's own errors and codes leave.
-func probeFailure(provider *catalog.Provider, acct vault.Account, kind string, err error) (doctorCheck, error) {
+func probeFailure(provider *catalog.Provider, acct vault.Account, kind string, err error) (DoctorCheck, error) {
 	var refused *oauth.ProviderError
 	var tokenNet *oauth.NetworkError
 	var apiNet *proxy.NetworkError
 	switch {
 	case errors.Is(err, context.Canceled):
-		return doctorCheck{}, interrupted()
+		return DoctorCheck{}, interrupted()
 	case errors.Is(err, context.DeadlineExceeded):
 		return unavailableVerdict("the API did not answer in time, so the account could not be checked"), nil
 	case errors.Is(err, proxy.ErrTokenRejected):
@@ -292,14 +288,14 @@ func probeFailure(provider *catalog.Provider, acct vault.Account, kind string, e
 	case errors.Is(err, proxy.ErrNeedsReauth), errors.Is(err, proxy.ErrNoRefreshToken), errors.Is(err, proxy.ErrNoCredential):
 		return probeNeedsReauth(provider, acct, kind, "the account's tokens cannot be refreshed; it must be reconnected"), nil
 	case errors.Is(err, proxy.ErrNoOAuthClient):
-		return doctorCheck{Status: checkSkip, Summary: "not probed: no OAuth client is stored to refresh the token"}, nil
+		return DoctorCheck{Status: checkSkip, Summary: "not probed: no OAuth client is stored to refresh the token"}, nil
 	case errors.As(err, &refused) && refused.Status < 500:
 		return probeNeedsReauth(provider, acct, kind, "the provider refused to refresh the account's token"), nil
 	case errors.As(err, &refused), errors.As(err, &tokenNet), errors.As(err, &apiNet), errors.Is(err, proxy.ErrAccountChanged):
 		return unavailableVerdict("the provider could not be reached, so the account could not be checked"), nil
 	}
 	if reqErr, ok := errors.AsType[*proxy.RequestError](err); ok {
-		return doctorCheck{}, callRequestError(reqErr)
+		return DoctorCheck{}, callRequestError(reqErr)
 	}
-	return doctorCheck{}, vaultError(err)
+	return DoctorCheck{}, vaultError(err)
 }

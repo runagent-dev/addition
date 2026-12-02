@@ -14,6 +14,7 @@ import (
 
 	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/guide"
+	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/shared"
 )
 
@@ -128,7 +129,7 @@ func checkPositionals(cmd *cobra.Command, c *catalog.Catalog, topics []string, p
 			return "call needs <app> <METHOD> <path>"
 		}
 		if !isPlaceholder(positional[0]) {
-			if _, err := appProvider(c, positional[0]); err != nil {
+			if _, err := service.ResolveApp(c, positional[0]); err != nil {
 				return "call names " + positional[0] + ", which is not a connectable app"
 			}
 		}
@@ -137,7 +138,7 @@ func checkPositionals(cmd *cobra.Command, c *catalog.Catalog, topics []string, p
 		}
 	case "connect":
 		if len(positional) == 1 && !isPlaceholder(positional[0]) {
-			if _, err := appProvider(c, positional[0]); err != nil {
+			if _, err := service.ResolveApp(c, positional[0]); err != nil {
 				return "connect names " + positional[0] + ", which is not a connectable app"
 			}
 		}
@@ -405,7 +406,7 @@ func TestPaginatedRecipesRepeatTheirQueryAndAskForTheToken(t *testing.T) {
 }
 
 func TestAccessTokenStatesAreDocumentedFromTheCode(t *testing.T) {
-	src, err := os.ReadFile("check.go")
+	src, err := os.ReadFile(filepath.Join("..", "service", "check.go"))
 	if err != nil {
 		t.Fatal(err)
 	}

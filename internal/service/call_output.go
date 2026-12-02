@@ -1,6 +1,7 @@
-package cli
+package service
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -8,8 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/proxy"
 )
@@ -25,18 +24,17 @@ type outputFile struct {
 	dir      *os.Root
 	temp     *os.File
 	tempName string
+	// link publishes without replacing.
+	link func(dir *os.Root, oldName, newName string) error
 }
 
 func badOutput(code, format string, args ...any) *Error {
 	return &Error{Code: code, Exit: ExitUsage, Message: fmt.Sprintf(format, args...)}
 }
 
-// linkInDirectory publishes without replacing; tests swap it for a file system without hard links.
-var linkInDirectory = func(dir *os.Root, oldName, newName string) error { return dir.Link(oldName, newName) }
-
 // openOutputFile prepares the target before anything is sent, so a request is never made whose
 // response cannot be saved. The caller must discard the result.
-func openOutputFile(path string, force bool) (*outputFile, error) {
+func openOutputFile(path string, force bool, link func(dir *os.Root, oldName, newName string) error) (*outputFile, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, badOutput("bad-output", "cannot resolve the -o path")
@@ -49,7 +47,7 @@ func openOutputFile(path string, force bool) (*outputFile, error) {
 	if err != nil {
 		return nil, badOutput("bad-output", "cannot open the directory of %s: %v", abs, err)
 	}
-	out := &outputFile{path: abs, given: path, name: name, force: force, dir: dir}
+	out := &outputFile{path: abs, given: path, name: name, force: force, dir: dir, link: link}
 	if err := out.prepare(); err != nil {
 		out.discard()
 		return nil, err
@@ -113,7 +111,7 @@ func randomSuffix() string {
 // to keep a file that appears meanwhile; --force needs no such proof.
 func (o *outputFile) checkLinking() error {
 	probe := o.tempName + ".probe"
-	if err := linkInDirectory(o.dir, o.tempName, probe); err != nil {
+	if err := o.link(o.dir, o.tempName, probe); err != nil {
 		return badOutput("bad-output", "the file system of %s cannot publish a file without replacing one; pass --force", o.path)
 	}
 	_ = o.dir.Remove(probe)
@@ -139,34 +137,33 @@ func (o *outputFile) discard() {
 	}
 }
 
-type savedSummary struct {
+// SavedFile describes a response body written to the -o file.
+type SavedFile struct {
 	Status      int    `json:"status"`
 	ContentType string `json:"content_type"`
 	Bytes       int64  `json:"bytes"`
 	Path        string `json:"path"`
 }
 
-func (o *outputFile) save(cmd *cobra.Command, resp *proxy.Response, guard *proxy.EchoGuard) error {
+func (o *outputFile) save(ctx context.Context, resp *proxy.Response, guard *proxy.EchoGuard) (*SavedFile, error) {
 	if guard.Leaks(resp.Header.Get("Content-Type")) {
-		return credentialEcho()
+		return nil, credentialEcho()
 	}
-	size, err := o.write(cmd, resp, guard)
+	size, err := o.write(ctx, resp, guard)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return writeJSON(cmd.OutOrStdout(), savedSummary{
-		Status: resp.Status, ContentType: resp.Header.Get("Content-Type"), Bytes: size, Path: o.given,
-	})
+	return &SavedFile{Status: resp.Status, ContentType: resp.Header.Get("Content-Type"), Bytes: size, Path: o.given}, nil
 }
 
-func (o *outputFile) write(cmd *cobra.Command, resp *proxy.Response, guard *proxy.EchoGuard) (int64, error) {
+func (o *outputFile) write(ctx context.Context, resp *proxy.Response, guard *proxy.EchoGuard) (int64, error) {
 	watched := &failureReader{r: guard.Reader(resp.Body)}
 	size, copyErr := o.temp.ReadFrom(watched)
 	closeErr := o.temp.Close()
 	o.temp = nil
 	switch {
 	case watched.err != nil:
-		return 0, readFailure(cmd, watched.err)
+		return 0, readFailure(ctx, watched.err)
 	case copyErr != nil || closeErr != nil:
 		return 0, badOutput("bad-output", "cannot write %s: %v", o.path, errors.Join(copyErr, closeErr))
 	}
@@ -179,7 +176,7 @@ func (o *outputFile) publish() error {
 	if o.force {
 		return o.replace()
 	}
-	if err := linkInDirectory(o.dir, o.tempName, o.name); err != nil {
+	if err := o.link(o.dir, o.tempName, o.name); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return badOutput("file-exists", "%s already exists; pass --force to replace it", o.path)
 		}

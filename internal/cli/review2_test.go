@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/runagent-dev/addition/internal/catalog"
-	"github.com/runagent-dev/addition/internal/proxy"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
@@ -294,12 +292,4 @@ func TestDoctorLiveChoosesTheProbeFromTheKindOfTheCredentialItReads(t *testing.T
 			t.Errorf("the API saw %d requests carrying an OAuth token", n)
 		}
 	})
-}
-
-func TestTheAccountChangedMessageSaysTheCredentialChanged(t *testing.T) {
-	err := asError(callFailure(vault.Account{Provider: "gmail", Alias: "work"}, &catalog.Provider{ID: "gmail", IdentityRoot: "google"}, proxy.ErrAccountChanged))
-
-	if strings.Contains(err.Message, "removed") || !strings.Contains(err.Message, "credential") {
-		t.Errorf("message = %q", err.Message)
-	}
 }

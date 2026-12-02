@@ -1,4 +1,4 @@
-package cli
+package service
 
 import (
 	"context"
@@ -6,91 +6,73 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/spf13/cobra"
-
 	"github.com/runagent-dev/addition/internal/oauth"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
-type revokeOutcome struct {
+// RevokeOutcome is what asking the provider to revoke a token came to.
+type RevokeOutcome struct {
 	Attempted bool   `json:"attempted"`
 	OK        bool   `json:"ok"`
 	Error     string `json:"error,omitempty"`
 }
 
-type removeResult struct {
+// RemoveResult reports a removed account and what its revocation reached.
+type RemoveResult struct {
 	Provider        string        `json:"provider"`
 	Alias           string        `json:"alias"`
 	Removed         bool          `json:"removed"`
-	Revoke          revokeOutcome `json:"revoke"`
+	Revoke          RevokeOutcome `json:"revoke"`
 	Revoked         bool          `json:"revoked"`
 	AlsoInvalidated []string      `json:"also_invalidated"`
 }
 
-type removeFlags struct{ revoke, andSiblings bool }
-
-func newAccountsRemoveCmd(d deps) *cobra.Command {
-	var f removeFlags
-	cmd := &cobra.Command{
-		Use:   "remove <app>:<alias> [--revoke [--and-siblings]]",
-		Short: "Delete an account and its tokens from the vault",
-		Long: "Delete the account and its tokens from the vault. That is all it does by default: nothing is sent\n" +
-			"to the provider, and no other account is touched.\n\n" +
-			"With --revoke, first ask the provider to revoke the token; that is best effort, and the account\n" +
-			"is removed locally either way. Where the provider revokes a whole grant (Google does: every token\n" +
-			"the same user got through the same OAuth client, so Gmail, Drive, Calendar and the other apps of\n" +
-			"that user stop working), addition refuses with revoke-affects-other-apps, naming the other accounts,\n" +
-			"unless you add --and-siblings: then it revokes once and marks those accounts needs-reauth, in the\n" +
-			"same step as the removal, so their next call asks you to reconnect them.\n" +
-			"The result lists them in also_invalidated. To drop one app without affecting the others, omit --revoke.",
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error { return runAccountsRemove(cmd, d, args[0], f) },
-	}
-	cmd.Flags().BoolVar(&f.revoke, "revoke", false, "revoke the token at the provider before deleting it locally")
-	cmd.Flags().BoolVar(&f.andSiblings, "and-siblings", false, "with --revoke, also invalidate the other accounts the provider's revocation reaches")
-	return cmd
+// RemoveOptions are the flags of `accounts remove`.
+type RemoveOptions struct {
+	Revoke      bool
+	AndSiblings bool
 }
 
-func runAccountsRemove(cmd *cobra.Command, d deps, ref string, f removeFlags) error {
-	ctx := cmd.Context()
-	if f.andSiblings && !f.revoke {
-		return usageError("--and-siblings only applies together with --revoke")
+// RemoveAccount deletes the account ref names, revoking its token first when asked.
+func (s *Service) RemoveAccount(ctx context.Context, ref string, f RemoveOptions) (RemoveResult, error) {
+	if f.AndSiblings && !f.Revoke {
+		return RemoveResult{}, usageError("--and-siblings only applies together with --revoke")
 	}
-	a, err := openAccountSession(ctx, d)
+	a, err := s.openAccountSession(ctx)
 	if err != nil {
-		return err
+		return RemoveResult{}, err
 	}
 	defer a.store.Close()
 	acct, err := a.storedAccount(ctx, ref)
 	if err != nil {
-		return err
+		return RemoveResult{}, err
 	}
 	var siblings []vault.Account
-	outcome := revokeOutcome{}
-	if f.revoke {
+	outcome := RevokeOutcome{}
+	if f.Revoke {
 		// The siblings and the revocation both come from this one read of the credential.
 		cred, hasCred, err := a.credential(ctx, acct)
 		if err != nil {
-			return err
+			return RemoveResult{}, err
 		}
 		if siblings, err = a.grantSiblings(ctx, acct, cred, hasCred); err != nil {
-			return err
+			return RemoveResult{}, err
 		}
-		if len(siblings) > 0 && !f.andSiblings {
-			return a.revokeAffectsOthers(acct, siblings)
+		if len(siblings) > 0 && !f.AndSiblings {
+			return RemoveResult{}, a.revokeAffectsOthers(acct, siblings)
 		}
-		if d.afterSiblingSelection != nil {
-			d.afterSiblingSelection()
+		if s.d.AfterSiblingSelection != nil {
+			s.d.AfterSiblingSelection()
 		}
-		outcome = a.revoke(ctx, d, acct, cred, hasCred)
+		outcome = a.revoke(ctx, s, acct, cred, hasCred)
 	}
 	invalidated := []vault.Account{}
 	if outcome.OK {
 		invalidated = siblings
 	}
 	var marked []string
-	if d.beforeRemoveCommit != nil {
-		d.beforeRemoveCommit()
+	if s.d.BeforeRemoveCommit != nil {
+		s.d.BeforeRemoveCommit()
 	}
 	err = a.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		marked = nil
@@ -110,11 +92,11 @@ func runAccountsRemove(cmd *cobra.Command, d deps, ref string, f removeFlags) er
 		return nil
 	})
 	if err != nil {
-		return vaultError(err)
+		return RemoveResult{}, vaultError(err)
 	}
-	return writeJSON(cmd.OutOrStdout(), removeResult{
+	return RemoveResult{
 		Provider: acct.Provider, Alias: acct.Alias, Removed: true, Revoke: outcome, Revoked: outcome.OK, AlsoInvalidated: nonNilStrings(marked),
-	})
+	}, nil
 }
 
 func nonNilStrings(s []string) []string {
@@ -197,8 +179,8 @@ func (a *accountSession) revokeAffectsOthers(acct vault.Account, siblings []vaul
 }
 
 // revoke asks the provider to drop the grant, preferring the refresh token, which revokes the whole grant at Google.
-func (a *accountSession) revoke(ctx context.Context, d deps, acct vault.Account, cred vault.Credential, found bool) revokeOutcome {
-	out := revokeOutcome{Attempted: true}
+func (a *accountSession) revoke(ctx context.Context, s *Service, acct vault.Account, cred vault.Credential, found bool) RevokeOutcome {
+	out := RevokeOutcome{Attempted: true}
 	provider, ok := a.catalog.Provider(acct.Provider)
 	if !ok {
 		out.Error = "the provider is no longer in the catalog"
@@ -209,7 +191,7 @@ func (a *accountSession) revoke(ctx context.Context, d deps, acct vault.Account,
 		return out
 	}
 	if cred.Kind == vault.KindAPIKey {
-		return revokeOutcome{Error: "addition cannot revoke an API token: revoke it where you created it; nothing was sent"}
+		return RevokeOutcome{Error: "addition cannot revoke an API token: revoke it where you created it; nothing was sent"}
 	}
 	if provider.OAuth2 == nil {
 		out.Error = "the provider no longer supports OAuth"
@@ -219,7 +201,7 @@ func (a *accountSession) revoke(ctx context.Context, d deps, acct vault.Account,
 	if token == "" {
 		token = cred.AccessToken
 	}
-	if err := oauth.Revoke(ctx, d.httpClient, provider, token); err != nil {
+	if err := oauth.Revoke(ctx, s.d.HTTPClient, provider, token); err != nil {
 		out.Error = err.Error()
 		return out
 	}

@@ -1,16 +1,14 @@
 package cli
 
 import (
-	"fmt"
 	"io"
-	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/runagent-dev/addition/internal/guide"
+	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newGuideCmd(d deps) *cobra.Command {
+func newGuideCmd(s *service.Service) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "guide [topic]",
@@ -27,53 +25,31 @@ func newGuideCmd(d deps) *cobra.Command {
 			if asJSON && len(args) > 0 {
 				return usageError("--json lists the topics and takes no topic argument")
 			}
-			g, err := loadGuide(d)
-			if err != nil {
-				return err
-			}
-			return printGuide(cmd.OutOrStdout(), g, args, asJSON)
+			return printGuide(cmd.OutOrStdout(), s, args, asJSON)
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "list the topics as JSON instead of printing the overview")
 	return cmd
 }
 
-func loadGuide(d deps) (*guide.Guide, error) {
-	c, err := d.loadCatalog()
-	if err != nil {
-		return nil, err
+func printGuide(w io.Writer, s *service.Service, args []string, asJSON bool) error {
+	if asJSON {
+		topics, err := s.GuideTopics()
+		if err != nil {
+			return err
+		}
+		return writeJSON(w, map[string]any{"topics": topics})
 	}
-	g, err := guide.Load(d.guideFS, c)
-	if err != nil {
-		return nil, &Error{Code: "guide", Message: err.Error(), Exit: ExitInternal}
+	var text string
+	var err error
+	if len(args) == 0 {
+		text, err = s.GuideIndex()
+	} else {
+		text, err = s.GuideTopic(args[0])
 	}
-	return g, nil
-}
-
-func printGuide(w io.Writer, g *guide.Guide, args []string, asJSON bool) error {
-	switch {
-	case asJSON:
-		return writeJSON(w, map[string]any{"topics": g.Entries()})
-	case len(args) == 0:
-		_, err := io.WriteString(w, g.Index(currentBuild().Version))
-		return err
-	case args[0] == "all":
-		_, err := io.WriteString(w, g.All())
+	if err != nil {
 		return err
 	}
-	topic, ok := g.Topic(args[0])
-	if !ok {
-		return unknownTopic(g)
-	}
-	_, err := io.WriteString(w, topic.Body)
+	_, err = io.WriteString(w, text)
 	return err
-}
-
-func unknownTopic(g *guide.Guide) *Error {
-	var ids []string
-	for _, e := range g.Entries() {
-		ids = append(ids, e.ID)
-	}
-	return &Error{Code: "unknown-topic", Exit: ExitUsage,
-		Message: fmt.Sprintf("unknown guide topic; valid topics: %s", strings.Join(ids, ", "))}
 }

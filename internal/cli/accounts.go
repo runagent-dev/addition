@@ -1,247 +1,117 @@
 package cli
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"strings"
-	"time"
-
 	"github.com/spf13/cobra"
 
-	"github.com/runagent-dev/addition/internal/catalog"
-	"github.com/runagent-dev/addition/internal/vault"
+	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newAccountsCmd(d deps) *cobra.Command {
+func newAccountsCmd(s *service.Service) *cobra.Command {
+	list := func(cmd *cobra.Command, _ []string) error {
+		rows, err := s.ListAccounts(cmd.Context())
+		if err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), rows)
+	}
 	cmd := &cobra.Command{
 		Use:   "accounts",
 		Short: "List, inspect, check and remove connected accounts",
 		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, _ []string) error { return listAccounts(cmd, d) },
+		RunE:  list,
 	}
 	cmd.AddCommand(
 		&cobra.Command{
 			Use: "list", Short: "List connected accounts as JSON", Args: cobra.NoArgs,
-			RunE: func(cmd *cobra.Command, _ []string) error { return listAccounts(cmd, d) },
+			RunE: list,
 		},
 		&cobra.Command{
 			Use: "show <app>:<alias>", Short: "Show one account as JSON", Args: cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error { return showAccount(cmd, d, args[0]) },
+			RunE: func(cmd *cobra.Command, args []string) error {
+				row, err := s.ShowAccount(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				return writeJSON(cmd.OutOrStdout(), row)
+			},
 		},
 		&cobra.Command{
 			Use: "default <app>:<alias>", Short: "Use this account when a call names none for its app", Args: cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error { return setDefaultAccount(cmd, d, args[0]) },
+			RunE: func(cmd *cobra.Command, args []string) error {
+				def, err := s.SetDefaultAccount(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				return writeJSON(cmd.OutOrStdout(), def)
+			},
 		},
-		newAccountsRemoveCmd(d),
-		newAccountsCheckCmd(d),
+		newAccountsRemoveCmd(s),
+		newAccountsCheckCmd(s),
 	)
 	return cmd
 }
 
-type accountRef struct{ provider, alias string }
-
-// parseAccountRef reads <app>:<alias>, where the app is a provider id or toolkit command.
-func parseAccountRef(c *catalog.Catalog, ref string) (accountRef, error) {
-	name, alias, ok := strings.Cut(ref, ":")
-	if !ok || name == "" || alias == "" {
-		return accountRef{}, usageError("an account is <app>:<alias>, e.g. gmail:work")
+func newAccountsRemoveCmd(s *service.Service) *cobra.Command {
+	var o service.RemoveOptions
+	cmd := &cobra.Command{
+		Use:   "remove <app>:<alias> [--revoke [--and-siblings]]",
+		Short: "Delete an account and its tokens from the vault",
+		Long: "Delete the account and its tokens from the vault. That is all it does by default: nothing is sent\n" +
+			"to the provider, and no other account is touched.\n\n" +
+			"With --revoke, first ask the provider to revoke the token; that is best effort, and the account\n" +
+			"is removed locally either way. Where the provider revokes a whole grant (Google does: every token\n" +
+			"the same user got through the same OAuth client, so Gmail, Drive, Calendar and the other apps of\n" +
+			"that user stop working), addition refuses with revoke-affects-other-apps, naming the other accounts,\n" +
+			"unless you add --and-siblings: then it revokes once and marks those accounts needs-reauth, in the\n" +
+			"same step as the removal, so their next call asks you to reconnect them.\n" +
+			"The result lists them in also_invalidated. To drop one app without affecting the others, omit --revoke.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			res, err := s.RemoveAccount(cmd.Context(), args[0], o)
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), res)
+		},
 	}
-	p, found := lookupProvider(c, name)
-	if !found {
-		return accountRef{}, &Error{Code: "unknown-provider", Message: "unknown provider (see `addition providers`)", Exit: ExitUsage}
-	}
-	return accountRef{provider: p.ID, alias: alias}, nil
+	cmd.Flags().BoolVar(&o.Revoke, "revoke", false, "revoke the token at the provider before deleting it locally")
+	cmd.Flags().BoolVar(&o.AndSiblings, "and-siblings", false, "with --revoke, also invalidate the other accounts the provider's revocation reaches")
+	return cmd
 }
 
-func notConnected(ref accountRef) *Error {
-	alias := ref.alias
-	if vault.LooksLikeCredential(alias) {
-		alias = "<alias>" // a token typed where an alias belongs is never repeated
+// newAuthCmd is the deprecated `addition auth check`, hidden from help and running `addition accounts check`.
+func newAuthCmd(s *service.Service) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:    "auth",
+		Short:  "Deprecated: use `addition accounts check`",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE:   func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	return &Error{Code: "not-connected", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
-		"no account %s:%s; connect it with `addition connect %s --as %s`", ref.provider, alias, ref.provider, alias)}
+	cmd.AddCommand(newAccountsCheckCmd(s))
+	return cmd
 }
 
-// accountSession is a loaded catalog and open vault for the account commands.
-type accountSession struct {
-	catalog *catalog.Catalog
-	store   *vault.Store
-}
-
-func openAccountSession(ctx context.Context, d deps) (*accountSession, error) {
-	c, err := d.loadCatalog()
-	if err != nil {
-		return nil, err
+func newAccountsCheckCmd(s *service.Service) *cobra.Command {
+	var live bool
+	check := &cobra.Command{
+		Use:   "check [<app>:<alias>] [--live]",
+		Short: "Report each account's token and scope status as JSON",
+		Long: "Report, from the vault alone, whether each account has tokens, whether the access token\n" +
+			"has expired, and whether its granted scopes cover its app's (scopes_ready, missing_scopes).\n" +
+			"It does not call the provider.\n\n" +
+			"With --live, also refresh an expiring token and ask the provider's identity endpoint whether\n" +
+			"the token works: each row gains live (true or false) and live_reason, a short code such as\n" +
+			"ok, needs-reauth, token-rejected or network. A refresh is recorded like any other.",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rows, err := s.CheckAccounts(cmd.Context(), service.CheckOptions{Refs: args, Live: live})
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), rows)
+		},
 	}
-	s, err := d.openVault(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &accountSession{catalog: c, store: s}, nil
-}
-
-// account loads the app account a reference names. An account stored under an identity root, as
-// before apps were separate connections, is a legacy-account error.
-func (a *accountSession) account(ctx context.Context, ref string) (vault.Account, error) {
-	acct, err := a.storedAccount(ctx, ref)
-	if err != nil {
-		return vault.Account{}, err
-	}
-	if !a.catalog.Connectable(acct.Provider) {
-		return vault.Account{}, legacyAccountError(a.catalog, acct)
-	}
-	return acct, nil
-}
-
-// storedAccount loads the account a reference names, legacy or not.
-func (a *accountSession) storedAccount(ctx context.Context, ref string) (vault.Account, error) {
-	r, err := parseAccountRef(a.catalog, ref)
-	if err != nil {
-		return vault.Account{}, err
-	}
-	acct, err := a.store.GetAccount(ctx, r.provider, r.alias)
-	if errors.Is(err, vault.ErrNotFound) {
-		return vault.Account{}, a.missingAccount(r)
-	}
-	if err != nil {
-		return vault.Account{}, vaultError(err)
-	}
-	return acct, nil
-}
-
-func (a *accountSession) missingAccount(r accountRef) *Error {
-	if p, ok := a.catalog.Provider(r.provider); ok && !a.catalog.Connectable(p.ID) {
-		return notAnApp(a.catalog, p)
-	}
-	return notConnected(r)
-}
-
-// credential returns the account's credential; ok is false when it has none.
-func (a *accountSession) credential(ctx context.Context, acct vault.Account) (vault.Credential, bool, error) {
-	cred, err := a.store.GetCredential(ctx, acct.ID)
-	if errors.Is(err, vault.ErrNotFound) {
-		return vault.Credential{}, false, nil
-	}
-	if err != nil {
-		return vault.Credential{}, false, vaultError(err)
-	}
-	return cred, true, nil
-}
-
-type accountListing struct {
-	Provider        string     `json:"provider"`
-	Alias           string     `json:"alias"`
-	Identity        string     `json:"identity"`
-	Method          string     `json:"method"`
-	Scopes          []string   `json:"scopes"`
-	ScopesReady     bool       `json:"scopes_ready"`
-	MissingScopes   []string   `json:"missing_scopes"`
-	Status          string     `json:"status"`
-	ExpiresAt       *time.Time `json:"expires_at"`
-	HasRefreshToken bool       `json:"has_refresh_token"`
-	Default         bool       `json:"default"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-}
-
-// credentialKind is how the credential was obtained, or "" for an account that has none.
-func credentialKind(cred vault.Credential, found bool) string {
-	if !found {
-		return ""
-	}
-	return cred.Kind
-}
-
-func expiryOf(cred vault.Credential) *time.Time {
-	if cred.ExpiresAt.IsZero() {
-		return nil
-	}
-	return &cred.ExpiresAt
-}
-
-func (a *accountSession) listing(ctx context.Context, acct vault.Account) (accountListing, error) {
-	cred, found, err := a.credential(ctx, acct)
-	if err != nil {
-		return accountListing{}, err
-	}
-	def, err := a.store.DefaultAccount(ctx, acct.Provider)
-	if err != nil && !errors.Is(err, vault.ErrNotFound) {
-		return accountListing{}, vaultError(err)
-	}
-	ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
-	return accountListing{
-		Provider: acct.Provider, Alias: acct.Alias, Identity: acct.Identity, Method: credentialKind(cred, found),
-		Scopes: acct.Scopes, Status: a.statusOf(acct),
-		ScopesReady: ready, MissingScopes: missing,
-		ExpiresAt: expiryOf(cred), HasRefreshToken: cred.RefreshToken != "", Default: def == acct.Alias,
-		CreatedAt: acct.CreatedAt, UpdatedAt: acct.UpdatedAt,
-	}, nil
-}
-
-// statusOf is the account's stored status, or legacy for one that predates per-app connections.
-func (a *accountSession) statusOf(acct vault.Account) string {
-	if !a.catalog.Connectable(acct.Provider) {
-		return statusLegacy
-	}
-	return acct.Status
-}
-
-const statusLegacy = "legacy"
-
-func listAccounts(cmd *cobra.Command, d deps) error {
-	ctx := cmd.Context()
-	a, err := openAccountSession(ctx, d)
-	if err != nil {
-		return err
-	}
-	defer a.store.Close()
-	accts, err := a.store.ListAccounts(ctx, "")
-	if err != nil {
-		return vaultError(err)
-	}
-	rows := []accountListing{}
-	for _, acct := range accts {
-		row, err := a.listing(ctx, acct)
-		if err != nil {
-			return err
-		}
-		rows = append(rows, row)
-	}
-	return writeJSON(cmd.OutOrStdout(), rows)
-}
-
-func showAccount(cmd *cobra.Command, d deps, ref string) error {
-	ctx := cmd.Context()
-	a, err := openAccountSession(ctx, d)
-	if err != nil {
-		return err
-	}
-	defer a.store.Close()
-	acct, err := a.account(ctx, ref)
-	if err != nil {
-		return err
-	}
-	row, err := a.listing(ctx, acct)
-	if err != nil {
-		return err
-	}
-	return writeJSON(cmd.OutOrStdout(), row)
-}
-
-func setDefaultAccount(cmd *cobra.Command, d deps, ref string) error {
-	ctx := cmd.Context()
-	a, err := openAccountSession(ctx, d)
-	if err != nil {
-		return err
-	}
-	defer a.store.Close()
-	acct, err := a.account(ctx, ref)
-	if err != nil {
-		return err
-	}
-	if err := a.store.SetDefaultAccount(ctx, acct.Provider, acct.Alias); err != nil {
-		return vaultError(err)
-	}
-	return writeJSON(cmd.OutOrStdout(), map[string]string{"provider": acct.Provider, "default": acct.Alias})
+	check.Flags().BoolVar(&live, "live", false, "verify each token with the provider")
+	return check
 }

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/runagent-dev/addition/internal/service"
 )
 
 // reflectAuthorization answers with a body that repeats the request's Authorization header.
@@ -67,7 +69,7 @@ func TestCallRefusesATokenSplitAcrossResponseChunks(t *testing.T) {
 
 func TestCallRefusesATokenSplitAcrossTheErrorBodyCap(t *testing.T) {
 	c := newCallHarness(t)
-	atCap := maxErrorBody - len(fakeAccessToken)/2
+	atCap := service.MaxErrorBody - len(fakeAccessToken)/2
 	c.api.respond(func(_ int, w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(500)

@@ -74,11 +74,12 @@ func newRoot(d deps) *cobra.Command {
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetFlagErrorFunc(safeFlagError)
 	root.SetHelpCommand(newHelpCmd(root))
+	s := d.service()
 	root.AddCommand(
-		newVersionCmd(), newProvidersCmd(d), newToolsCmd(d), newInitCmd(d),
-		newClientCmd(d), newConnectCmd(d), newAccountsCmd(d), newAuthCmd(d), newCallCmd(d), newDoctorCmd(d),
+		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
+		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
 	)
-	root.AddCommand(newGuideCmd(d), newSearchCmd(d), newDescribeCmd(d), newVaultCmd(d))
+	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s))
 	return root
 }
 
