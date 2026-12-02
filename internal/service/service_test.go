@@ -106,7 +106,7 @@ api:
 func connectToken(t *testing.T, s *service.Service) service.ConnectOutcome {
 	t.Helper()
 	out, err := s.Connect(context.Background(), service.ConnectOptions{
-		App: "tokenapp", Alias: "me", TokenStdin: true, Stdin: strings.NewReader(testToken + "\n"),
+		App: "tokenapp", Alias: "me", Token: func(context.Context) (string, error) { return testToken, nil },
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -197,5 +197,38 @@ func TestNoReturnedValueCarriesTheToken(t *testing.T) {
 		if strings.Contains(string(data), testToken) {
 			t.Errorf("%s result carries the token: %s", name, data)
 		}
+	}
+}
+
+func TestCallReportsTheStatusBeforeTheBodyAndTakesTheBodyFromItsSource(t *testing.T) {
+	s := newTestService(t)
+	connectToken(t, s)
+	var body bytes.Buffer
+	status := 0
+	asked := false
+
+	_, err := s.Call(context.Background(), service.CallOptions{
+		App: "tokenapp", Account: "me", Method: "POST", Path: "/v1/things",
+		Body: func(context.Context, int64) ([]byte, error) { asked = true; return []byte(`{"a":1}`), nil },
+		Status: func(code int) {
+			if body.Len() != 0 {
+				t.Error("the status came after body bytes")
+			}
+			status = code
+		},
+	}, &body)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !asked || status != 200 {
+		t.Errorf("body source asked = %v, status = %d", asked, status)
+	}
+}
+
+func TestReadTokenLineWithoutAReaderIsATypedError(t *testing.T) {
+	_, err := service.ReadTokenLine(context.Background(), nil)
+	if typed, ok := err.(*service.Error); !ok || typed.Code != "empty-token" {
+		t.Errorf("err = %v, want empty-token", err)
 	}
 }

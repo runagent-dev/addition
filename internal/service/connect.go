@@ -15,21 +15,21 @@ import (
 
 const pendingAuthTTL = 10 * time.Minute
 
-// ConnectOptions describe one `addition connect` of App under Alias. Method, NoBrowser, TokenStdin and
-// TokenEnv choose how; Stdin supplies the token for TokenStdin, and Notices receives JSON notices and
-// the prompt text shown to a person asked for a token.
+// ConnectOptions describe one `addition connect` of App under Alias. Method and NoBrowser choose how;
+// Token, when set, supplies an API token, and Notices receives JSON notices and the token prompt text.
 type ConnectOptions struct {
-	App        string
-	Alias      string
-	Method     string
-	NoBrowser  bool
-	TokenStdin bool
-	TokenEnv   string
-	Stdin      io.Reader
-	Notices    io.Writer
+	App       string
+	Alias     string
+	Method    string
+	NoBrowser bool
+	Token     TokenSource
+	Notices   io.Writer
 }
 
-func (f ConnectOptions) tokenFlags() bool { return f.TokenStdin || f.TokenEnv != "" }
+// TokenSource yields the API token the caller was given; the service never reads stdin or the environment itself.
+type TokenSource func(ctx context.Context) (string, error)
+
+func (f ConnectOptions) tokenFlags() bool { return f.Token != nil }
 
 // ConnectOutcome is a stored account, or with NoBrowser the authorization still to be completed.
 type ConnectOutcome struct {
@@ -124,8 +124,6 @@ func chooseMethod(p *catalog.Provider, f ConnectOptions) (string, error) {
 	switch {
 	case f.Method != "" && f.Method != catalog.MethodOAuth2 && f.Method != catalog.MethodAPIKey:
 		return "", usageError("--method must be oauth2 or api_key")
-	case f.TokenStdin && f.TokenEnv != "":
-		return "", usageError("use only one of --token-stdin and --token-env")
 	case f.tokenFlags() && f.Method == catalog.MethodOAuth2, f.tokenFlags() && f.NoBrowser:
 		return "", usageError("--token-stdin and --token-env give an API token; they do not combine with OAuth (--method oauth2, --no-browser)")
 	case f.NoBrowser && f.Method == catalog.MethodAPIKey:

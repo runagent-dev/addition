@@ -8,7 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
+
 	"slices"
 	"strings"
 
@@ -23,8 +23,8 @@ const MaxErrorBody = 1 << 20
 
 const sniffLength = 512
 
-// CallOptions describe one `addition call`. Data is the --data value, used only when DataSet; Stdin
-// supplies the body for --data -, and Notices receives JSON notices such as a failed audit write.
+// CallOptions describe one `addition call`. Body, when set, supplies the request body; Status, when set, gets
+// the upstream status before any body byte is written; Notices receives JSON notices such as a failed audit write.
 type CallOptions struct {
 	App     string
 	Account string
@@ -32,13 +32,15 @@ type CallOptions struct {
 	Path    string
 	Query   []string
 	Headers []string
-	Data    string
-	DataSet bool
+	Body    BodySource
 	Output  string
 	Force   bool
-	Stdin   io.Reader
+	Status  func(status int)
 	Notices io.Writer
 }
+
+// BodySource yields the request body, at most limit bytes; the service never reads stdin or local files itself.
+type BodySource func(ctx context.Context, limit int64) ([]byte, error)
 
 // callRequest is everything about a call that can be checked before the vault is opened.
 type callRequest struct {
@@ -60,9 +62,14 @@ func (s *Service) prepareCall(ctx context.Context, f CallOptions) (callRequest, 
 	if header.Get("User-Agent") == "" {
 		header.Set("User-Agent", s.userAgent())
 	}
-	body, err := readRequestBody(ctx, f, s.d.MaxRequestBody)
-	if err != nil {
-		return callRequest{}, err
+	var body []byte
+	if f.Body != nil {
+		if body, err = f.Body(ctx, s.d.MaxRequestBody); err != nil {
+			return callRequest{}, err
+		}
+		if body, err = capBody(body, s.d.MaxRequestBody); err != nil {
+			return callRequest{}, err
+		}
 	}
 	req := callRequest{method: method, header: header, body: body}
 	if f.Output != "" {
@@ -148,7 +155,7 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	}
 	defer resp.Body.Close()
 	s.recordCall(ctx, f.Notices, a.store, acct, req.method, resp.Status)
-	saved, err := deliver(ctx, w, req.method, resp, req.out)
+	saved, err := deliver(ctx, w, req.method, resp, req.out, f.Status)
 	return saved, sealCallError(ctx, err)
 }
 
@@ -280,32 +287,8 @@ func (a *accountSession) callAccount(ctx context.Context, app *catalog.Provider,
 		app.ID, strings.Join(aliases, ", "), app.ID)}
 }
 
-func readRequestBody(ctx context.Context, f CallOptions, limit int64) ([]byte, error) {
-	switch {
-	case !f.DataSet:
-		return nil, nil
-	case f.Data == "-":
-		return readCapped(ctx, f.Stdin, limit)
-	case strings.HasPrefix(f.Data, "@"):
-		return readBodyFile(ctx, f.Data[1:], limit)
-	}
-	return capBody([]byte(f.Data), limit)
-}
-
-func readBodyFile(ctx context.Context, path string, limit int64) ([]byte, error) {
-	if path == "" {
-		return nil, &Error{Code: "bad-data", Exit: ExitUsage, Message: "--data @ needs a file name"}
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, &Error{Code: "bad-data", Exit: ExitUsage, Message: fmt.Sprintf("read the --data file: %v", err)}
-	}
-	defer file.Close()
-	return readCapped(ctx, file, limit)
-}
-
-// readCapped reads r in the background so cancelling ctx ends the wait; the read itself ends with the process.
-func readCapped(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+// ReadBody reads at most limit bytes of r in the background, so cancelling ctx ends the wait.
+func ReadBody(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
 	type read struct {
 		data []byte
 		err  error
@@ -335,15 +318,20 @@ func capBody(data []byte, limit int64) ([]byte, error) {
 
 // deliver writes the final response: a success body to w or the -o file, anything else as an upstream failure.
 // Everything derived from the response passes the echo guard, so an access token never leaves addition.
-func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out *outputFile) (*SavedFile, error) {
+func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out *outputFile, status func(int)) (*SavedFile, error) {
+	if status == nil {
+		status = func(int) {}
+	}
 	guard := proxy.NewEchoGuard(resp.Tokens)
 	if mayHaveBody(method, resp.Status) && hasContentCoding(resp.Header) {
 		return nil, unsupportedEncoding(resp.Status)
 	}
 	if resp.Status < 200 || resp.Status > 299 {
+		status(resp.Status)
 		return nil, deliverFailure(ctx, w, resp, guard)
 	}
 	if out != nil {
+		status(resp.Status)
 		return out.save(ctx, resp, guard)
 	}
 	body := bufio.NewReaderSize(guard.Reader(resp.Body), sniffLength)
@@ -354,6 +342,7 @@ func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Respon
 	if len(head) > 0 && !isTextual(resp.Header.Get("Content-Type"), head) {
 		return nil, binaryResponse()
 	}
+	status(resp.Status)
 	return nil, copyBody(ctx, w, body)
 }
 

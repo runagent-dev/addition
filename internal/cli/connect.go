@@ -1,14 +1,19 @@
 package cli
 
 import (
+	"context"
+	"io"
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newConnectCmd(s *service.Service) *cobra.Command {
+func newConnectCmd(s *service.Service, d deps) *cobra.Command {
 	var f service.ConnectOptions
-	var complete string
+	var complete, tokenEnv string
+	var tokenStdin bool
 	cmd := &cobra.Command{
 		Use:   "connect <app> --as <alias> [--no-browser | --token-stdin | --token-env NAME]",
 		Short: "Connect one app's account through OAuth or with a token",
@@ -41,7 +46,7 @@ func newConnectCmd(s *service.Service) *cobra.Command {
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if complete != "" {
-				if len(args) > 0 || f.Alias != "" || f.NoBrowser || f.Method != "" || f.TokenStdin || f.TokenEnv != "" {
+				if len(args) > 0 || f.Alias != "" || f.NoBrowser || f.Method != "" || tokenStdin || tokenEnv != "" {
 					return usageError("--complete takes only the redirect URL")
 				}
 				result, err := s.CompleteConnect(cmd.Context(), complete)
@@ -53,7 +58,11 @@ func newConnectCmd(s *service.Service) *cobra.Command {
 			if f.Alias == "" {
 				return usageError("connect needs --as <alias>")
 			}
-			f.App, f.Stdin, f.Notices = args[0], cmd.InOrStdin(), cmd.ErrOrStderr()
+			if tokenStdin && tokenEnv != "" {
+				return usageError("use only one of --token-stdin and --token-env")
+			}
+			f.App, f.Notices = args[0], cmd.ErrOrStderr()
+			f.Token = tokenSource(d, tokenStdin, tokenEnv, cmd.InOrStdin())
 			out, err := s.Connect(cmd.Context(), f)
 			if out.Pending != nil {
 				return writeJSON(cmd.OutOrStdout(), out.Pending)
@@ -65,8 +74,8 @@ func newConnectCmd(s *service.Service) *cobra.Command {
 	cmd.Flags().BoolVar(&f.NoBrowser, "no-browser", false, "print the authorize URL and finish later with --complete")
 	cmd.Flags().StringVar(&complete, "complete", "", "finish a --no-browser connect with the URL the browser landed on")
 	cmd.Flags().StringVar(&f.Method, "method", "", "connect with oauth2 or api_key instead of the app's default")
-	cmd.Flags().BoolVar(&f.TokenStdin, "token-stdin", false, "read an API token from one line of standard input")
-	cmd.Flags().StringVar(&f.TokenEnv, "token-env", "", "read an API token from the environment variable `NAME`")
+	cmd.Flags().BoolVar(&tokenStdin, "token-stdin", false, "read an API token from one line of standard input")
+	cmd.Flags().StringVar(&tokenEnv, "token-env", "", "read an API token from the environment variable `NAME`")
 	return cmd
 }
 
@@ -78,4 +87,21 @@ func printConnected(cmd *cobra.Command, result *service.ConnectResult, err error
 		}
 	}
 	return err
+}
+
+// tokenSource reads the token from standard input or the named environment variable; nil when neither is asked for.
+func tokenSource(d deps, fromStdin bool, envName string, stdin io.Reader) service.TokenSource {
+	switch {
+	case fromStdin:
+		return func(ctx context.Context) (string, error) { return service.ReadTokenLine(ctx, stdin) }
+	case envName != "":
+		return func(context.Context) (string, error) {
+			value, set := d.lookupEnv(envName)
+			if !set {
+				return "", &Error{Code: "token-env-unset", Exit: ExitUsage, Message: "the environment variable named by --token-env is not set"}
+			}
+			return strings.TrimSpace(value), nil
+		}
+	}
+	return nil
 }

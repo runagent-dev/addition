@@ -77,7 +77,7 @@ func newRoot(d deps) *cobra.Command {
 	s := d.service()
 	root.AddCommand(
 		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
-		newClientCmd(s), newConnectCmd(s), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
+		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
 	)
 	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s))
 	return root

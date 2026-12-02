@@ -85,14 +85,6 @@ func New(d Deps) *Service {
 	return &Service{d: d}
 }
 
-// lookupEnv reads the process environment through the injected one.
-func (s *Service) lookupEnv(name string) (string, bool) {
-	if s.d.Env.LookupEnv == nil {
-		return os.LookupEnv(name)
-	}
-	return s.d.Env.LookupEnv(name)
-}
-
 func (s *Service) loadCatalog() (*catalog.Catalog, error) {
 	c, err := catalog.LoadWithOptions(s.d.CatalogFS, catalog.Options{AllowHostPorts: s.d.LoopbackProviders})
 	if err != nil {

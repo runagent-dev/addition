@@ -55,14 +55,8 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 // Without a flag it asks only a person at a terminal, and never when input is piped.
 func (s *Service) readToken(ctx context.Context, provider *catalog.Provider, f ConnectOptions) (string, error) {
 	switch {
-	case f.TokenStdin:
-		return readTokenLine(ctx, f.Stdin)
-	case f.TokenEnv != "":
-		value, set := s.lookupEnv(f.TokenEnv)
-		if !set {
-			return "", &Error{Code: "token-env-unset", Exit: ExitUsage, Message: "the environment variable named by --token-env is not set"}
-		}
-		return strings.TrimSpace(value), nil
+	case f.Token != nil:
+		return f.Token(ctx)
 	case s.d.Prompter != nil && s.d.Prompter.Interactive():
 		return promptToken(f.Notices, s.d.Prompter, provider, f.Alias)
 	}
@@ -100,7 +94,11 @@ func promptToken(out io.Writer, prompter SecretPrompter, provider *catalog.Provi
 }
 
 // readTokenLine reads the first line of r, trimmed. Cancelling ctx ends the wait; the read ends with the process.
-func readTokenLine(ctx context.Context, r io.Reader) (string, error) {
+// ReadTokenLine reads one line holding a token from r; cancelling ctx ends the wait.
+func ReadTokenLine(ctx context.Context, r io.Reader) (string, error) {
+	if r == nil {
+		return "", &Error{Code: "empty-token", Exit: ExitUsage, Message: "standard input could not be read"}
+	}
 	type read struct {
 		line string
 		err  error

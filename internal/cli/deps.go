@@ -126,3 +126,11 @@ func launch(cmd *exec.Cmd) <-chan error {
 	go func() { exited <- cmd.Wait() }()
 	return exited
 }
+
+// lookupEnv reads the process environment through the injected one.
+func (d deps) lookupEnv(name string) (string, bool) {
+	if d.env.LookupEnv == nil {
+		return os.LookupEnv(name)
+	}
+	return d.env.LookupEnv(name)
+}
