@@ -31,6 +31,8 @@ type TokenManager struct {
 	BeforeWriterLock func()
 	// BeforeExchange, if set, runs once the writer lock is held and the token endpoint is about to be called.
 	BeforeExchange func()
+	// AfterAccountRead, if set, runs once Access has chosen the account row and credential it will hand out.
+	AfterAccountRead func()
 
 	mu        sync.Mutex
 	handedOut *seen
@@ -59,25 +61,26 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 
 // access is Access; retried says the credential already changed under it once, so it does not try again.
 func (m *TokenManager) access(ctx context.Context, retried bool) (string, error) {
-	acct, err := m.Store.GetAccount(ctx, m.Account.Provider, m.Account.Alias)
+	// One read gives the account row and the credential of the connection it names, so the token handed out
+	// is always the one of the provider and record this call chose.
+	acct, cred, found, err := m.Store.AccountWithCredential(ctx, m.Account.Provider, m.Account.Alias)
 	if errors.Is(err, vault.ErrNotFound) {
 		return "", ErrNoCredential
 	}
 	if err != nil {
 		return "", err
 	}
-	if acct.ID != m.Account.ID {
+	if m.AfterAccountRead != nil {
+		m.AfterAccountRead()
+	}
+	if !m.sameAccount(acct) {
 		return "", ErrAccountChanged
 	}
 	if acct.Status != vault.AccountActive {
 		return "", m.reauthError(ctx, m.Store, acct.ID)
 	}
-	cred, err := m.Store.GetCredential(ctx, acct.ID)
-	if errors.Is(err, vault.ErrNotFound) {
+	if !found {
 		return "", ErrNoCredential
-	}
-	if err != nil {
-		return "", err
 	}
 	m.remember(cred)
 	replaced, err := m.issuerReplaced(ctx, m.Store, cred)
@@ -155,6 +158,12 @@ func (m *TokenManager) refuseReplacedClient(ctx context.Context, judged vault.Cr
 		return recordRefreshFailure(ctx, tx, acct, true)
 	})
 	return verdict, err
+}
+
+// sameAccount reports whether acct is still the record and provider this manager was made for.
+func (m *TokenManager) sameAccount(acct vault.Account) bool {
+	return acct.ID == m.Account.ID && acct.Provider == m.Provider.ID &&
+		(m.Account.RecordID == "" || acct.RecordID == m.Account.RecordID)
 }
 
 // Renew replaces an access token the API rejected. If another process committed a refresh since
@@ -261,7 +270,7 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 		if err != nil {
 			return err
 		}
-		if acct.ID != m.Account.ID {
+		if !m.sameAccount(acct) {
 			failure = ErrAccountChanged
 			return nil
 		}
@@ -285,10 +294,10 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			failure = ErrClientChanged
 			return recordRefreshFailure(ctx, tx, acct, true)
 		}
-		if !caller.isStale(cred) {
+		if !caller.isStale(cred) && cred.AccessToken != "" {
 			latest = cred
 			return nil
-		}
+		} // an empty access token (a merged reconnect leaves none) is refreshed like a stale one
 		if cred.Kind == vault.KindAPIKey {
 			failure = ErrTokenRejected
 			acct.Status = vault.AccountNeedsReauth

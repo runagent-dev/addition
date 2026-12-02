@@ -113,7 +113,9 @@ func (s *Store) RefreshClassificationPending(ctx context.Context) (bool, error) 
 // ClassifyRefreshTokens marks portable every OAuth refresh token kept home whose provider portable says does
 // not rotate, so it syncs; the others stay home. A token whose op would be too large stays home too, with an
 // upgrade note, so classification never fails on a legacy row. It runs once after an upgrade.
-func (s *Store) ClassifyRefreshTokens(ctx context.Context, portable func(provider string) bool) error {
+// refreshable, if set, says whether the provider refreshes at all: one that does not keeps only its access token,
+// which then is the credential and syncs.
+func (s *Store) ClassifyRefreshTokens(ctx context.Context, portable, refreshable func(provider string) bool) error {
 	return s.WithImmediateTx(ctx, func(tx *Tx) error {
 		var notes []string
 		accounts, err := tx.ListAccounts(ctx, "")
@@ -122,14 +124,24 @@ func (s *Store) ClassifyRefreshTokens(ctx context.Context, portable func(provide
 		}
 		for _, a := range accounts {
 			cred, err := tx.GetCredential(ctx, a.ID)
-			if errors.Is(err, ErrNotFound) || err == nil && (cred.RefreshToken == "" || cred.RefreshPortable || cred.Kind == KindAPIKey || !portable(a.Provider)) {
+			if errors.Is(err, ErrNotFound) || err == nil && (cred.RefreshToken == "" || cred.Kind == KindAPIKey) {
 				continue
 			}
 			if err != nil {
 				return err
 			}
+			if refreshable != nil && !refreshable(a.Provider) {
+				cred.RefreshToken, cred.RefreshPortable = "", false
+				if err := tx.RefreshCredential(ctx, a.ID, cred); err != nil {
+					return err
+				}
+				continue
+			}
+			if cred.RefreshPortable || !portable(a.Provider) {
+				continue
+			}
 			cred.RefreshPortable = true
-			if !legacyConnectionFits(a, cred, true) {
+			if !connectionFits(a, cred, true) {
 				notes = append(notes, fmt.Sprintf("%s:%s has a refresh token too large to sync; it stays on this device", a.Provider, a.Alias))
 				continue
 			}
@@ -243,7 +255,7 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 		return err
 	}
 	for _, c := range clients {
-		if len(c.ClientID) <= maxOpToken && len(c.ClientSecret) <= maxOpToken {
+		if clientFits(c) {
 			continue
 		}
 		if err := o.parkLegacy(ctx, c.RecordID, parkedLegacy{Client: &c}); err != nil {
@@ -276,7 +288,19 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 				return err
 			}
 		}
-		if legacyConnectionFits(a, cred, held) {
+		if held && echoes(ConnectionFields{Identity: a.Identity, Subject: a.Subject, Scopes: a.Scopes}, cred.AccessToken, cred.RefreshToken) {
+			if err := o.parkLegacy(ctx, a.RecordID, parkedLegacy{Account: &a, Credential: &cred}); err != nil {
+				return err
+			}
+			a.Identity, a.Subject, a.Scopes, a.Status = "", "", []string{}, AccountNeedsReauth
+			if err := o.updateLegacyAccount(ctx, a); err != nil {
+				return err
+			}
+			notes = append(notes, fmt.Sprintf("%s:%s had names that repeat its token; they were kept aside and it needs a reconnect: run `addition connect %s --as %s`",
+				a.Provider, a.Alias, a.Provider, a.Alias))
+			continue
+		}
+		if connectionFits(a, cred, held) {
 			continue
 		}
 		legacy := parkedLegacy{Account: &a}
@@ -287,7 +311,7 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 			return err
 		}
 		a.Subject, a.Scopes, a.Status = "", []string{}, AccountNeedsReauth
-		if held && !legacyConnectionFits(a, cred, true) {
+		if held && !connectionFits(a, cred, true) {
 			if _, err := o.q.ExecContext(ctx, `DELETE FROM credentials WHERE account_id = ?`, a.ID); err != nil {
 				return err
 			}
@@ -301,8 +325,18 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 	return o.addUpgradeNotes(ctx, notes)
 }
 
-// legacyConnectionFits reports whether the account's connection op, as the seed will write it, passes validation.
-func legacyConnectionFits(a Account, cred Credential, held bool) bool {
+// clientFits reports whether the client's op, as the seed will write it, passes validation once encoded.
+func clientFits(c OAuthClient) bool {
+	data, err := json.Marshal(ClientFields{Root: c.Provider, ClientID: c.ClientID, ClientSecret: c.ClientSecret})
+	if err != nil {
+		return false
+	}
+	_, err = canonicalOp(Op{Author: newUUID(), Seq: 1, Body: OpBody{Version: OpVersion, Origin: newUUID(), Record: newUUID(), Kind: OpClient, Fields: data}})
+	return err == nil
+}
+
+// connectionFits reports whether the account's connection op, as the seed will write it, passes validation.
+func connectionFits(a Account, cred Credential, held bool) bool {
 	conn := ConnectionFields{Provider: a.Provider, Alias: a.Alias, ConnectionID: newUUID(), Identity: a.Identity, Subject: a.Subject,
 		Scopes: nonNil(a.Scopes), Status: a.Status}
 	if held {

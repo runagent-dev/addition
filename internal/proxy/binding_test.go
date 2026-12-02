@@ -277,3 +277,83 @@ func TestAMergedReconnectWithTheSameTokenIsANewRevision(t *testing.T) {
 		t.Error("a 401 judged on the old connection marked the new connection needs-reauth")
 	}
 }
+
+func mergeConnection(t *testing.T, f *vaultFixture, seq int64, fields vault.ConnectionFields, record string) {
+	t.Helper()
+	data, _ := json.Marshal(fields)
+	op := vault.Op{Author: "00000000-0000-4000-8000-0000000000bb", Seq: seq, Body: vault.OpBody{Version: vault.OpVersion,
+		HLC: vault.HLC{Wall: t0.Add(time.Duration(seq) * time.Minute).UnixMilli()}, Origin: "00000000-0000-4000-8000-0000000000bb",
+		Record: record, Kind: vault.OpConnection, Fields: data}}
+	if err := f.open().MergeOps(context.Background(), []vault.Op{op}, func(p string) bool { return p != "gmail" }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestARefreshKeepsHomeATokenTooLargeToSync(t *testing.T) {
+	huge := oldRefresh + strings.Repeat("r", 17<<10)
+	f := newVaultFixture(t, vault.Credential{AccessToken: oldAccess, RefreshToken: huge, ExpiresAt: t0.Add(-time.Minute)})
+
+	got, err := f.manager(f.store).Access(context.Background())
+
+	if err != nil || got != newAccess {
+		t.Fatalf("Access = %q, %v; a refresh that renews only the access token must commit", got, err)
+	}
+	if cred := f.credential(); cred.RefreshPortable || cred.RefreshToken != huge {
+		t.Error("the oversized refresh token was made portable or lost")
+	}
+}
+
+func TestARenewNeverHandsOutAnEmptyAccessToken(t *testing.T) {
+	ctx := context.Background()
+	f := newVaultFixture(t, stamped(clientID))
+	f.clock.Advance(-2 * time.Hour) // the stored token is fresh
+	m := f.manager(f.store)
+	if _, err := m.Access(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acct, _ := f.store.GetAccount(ctx, "gmail", "work")
+	mergeConnection(t, f, 1, vault.ConnectionFields{Provider: "gmail", Alias: "work", ConnectionID: "00000000-0000-4000-8000-00000000c0de",
+		Identity: acct.Identity, Scopes: acct.Scopes, Status: vault.AccountActive,
+		Credential: &vault.CredentialFields{Kind: vault.KindOAuth2, TokenType: "Bearer", RefreshToken: newRefresh, IssuerClientID: clientID}}, acct.RecordID)
+
+	got, err := m.Renew(ctx, oldAccess)
+
+	if err == nil && got == "" {
+		t.Fatal("Renew returned an empty access token as a success")
+	}
+	if err != nil && !errors.Is(err, proxy.ErrNeedsReauth) {
+		t.Errorf("Renew err = %v, want a refresh or needs-reauth", err)
+	}
+}
+
+func TestACallNeverHandsOutACredentialOfAnotherProvider(t *testing.T) {
+	ctx := context.Background()
+	cred := stamped(clientID)
+	cred.ExpiresAt = t0.Add(time.Hour)
+	f := newVaultFixture(t, cred)
+	m := f.manager(f.store)
+	m.AfterAccountRead = func() {
+		mergeConnection(t, f, 1, vault.ConnectionFields{Provider: "slack", Alias: "moved", ConnectionID: "00000000-0000-4000-8000-00000000d0de",
+			Scopes: []string{}, Status: vault.AccountActive,
+			Credential: &vault.CredentialFields{Kind: vault.KindAPIKey, TokenType: "Bearer", AccessToken: "xoxb-slack-token"}}, f.account.RecordID)
+	}
+
+	got, _ := m.Access(ctx)
+
+	if got == "xoxb-slack-token" {
+		t.Error("a Slack credential was handed out for a gmail call")
+	}
+}
+
+func TestTheIssuerStampCannotBeEditedOutsideTheSeal(t *testing.T) {
+	f := newVaultFixture(t, stamped("old-client.apps.example"))
+	if _, err := f.rawDB().Exec(`UPDATE credentials SET issuer_client_id = ?`, clientID); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := f.manager(f.store).Access(context.Background())
+
+	if !errors.Is(err, proxy.ErrNeedsReauth) || f.endpoint.hits.Load() != 0 {
+		t.Errorf("err = %v with %d token requests; an edited stamp must not let another client refresh the token", err, f.endpoint.hits.Load())
+	}
+}

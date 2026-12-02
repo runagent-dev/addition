@@ -43,8 +43,15 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPol
 	}
 	incoming = canonical
 	return s.WithImmediateTx(ctx, func(tx *Tx) error {
+		clients, err := tx.ListOAuthClients(ctx)
+		if err != nil {
+			return err
+		}
 		var fresh []Op
 		for _, op := range incoming {
+			if err := refuseEchoedClientSecret(op, clients); err != nil {
+				return err
+			}
 			var held int
 			if err := tx.q.QueryRowContext(ctx, `SELECT count(*) FROM sync_ops WHERE author = ? AND seq = ?`, op.Author, op.Seq).Scan(&held); err != nil {
 				return err
@@ -73,6 +80,23 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPol
 }
 
 // validateForeignOp checks an op from another device and returns it in its canonical encoding.
+// refuseEchoedClientSecret refuses a connection op whose names repeat a client secret this vault knows.
+func refuseEchoedClientSecret(op Op, clients []OAuthClient) error {
+	if op.Body.Kind != OpConnection {
+		return nil
+	}
+	var f ConnectionFields
+	if err := json.Unmarshal(op.Body.Fields, &f); err != nil {
+		return invalidOp("its fields are malformed")
+	}
+	for _, c := range clients {
+		if echoes(f, c.ClientSecret) {
+			return invalidOp("a connection's identity, subject or scopes repeat a client secret")
+		}
+	}
+	return nil
+}
+
 func validateForeignOp(op Op, wallLimit int64, rotates RotationPolicy) (Op, error) {
 	op, err := canonicalOp(op)
 	if err != nil {
@@ -400,8 +424,8 @@ func (o ops) conflicts(ctx context.Context) ([]Conflict, error) {
 }
 
 // AliasInConflict reports whether another device's account also claims provider:alias.
-func (s *Store) AliasInConflict(ctx context.Context, provider, alias string) (bool, error) {
-	conflicts, err := s.conflicts(ctx)
+func (o ops) AliasInConflict(ctx context.Context, provider, alias string) (bool, error) {
+	conflicts, err := o.conflicts(ctx)
 	if err != nil {
 		return false, err
 	}

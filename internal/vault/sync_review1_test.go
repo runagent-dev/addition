@@ -263,7 +263,7 @@ func TestRefreshClassificationMakesNonRotatingRefreshTokensPortable(t *testing.T
 	slack, _ := s.CreateAccount(ctx, vault.Account{Provider: "slack", Alias: "team"})
 	_ = s.PutCredential(ctx, slack.ID, vault.Credential{AccessToken: "xoxp-a", RefreshToken: homeRefresh})
 
-	if err := s.ClassifyRefreshTokens(ctx, func(provider string) bool { return provider == "gmail" }); err != nil {
+	if err := s.ClassifyRefreshTokens(ctx, func(provider string) bool { return provider == "gmail" }, nil); err != nil {
 		t.Fatal(err)
 	}
 

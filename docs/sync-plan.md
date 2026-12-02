@@ -335,6 +335,16 @@ Details the sections above leave open, fixed by S1a (`internal/vault`):
   on the new one.
 - **Redaction** covers every secret the vault holds anywhere: the tables, the op log, parked home tokens and the
   upgrade's parked rows.
+- **The stamp is sealed** with the refresh token (issuer, NUL, token in one sealed value); the plain column is a copy
+  for queries, so editing it changes nothing. Listings and `doctor` report a stamped credential of a replaced client
+  as needs-reauth (`client-changed`) without a call.
+- **Non-refreshable OAuth:** for a provider with `refresh_supported: false` no refresh token is kept, so its access
+  token is the credential and syncs. A refresh never makes a refresh token portable unless its op fits.
+- **Names never echo secrets:** a connection whose identity, subject or scopes contain its own tokens, or a client
+  secret this vault knows, is refused; the upgrade parks such legacy metadata with a note instead of copying it.
+- **One read per call:** a call reads the account and its credential in one transaction and checks the provider and
+  record it chose, so a merge moving the record cannot hand it another provider's token. An empty access token is
+  refreshed, never handed out. `vault import --replace` of an alias in conflict is refused until `sync pick`.
 - **Import** appends ops like any local write and keeps the stamp a bundle carries.
 - **Credential history** holds one entry per connection id: the time of its first op, the fields of its newest, and
   the newest issuer known, ties broken as derivation breaks them, so arrival order never changes it.

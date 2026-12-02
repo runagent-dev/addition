@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 const (
@@ -151,7 +153,29 @@ func validateConnection(f ConnectionFields) error {
 	if f.Credential == nil {
 		return nil
 	}
+	if echoes(f, f.Credential.AccessToken, f.Credential.RefreshToken) {
+		return invalidOp("a connection's identity, subject or scopes repeat its credential")
+	}
 	return validateCredential(*f.Credential)
+}
+
+// minEchoedSecret is the shortest secret looked for in names; shorter values match too much by chance.
+const minEchoedSecret = 8
+
+// echoes reports whether f's identity, subject or scopes contain any of secrets, raw or URL-escaped.
+func echoes(f ConnectionFields, secrets ...string) bool {
+	names := append([]string{f.Identity, f.Subject}, f.Scopes...)
+	for _, secret := range secrets {
+		if len(secret) < minEchoedSecret {
+			continue
+		}
+		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+			if slices.ContainsFunc(names, func(name string) bool { return strings.Contains(name, form) }) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // validateCredential allows the shapes syncedCredential writes: a portable refresh token, a home device, or a

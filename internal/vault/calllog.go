@@ -385,15 +385,17 @@ func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
 		if err := rows.Scan(&id, &access, &refresh); err != nil {
 			return nil, err
 		}
-		for at, blob := range map[slot]string{accessTokenSlot(id): access, refreshTokenSlot(id): refresh} {
-			if blob == "" {
-				continue
-			}
-			secret, err := o.open(at, blob)
+		secret, err := o.open(accessTokenSlot(id), access)
+		if err != nil {
+			return nil, err
+		}
+		secrets = append(secrets, secret)
+		if refresh != "" {
+			_, token, err := o.openRefresh(id, refresh)
 			if err != nil {
 				return nil, err
 			}
-			secrets = append(secrets, secret)
+			secrets = append(secrets, token)
 		}
 	}
 	if err := rows.Err(); err != nil {

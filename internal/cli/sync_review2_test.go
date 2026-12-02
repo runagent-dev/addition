@@ -114,8 +114,8 @@ func TestLiveChecksReportAReplacedClientAsClientChanged(t *testing.T) {
 	d := newCallHarness(t)
 	d.mustRun("client", "add", "google", "--file", writeOtherClientFile(t))
 	rep, _ := d.liveReport()
-	if probe := rep.check(t, "live:gmail:work"); probe.Code != "client-changed" {
-		t.Errorf("doctor --live check = %+v, want client-changed", probe)
+	if check := rep.check(t, "account:gmail:work"); check.Code != "client-changed" {
+		t.Errorf("doctor account check = %+v, want client-changed, found before any probe", check)
 	}
 }
 

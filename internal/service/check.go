@@ -83,7 +83,7 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 		}
 		ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
 		row := AccountCheck{
-			Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: a.statusOf(acct),
+			Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: a.statusOf(ctx, acct, cred, found),
 			AccessToken: accessTokenState(cred, found, s.now()), ExpiresAt: expiryOf(cred),
 			HasRefreshToken: cred.RefreshToken != "", Scopes: acct.Scopes, ScopesReady: ready, MissingScopes: missing,
 		}

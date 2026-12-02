@@ -85,7 +85,7 @@ func TestClassificationKeepsHomeARefreshTokenTooLargeToSync(t *testing.T) {
 	huge := "1//" + strings.Repeat("r", 17<<10)
 	_ = s.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: accessToken, RefreshToken: huge})
 
-	if err := s.ClassifyRefreshTokens(ctx, func(string) bool { return true }); err != nil {
+	if err := s.ClassifyRefreshTokens(ctx, func(string) bool { return true }, nil); err != nil {
 		t.Fatalf("classification failed: %v", err)
 	}
 	if cred, _ := s.GetCredential(ctx, acct.ID); cred.RefreshPortable || cred.RefreshToken != huge {

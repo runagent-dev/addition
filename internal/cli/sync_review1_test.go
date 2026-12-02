@@ -60,9 +60,8 @@ func TestAnImportReplaceLeavesTheStateARebuildWouldGive(t *testing.T) {
 	claimFromAnotherDevice(t, b.harness)
 	b.clock.Advance(time.Minute)
 
-	if r := b.importAt(b.home, file, passphrase, "--replace"); r.code != ExitOK {
-		t.Fatalf("import --replace: exit %d: %s", r.code, r.stderr)
-	}
+	// Replacing an alias in conflict is refused (it waits for sync pick), and the refusal changes nothing.
+	b.wantError(b.importAt(b.home, file, passphrase, "--replace"), ExitUsage, "alias-conflict")
 
 	assertVaultEqualsItsRebuild(t, b.openVault())
 }

@@ -146,7 +146,11 @@ func (s *Service) classifyRefreshTokens(ctx context.Context, st *vault.Store) er
 		return err
 	}
 	// A failure leaves the mark for the next command to retry; the tokens stay home meanwhile, which is safe.
-	_ = st.ClassifyRefreshTokens(ctx, func(provider string) bool { return refreshPortable(c, provider) })
+	_ = st.ClassifyRefreshTokens(ctx, func(provider string) bool { return refreshPortable(c, provider) },
+		func(provider string) bool {
+			p, ok := c.Provider(provider)
+			return !ok || p.OAuth2 == nil || p.OAuth2.RefreshSupported
+		})
 	return nil
 }
 

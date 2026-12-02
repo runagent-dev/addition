@@ -476,6 +476,9 @@ func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, n
 	if err != nil {
 		return err
 	}
+	if c.RefreshPortable && !connectionFits(acct, c, true) {
+		c.RefreshPortable = false // a refresh token too large for an op stays on this device
+	}
 	entry, err := o.noteAccount(accountID)
 	if err != nil {
 		return err
@@ -537,7 +540,7 @@ func (o ops) writeCredentialRow(ctx context.Context, accountID int64, c Credenti
 	}
 	var refresh, expires sql.NullString
 	if c.RefreshToken != "" {
-		blob, err := o.seal(refreshTokenSlot(accountID), c.RefreshToken)
+		blob, err := o.seal(refreshTokenSlot(accountID), sealedRefresh(c.IssuerClientID, c.RefreshToken))
 		if err != nil {
 			return err
 		}
@@ -586,7 +589,8 @@ func (o ops) GetCredential(ctx context.Context, accountID int64) (Credential, er
 		return Credential{}, fmt.Errorf("credential for account %d: %w", accountID, err)
 	}
 	if refresh.Valid {
-		if c.RefreshToken, err = o.open(refreshTokenSlot(accountID), refresh.String); err != nil {
+		// The issuer sealed with the refresh token is the stamp; the plain column is only a copy for queries.
+		if c.IssuerClientID, c.RefreshToken, err = o.openRefresh(accountID, refresh.String); err != nil {
 			return Credential{}, fmt.Errorf("credential for account %d: %w", accountID, err)
 		}
 	}
@@ -599,6 +603,27 @@ func (o ops) GetCredential(ctx context.Context, accountID int64) (Credential, er
 		return Credential{}, err
 	}
 	return c, nil
+}
+
+// sealedRefresh is the plaintext a refresh token is sealed as: its issuing client, NUL, the token, so the stamp
+// cannot be changed apart from the token. An unstamped token is sealed alone, as before stamps existed.
+func sealedRefresh(issuer, token string) string {
+	if issuer == "" {
+		return token
+	}
+	return issuer + "\x00" + token
+}
+
+// openRefresh opens a sealed refresh token and the issuer sealed with it, "" for an unstamped one.
+func (o ops) openRefresh(accountID int64, blob string) (issuer, token string, err error) {
+	plain, err := o.open(refreshTokenSlot(accountID), blob)
+	if err != nil {
+		return "", "", err
+	}
+	if issuer, token, stamped := strings.Cut(plain, "\x00"); stamped {
+		return issuer, token, nil
+	}
+	return "", plain, nil
 }
 
 func isUniqueViolation(err error) bool {

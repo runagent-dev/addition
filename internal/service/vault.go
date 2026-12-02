@@ -518,6 +518,12 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 			plan.skipped = append(plan.skipped, SkippedEntry{Account: ref, Reason: "exists"})
 			continue
 		case o.Replace:
+			// Replacing the holder of an alias in conflict would hand the alias to the other claimant unseen.
+			if conflict, err := tx.AliasInConflict(ctx, a.Provider, a.Alias); err != nil {
+				return importPlan{}, err
+			} else if conflict {
+				return importPlan{}, aliasConflict(a.Provider, a.Alias)
+			}
 			plan.replace = append(plan.replace, ref)
 		default:
 			conflicts = append(conflicts, ref)
