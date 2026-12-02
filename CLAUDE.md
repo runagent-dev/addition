@@ -16,7 +16,7 @@ addition gmail search-messages -a work --query "has:attachment newer_than:7d"
 addition call google-calendar -a work GET /calendar/v3/calendars/primary/events
 ```
 
-It is a tool, not a platform: no server of ours is required, no account with us, no telemetry. Optional multi-machine sync and hosted pieces are planned in `docs/sync-plan.md`. Agents need only a shell. MCP and language wrappers are projections layered on top later.
+It is a tool, not a platform: no server of ours is required, no account with us unless you choose the hosted pieces, no telemetry. Optional multi-machine sync and hosted pieces are planned in `docs/sync-plan.md`. Agents need only a shell. MCP and language wrappers are projections layered on top later.
 
 **Plan and direction:** `docs/cli-plan.md` — authoritative for design, phases, milestone order, and the decisions already taken.
 **SDK-era history:** the earlier TypeScript + Python embeddable SDK (Postgres, multi-tenant) lives on branch `archive/sdk-v0.1`. Its behaviour is ported, not resurrected. Do not copy its Postgres, multi-tenancy, or framework-handler code back into `main`.
