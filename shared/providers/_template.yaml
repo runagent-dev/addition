@@ -16,6 +16,7 @@ oauth2:
   revoke_url: null                  # Optional
   revoke_scope: "token"             # "token" (revokes that token) or "grant" (also every sibling app's, as at Google)
   refresh_supported: true
+  refresh_token_rotates: true       # true if a refresh returns a new refresh token and kills the old one; leave it out when unsure (counts as true)
   pkce_supported: true
   pkce_required: false
   default_scopes: []

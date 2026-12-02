@@ -30,6 +30,8 @@ type deps struct {
 	sleep func(ctx context.Context, d time.Duration) error
 	// prompter reads a secret from a person at a terminal; nil means there is none, and nothing is ever asked.
 	prompter secretPrompter
+	// tty receives what only the person at the terminal may see, such as a generated passphrase; nil opens the terminal.
+	tty io.Writer
 	// beforeLiveToken and beforeRemoveCommit are for tests: they run just before the credential a live check
 	// reads, and just before `accounts remove` takes the writer lock, so a test can change the vault in that window.
 	beforeLiveToken    func()
@@ -86,6 +88,22 @@ func (d deps) loadCatalog() (*catalog.Catalog, error) {
 }
 
 func (d deps) now() time.Time { return d.env.Now() }
+
+// terminal is where to write for the person at the keyboard, never stdout or stderr, which an agent may read.
+func (d deps) terminal() (io.Writer, func(), error) {
+	if d.tty != nil {
+		return d.tty, func() {}, nil
+	}
+	name := "/dev/tty"
+	if runtime.GOOS == "windows" {
+		name = "CONOUT$"
+	}
+	f, err := os.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "cannot open the terminal to show this to you"}
+	}
+	return f, func() { _ = f.Close() }, nil
+}
 
 func (d deps) openVault(ctx context.Context) (*vault.Store, error) {
 	s, err := vault.Open(ctx, d.env)

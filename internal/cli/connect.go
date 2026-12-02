@@ -427,6 +427,9 @@ func commitConnect(ctx context.Context, d deps, s *vault.Store, t connectTarget,
 	}
 	result := connectResult{Provider: t.provider.ID, Alias: t.alias, Identity: g.identity.Display, Scopes: granted, Method: catalog.MethodOAuth2}
 	err := s.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if err := sameClient(ctx, tx, t); err != nil {
+			return err
+		}
 		saved, err := saveAccount(ctx, tx, t, auth, result, g.identity.Subject)
 		if err != nil {
 			return err
@@ -454,6 +457,21 @@ func commitConnect(ctx context.Context, d deps, s *vault.Store, t connectTarget,
 		return nil
 	})
 	return result, err
+}
+
+// sameClient refuses a grant made with an OAuth client that was replaced while the browser step ran:
+// its refresh token would only refresh against the old client.
+func sameClient(ctx context.Context, tx *vault.Tx, t connectTarget) error {
+	client, err := tx.GetOAuthClient(ctx, t.provider.IdentityRoot)
+	if err == nil && client.ClientID == t.client.ID && client.ClientSecret == t.client.Secret {
+		return nil
+	}
+	if err != nil && !errors.Is(err, vault.ErrNotFound) {
+		return err
+	}
+	return &Error{Code: "client-changed", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
+		"the %s OAuth client changed while connecting, so this grant was not stored; run `addition connect %s --as %s` again",
+		t.provider.IdentityRoot, t.provider.ID, t.alias)}
 }
 
 func commitError(err error) error {

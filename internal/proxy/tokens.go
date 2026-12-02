@@ -128,7 +128,12 @@ func (m *TokenManager) now() time.Time {
 	return time.Now()
 }
 
+// expiring reports whether c must be refreshed before use: it is about to expire, or it holds no access
+// token at all, as a credential that arrived from an export or a sync with only its refresh token does.
 func (m *TokenManager) expiring(c vault.Credential) bool {
+	if c.AccessToken == "" {
+		return true
+	}
 	return !c.ExpiresAt.IsZero() && !m.now().Add(AccessTokenSkew).Before(c.ExpiresAt)
 }
 

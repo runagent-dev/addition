@@ -93,6 +93,10 @@ a terminal. It is never a flag value, and it is checked with one request to the 
 Headless or over SSH: `addition connect gmail --as work --no-browser`, then finish with
 `addition connect --complete '<url the browser landed on>'`. Run `addition <command> --help` for details.
 
+Another machine, or a reinstall: `addition vault export -o vault.addb` seals the OAuth clients, accounts and
+tokens (a ClickUp or GitHub token shown only once included) into one file under a passphrase shown once on your
+terminal; `addition vault import vault.addb` loads it there. Both need you at a terminal, never an agent.
+
 ### Coming
 
 These friendly commands are planned and do not exist yet; `addition call` reaches the same APIs today.

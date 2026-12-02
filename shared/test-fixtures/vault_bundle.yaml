@@ -1,0 +1,16 @@
+# Vault export bundle fixture (docs/sync-plan.md §4).
+# A bundle is one JSON header line, a newline, and one AES-256-GCM payload in the vault's wire format
+# (base64(iv[12] || tag[16] || ciphertext)), keyed by Argon2id (profile argon2id-v1: 3 passes, 64 MiB,
+# 4 lanes, 32-byte key) over the passphrase and the header's salt. The header line, byte for byte, is the AAD.
+#
+# This vector uses a fixed salt and IV so it is reproducible; real bundles always use random ones.
+# Every value below is made up.
+
+passphrase: "fixture-PASSPHRASE-for-bundle-v1"
+created_at: "2026-12-02T10:00:00Z"
+salt: "AQIDBAUGBwgJCgsMDQ4PEA=="
+iv: "oKGio6Slpqeoqaqr"
+payload: '{"clients":[{"provider":"google","client_id":"fixture.apps.googleusercontent.com","client_secret":"GOCSPX-fixture-secret"}],"accounts":[{"provider":"gmail","alias":"work","identity":"fixture@example.com","subject":"1001","scopes":["openid"],"status":"active","credential":{"kind":"oauth2","access_token":"ya29.fixture-access","refresh_token":"1//fixture-refresh","token_type":"Bearer","expires_at":"2026-12-02T11:00:00Z"}}],"defaults":{"gmail":"work"}}'
+bundle: |
+  {"format":"addition-vault-bundle","version":1,"kdf":"argon2id-v1","salt":"AQIDBAUGBwgJCgsMDQ4PEA==","created_at":"2026-12-02T10:00:00Z","counts":{"clients":1,"accounts":1}}
+  oKGio6SlpqeoqaqrxQdkB6WFoFaCjJleFIRRMnV/7eDeBdNPmu1cKMBAlNUAj4UWT1j8BwgKHHly5k431R4+x11EoyaWPOYF3i48ILR312f4I9wU6S0u4UJE2/ywVSctGuIKI/I4GuN4NrjkiZmknRtQKzSbwPF2rcKudw4uIodpMhiCjDGs+iu3WyeTjFRAGJ0aUai3O287Q1bFRa4fdJBkDhlSy40mx/cRxYKsw5Oy0n6218tLSgtmOc37EAGrlVpj7pBhgmTUmBUmP55jgg+7xKCe0YJ+IgUQQy1utGzucT3BGK6l9QJ+pDZkt0K2VvGN5FD4vBM3ZXq2hbV4mCGN9xAHwWC4GJfdaYuZWqw0/winzFHXqyKuXhb2nUBBkyIlYKfwURxq1DryLR318hYJW0dFvLHyhG1+4C6lO99xfQ5ZoRW6BBMNkskgV58j5MHCVZ6HLSZQ32cp9eUMgt4xAvTj9MNVVhDsDg1BGcMp0RBjv9JzctyPZPUJGKFgn9EaPPAtqs7QOBgAFDJWkuxhNIEzv0pOoEkmVO3Annm2Tgx+hoUwVX1bidvxbZZzfYFAA43gWL2ts9xM4Gbq9Ul9nbIsXxS/629VabTi4AY3EreA1dwts/AgqbQJAv16

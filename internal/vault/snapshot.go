@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 // Snapshot is the vault data a report needs, read in one transaction so it never mixes two states.
@@ -11,6 +12,8 @@ type Snapshot struct {
 	Clients     []OAuthClient
 	Accounts    []Account
 	Credentials map[int64]Credential
+	// Defaults maps a provider to its default alias.
+	Defaults map[string]string
 }
 
 // afterSnapshotClients lets tests commit a change between the reads of a Snapshot.
@@ -31,7 +34,7 @@ func (s *Store) Snapshot(ctx context.Context) (Snapshot, error) {
 	reader := s.ops
 	reader.q = conn
 
-	snap := Snapshot{Credentials: map[int64]Credential{}}
+	snap := Snapshot{Credentials: map[int64]Credential{}, Defaults: map[string]string{}}
 	if snap.Clients, err = reader.ListOAuthClients(ctx); err != nil {
 		return Snapshot{}, err
 	}
@@ -49,10 +52,30 @@ func (s *Store) Snapshot(ctx context.Context) (Snapshot, error) {
 		}
 		snap.Credentials[acct.ID] = cred
 	}
+	if snap.Defaults, err = readDefaults(ctx, conn); err != nil {
+		return Snapshot{}, err
+	}
 	source, err := getMeta(ctx, conn, metaKeySource)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	snap.KeySource = KeySource(source)
 	return snap, nil
+}
+
+func readDefaults(ctx context.Context, q querier) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT key, value FROM meta WHERE key LIKE ?`, defaultAccountKey("")+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key, alias string
+		if err := rows.Scan(&key, &alias); err != nil {
+			return nil, err
+		}
+		out[strings.TrimPrefix(key, defaultAccountKey(""))] = alias
+	}
+	return out, rows.Err()
 }

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 )
 
 const (
@@ -62,12 +63,17 @@ func Decrypt(key Key, blob string) ([]byte, error) { return DecryptWithAAD(key, 
 
 // EncryptWithAAD seals plaintext so that it opens only with the same aad; the wire format is unchanged.
 func EncryptWithAAD(key Key, plaintext, aad []byte) (string, error) {
+	return EncryptWithAADFrom(rand.Reader, key, plaintext, aad)
+}
+
+// EncryptWithAADFrom is EncryptWithAAD drawing its IV from random; only fixtures pass anything but crypto/rand.
+func EncryptWithAADFrom(random io.Reader, key Key, plaintext, aad []byte) (string, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
 		return "", err
 	}
 	iv := make([]byte, ivBytes)
-	if _, err := rand.Read(iv); err != nil {
+	if _, err := io.ReadFull(random, iv); err != nil {
 		return "", fmt.Errorf("generate iv: %w", err)
 	}
 	sealed := gcm.Seal(nil, iv, plaintext, aad)

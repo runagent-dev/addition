@@ -113,7 +113,7 @@ addition vault import vault.addb                  # on the other machine, at a t
   cannot be refreshed: GitHub OAuth's, or any credential stored without a refresh token), account defaults. `--only` picks accounts (and the clients they need);
   `--clients-only` takes OAuth clients and nothing else. **Never** included: `pending_auth`, `audit_log`, the call
   log, device settings, sync keys, the master key.
-- **Passphrase:** by default addition generates one (128 bits, base32 in groups, e.g. `7KQ2-MX4P-…`) and shows it
+- **Passphrase:** by default addition generates one (160 bits, base32 in eight groups of four, e.g. `7KQ2-MX4P-…`) and shows it
   once on the terminal (`/dev/tty`, the console on Windows). `--passphrase` prompts for your own instead, asked twice;
   it must pass a strength estimate of at least 80 bits, which refuses repeats, sequences and common phrases. Never
   taken from argv, env or a file.
