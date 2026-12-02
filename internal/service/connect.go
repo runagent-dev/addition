@@ -96,7 +96,7 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, err
 	}
 	defer st.Close()
-	s.syncBeforeRead(ctx, c, st, false)
+	s.pullBeforeConnect(ctx, c, st, provider.ID, f.Alias)
 	target, err := loadTarget(ctx, st, provider, f.Alias)
 	if err != nil {
 		return ConnectOutcome{}, err
@@ -347,6 +347,7 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 	if err != nil {
 		return nil, err
 	}
+	s.pullBeforeConnect(ctx, c, st, provider.ID, pending.Alias)
 	t, err := loadTarget(ctx, st, provider, pending.Alias)
 	if err != nil {
 		return nil, err
@@ -607,4 +608,11 @@ func identityEcho() *Error {
 func noRefreshToken(app, alias string) *Error {
 	return &Error{Code: "no-refresh-token", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
 		"the provider granted no refresh token, so the refresh token of %s:%s stays where it is; revoke the app's access at the provider and run the command again to get a fresh grant", app, alias)}
+}
+
+// pullBeforeConnect brings the alias's state up to date before a connect decides between a new account and
+// a reconnect: an alias this device does not know always pulls, since another device may have made it.
+func (s *Service) pullBeforeConnect(ctx context.Context, c *catalog.Catalog, st *vault.Store, app, alias string) {
+	_, err := st.GetAccount(ctx, app, alias)
+	s.syncBeforeRead(ctx, c, st, errors.Is(err, vault.ErrNotFound))
 }

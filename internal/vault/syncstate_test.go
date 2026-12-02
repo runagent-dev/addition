@@ -253,7 +253,7 @@ func TestPickingAClientSettlesItEverywhere(t *testing.T) {
 	}
 }
 
-func TestAHomeMoveDropsTheOldHomesParkedTokenAndHistoryKeepsEveryHome(t *testing.T) {
+func TestAHomeMoveSupersedesTheOldHomesParkedTokenAndHistoryKeepsEveryHome(t *testing.T) {
 	ctx := context.Background()
 	home, fh := newStore(t)
 	other, _ := newStore(t)
@@ -271,8 +271,11 @@ func TestAHomeMoveDropsTheOldHomesParkedTokenAndHistoryKeepsEveryHome(t *testing
 	if err := rawDB(t, fh.home).QueryRow(`SELECT count(*) FROM home_refresh_tokens`).Scan(&parked); err != nil {
 		t.Fatal(err)
 	}
-	if parked != 0 {
-		t.Errorf("the old home still parks %d refresh tokens after the home moved", parked)
+	if parked != 1 {
+		t.Errorf("the old home parks %d refresh tokens after the home moved, want its own kept, superseded", parked)
+	}
+	if got, _ := home.GetCredential(ctx, slack.ID); got.RefreshToken != "" {
+		t.Error("the old home still uses its refresh token after the home moved")
 	}
 	homeDevice, _ := home.Device(ctx)
 	otherDevice, _ := other.Device(ctx)
@@ -286,5 +289,30 @@ func TestAHomeMoveDropsTheOldHomesParkedTokenAndHistoryKeepsEveryHome(t *testing
 	}
 	if !slices.Contains(homes, homeDevice.ID) || !slices.Contains(homes, otherDevice.ID) {
 		t.Errorf("history homes = %v, want both devices", homes)
+	}
+}
+
+func TestAVoidedHomeMoveGivesTheOldHomeItsTokenBack(t *testing.T) {
+	ctx := context.Background()
+	home, _ := newStore(t)
+	other, _ := newStore(t)
+	slack, _ := home.CreateAccount(ctx, vault.Account{Provider: "slack", Alias: "team"})
+	_ = home.PutCredential(ctx, slack.ID, vault.Credential{AccessToken: "xoxp-a", RefreshToken: "xoxe-1-old-home"})
+	_ = other.MergeOps(ctx, opsOf(t, home), rotation)
+	acct, _ := other.GetAccount(ctx, "slack", "team")
+	_ = other.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: "xoxp-b", RefreshToken: "xoxe-1-new-home"})
+	_ = home.MergeOps(ctx, opsOf(t, other), rotation)
+	otherDevice, _ := other.Device(ctx)
+	err := home.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if _, err := tx.DropOps(ctx, otherDevice.ID, func(int64) bool { return true }); err != nil {
+			return err
+		}
+		return tx.Rebuild(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := home.GetCredential(ctx, slack.ID); got.RefreshToken != "xoxe-1-old-home" || got.RefreshHome != "" {
+		t.Errorf("after the move was voided, the old home's credential = %+v", got)
 	}
 }

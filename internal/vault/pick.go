@@ -169,3 +169,43 @@ func (o ops) claimsOf(ctx context.Context, kind, provider, alias string) ([]Conf
 	}
 	return out, nil
 }
+
+// ClientHistoryEntry is one OAuth client the group ever held for a root: its client id, never its secret.
+type ClientHistoryEntry struct {
+	Root     string `json:"root"`
+	ClientID string `json:"client_id"`
+	// Records are the client records that set it, one per add.
+	Records []string `json:"records"`
+	Current bool     `json:"current"`
+}
+
+// ClientHistory lists every OAuth client the op log ever set, the current one of each root marked.
+func (o ops) ClientHistory(ctx context.Context) ([]ClientHistoryEntry, error) {
+	all, err := o.loadOps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	current, err := o.ListOAuthClients(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []ClientHistoryEntry
+	for _, op := range all {
+		if op.Body.Kind != OpClient {
+			continue
+		}
+		var f ClientFields
+		if json.Unmarshal(op.Body.Fields, &f) != nil {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(e ClientHistoryEntry) bool { return e.Root == f.Root && e.ClientID == f.ClientID }); i >= 0 {
+			if !slices.Contains(out[i].Records, op.Body.Record) {
+				out[i].Records = append(out[i].Records, op.Body.Record)
+			}
+			continue
+		}
+		isCurrent := slices.ContainsFunc(current, func(c OAuthClient) bool { return c.Provider == f.Root && c.ClientID == f.ClientID })
+		out = append(out, ClientHistoryEntry{Root: f.Root, ClientID: f.ClientID, Records: []string{op.Body.Record}, Current: isCurrent})
+	}
+	return out, nil
+}

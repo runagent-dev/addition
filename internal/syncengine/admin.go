@@ -195,9 +195,15 @@ func (e *Engine) Take(ctx context.Context, rk syncrypto.RecoveryKey) error {
 	if !recoveryMatches(res.Head(), rk) {
 		return ErrWrongRecoveryKey
 	}
-	if err := e.take(ctx, cfg, rk); err != nil {
+	id, err := e.identity(ctx)
+	if err != nil {
 		return err
 	}
+	if head := res.Head(); head.Primary != id.device.ID || len(head.Members) > 1 || res.Halt != nil {
+		if err := e.take(ctx, cfg, rk); err != nil {
+			return err
+		}
+	} // else an interrupted take already made this device the only member: publish and sync
 	_, err = e.Sync(ctx)
 	return err
 }
@@ -266,32 +272,37 @@ func (e *Engine) take(ctx context.Context, cfg Config, rk syncrypto.RecoveryKey)
 // Recover joins a blank vault to the group with the recovery key alone, when no device is left: it reads
 // the chain and every op it can open with the recovery key, then takes the group over.
 func (e *Engine) Recover(ctx context.Context, rk syncrypto.RecoveryKey, group, location string) error {
-	if _, found, err := LoadConfig(ctx, e.store); err != nil || found {
-		if err == nil {
-			err = ErrConfigured
-		}
-		return err
-	}
-	changes, _, err := e.readChanges(ctx, group)
+	cfg, found, err := loadRawConfig(ctx, e.store)
 	if err != nil {
 		return err
 	}
-	res, err := membership.Resolve(group, changes, "")
-	if err != nil {
-		return ErrNoChain
+	if found && !(cfg.Recovering && cfg.Group == group) {
+		return ErrConfigured
 	}
-	if !recoveryMatches(res.Head(), rk) {
-		return ErrWrongRecoveryKey
-	}
-	cfg := Config{Group: group, Location: location}
-	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
+	e.recovering = true
+	defer func() { e.recovering = false }()
+	if !found {
+		changes, _, err := e.readChanges(ctx, group)
+		if err != nil {
 			return err
 		}
-		return saveChain(ctx, tx, res.Valid(), res.Head().Head)
-	})
-	if err != nil {
-		return err
+		res, err := membership.Resolve(group, changes, "")
+		if err != nil {
+			return ErrNoChain
+		}
+		if !recoveryMatches(res.Head(), rk) {
+			return ErrWrongRecoveryKey
+		}
+		cfg = Config{Group: group, Location: location, Recovering: true}
+		err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+			if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
+				return err
+			}
+			return saveChain(ctx, tx, res.Valid(), res.Head().Head)
+		})
+		if err != nil {
+			return err
+		}
 	}
 	_, err = e.pull(ctx, cfg, func(res membership.Resolution) map[int64]syncrypto.GroupKey {
 		keys, _ := res.GroupKeys(membership.RecoveryID, rk.Exchange())
@@ -300,9 +311,31 @@ func (e *Engine) Recover(ctx context.Context, rk syncrypto.RecoveryKey, group, l
 	if err != nil {
 		return err
 	}
-	if err := e.take(ctx, cfg, rk); err != nil {
+	res, err := e.resolution(ctx, cfg)
+	if err != nil {
 		return err
 	}
-	_, err = e.Sync(ctx)
-	return err
+	id, err := e.identity(ctx)
+	if err != nil {
+		return err
+	}
+	if res.Head().Primary != id.device.ID { // a resumed recovery already holds its takeover
+		if !recoveryMatches(res.Head(), rk) {
+			return ErrWrongRecoveryKey
+		}
+		if err := e.take(ctx, cfg, rk); err != nil {
+			return err
+		}
+	}
+	if _, err := e.Sync(ctx); err != nil {
+		return err
+	}
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var c Config
+		if _, err := getJSON(ctx, tx, keyConfig, &c); err != nil {
+			return err
+		}
+		c.Recovering = false
+		return putJSON(ctx, tx, keyConfig, c)
+	})
 }

@@ -57,6 +57,7 @@ type adversary struct {
 	hideAll  bool
 	lostAcks int
 	reverse  bool
+	failPuts bool
 }
 
 func (a *adversary) List(ctx context.Context, group, cursor string) ([]string, string, error) {
@@ -84,6 +85,12 @@ func (a *adversary) Get(ctx context.Context, group, name string) ([]byte, error)
 }
 
 func (a *adversary) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	a.mu.Lock()
+	fail := a.failPuts
+	a.mu.Unlock()
+	if fail {
+		return "", errors.New("the mailbox refused the write")
+	}
 	name, err := a.Mailbox.Put(ctx, group, blob)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -360,4 +367,36 @@ func (n *node) confirm(device string) error {
 		return err
 	}
 	return n.eng.Confirm(context.Background(), device, p.Enroll)
+}
+
+// twin opens a second handle on n's vault, as another addition process on the same machine, with its own
+// view of the mailbox.
+func (n *node) twin() *node {
+	n.w.t.Helper()
+	env := vault.Env{LookupEnv: func(k string) (string, bool) {
+		if k == "ADDITION_HOME" {
+			return n.home, true
+		}
+		return "", false
+	}, GOOS: "linux", Now: n.w.clock.Now}
+	store, err := vault.Open(context.Background(), env)
+	if err != nil {
+		n.w.t.Fatal(err)
+	}
+	n.w.t.Cleanup(func() { _ = store.Close() })
+	folder, _ := mailbox.OpenFolder(n.w.folder)
+	box := &adversary{Mailbox: folder, hidden: map[string]bool{}}
+	return &node{w: n.w, name: n.name + "'", home: n.home, store: store, box: box,
+		eng: New(Options{Store: store, Mailbox: box, Rotates: rotation, Now: n.w.clock.Now, Random: rand.Reader})}
+}
+
+// changeNamed is the mailbox name of the first membership change of kind.
+func (w *world) changeNamed(kind membership.Kind) string {
+	for name, data := range w.blobs() {
+		if c, err := parseChangeBlob(data); err == nil && c.Kind == kind {
+			return name[len(name)-64:]
+		}
+	}
+	w.t.Fatalf("no %s change in the mailbox", kind)
+	return ""
 }

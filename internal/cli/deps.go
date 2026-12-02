@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/internal/vault"
 	"github.com/runagent-dev/addition/shared"
@@ -47,6 +48,9 @@ type deps struct {
 	loopbackProviders bool
 	// syncWait bounds how long `sync join` and `sync approve` wait for the other device; nil is the default.
 	syncWait *time.Duration
+	// syncTimeout, syncCommandTimeout and openMailbox are for tests: shorter deadlines and a mailbox that stalls.
+	syncTimeout, syncCommandTimeout time.Duration
+	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
 }
 
 func productionDeps() deps {
@@ -87,6 +91,7 @@ func (d deps) serviceDeps() service.Deps {
 		BeforeCallLog:        d.beforeCallLog, Caller: d.observeCaller,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
+		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox,
 	}
 }
 

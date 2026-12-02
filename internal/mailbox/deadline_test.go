@@ -37,3 +37,18 @@ func TestAStalledFolderNeverHoldsACommandPastItsDeadline(t *testing.T) {
 		}
 	}
 }
+
+func (s stalled) statRoot() error { s.hang(); return nil }
+
+func TestOpeningAStalledFolderRespectsTheDeadline(t *testing.T) {
+	s := stalled{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	defer close(s.release)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := openFolder(ctx, t.TempDir(), s); done <- err }()
+	<-s.entered
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("opening a stalled folder: %v", err)
+	}
+}

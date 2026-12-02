@@ -97,3 +97,24 @@ func TestFolderNamesGroupsOnlyByTheirIds(t *testing.T) {
 		t.Errorf("groups mix: %v", got)
 	}
 }
+
+func TestAGroupDirSymlinkedOutsideTheFolderIsRefused(t *testing.T) {
+	ctx := context.Background()
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, group)); err != nil {
+		t.Skip("no symlinks here")
+	}
+	box, _ := mailbox.OpenFolder(dir)
+	if _, err := box.Put(ctx, group, []byte("escape")); err == nil {
+		t.Error("a blob was written through a symlink out of the folder")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Errorf("the folder wrote %d files outside itself", len(entries))
+	}
+	if err := os.WriteFile(filepath.Join(outside, mailbox.Name([]byte("planted"))), []byte("planted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if names, _, _ := box.List(ctx, group, ""); len(names) != 0 {
+		t.Errorf("the folder listed %d blobs outside itself", len(names))
+	}
+}

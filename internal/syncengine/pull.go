@@ -196,7 +196,11 @@ type verdict int
 const (
 	accept verdict = iota
 	wait
+	// refuse is final: the blob is bad in itself and is never judged again.
 	refuse
+	// hold refuses for now on what the chain says (a fork, a cutoff, a voided branch); the blob stays
+	// unseen, so a later change of the chain can take it.
+	hold
 )
 
 // applyIncoming verifies each op and applies those that fit, in every device's own chain order.
@@ -218,7 +222,7 @@ func (e *Engine) applyIncoming(ctx context.Context, cfg Config, res membership.R
 			}
 			continue
 		}
-		if err := e.observe(ctx, append([]SignedHeader{in.blob.Header}, in.blob.Gossip...), signers); err != nil {
+		if err := e.observe(ctx, res.Head(), append([]SignedHeader{in.blob.Header}, in.blob.Gossip...), signers); err != nil {
 			return report, err
 		}
 		byDevice[h.Device] = append(byDevice[h.Device], in)
@@ -260,6 +264,9 @@ func (e *Engine) applyIncoming(ctx context.Context, cfg Config, res membership.R
 					if err := e.store.MarkBlobSeen(ctx, in.name); err != nil {
 						return report, err
 					}
+				case hold:
+					report.Refused++
+					done[in.name] = true
 				}
 			}
 		}
@@ -277,39 +284,13 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 	valid map[string]bool, pinned pinnedChain, in incomingOp) (verdict, error) {
 	h := in.blob.Header.Header
 	head := res.Head()
-	_, found, err := e.store.SyncHeaderAt(ctx, h.Device, h.Seq)
-	if err != nil {
-		return wait, err
-	}
-	if found {
-		return refuse, nil // the same op again, or another one at its seq: observe has kept the proof
-	}
-	if blocked, err := e.blocked(ctx, head, h.Device, h.Seq); err != nil || blocked {
-		return refuse, err
-	}
-	if cut, removed := head.Removal(h.Device); removed {
-		if h.Seq > cut.Seq {
-			return refuse, nil
-		}
-		if v := pinned.judge(h.Seq, h.Hash()); v != accept {
-			return v, nil
-		}
-	}
-	if h.Seq > 1 {
-		prev, found, err := e.store.SyncHeaderAt(ctx, h.Device, h.Seq-1)
-		if err != nil || !found {
-			return wait, err
-		}
-		if prev.Hash != h.Prev {
-			return refuse, nil
-		}
-	} else if h.Prev != "" {
-		return refuse, nil
+	if v, err := e.fits(ctx, e.store, res, pinned, h); err != nil || v != accept {
+		return v, err
 	}
 	st, onLine := res.At(h.MHash)
 	if !onLine {
 		if valid[h.MHash] {
-			return refuse, nil // sealed under a membership a takeover voided
+			return hold, nil // sealed under a membership a takeover voided
 		}
 		return wait, nil
 	}
@@ -329,7 +310,23 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 		return refuse, nil
 	}
 	op := vault.Op{Author: h.Device, Seq: h.Seq, Body: body}
+	if e.beforeMerge != nil {
+		e.beforeMerge()
+	}
 	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		c, err := loadChain(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if c.head != head.Head {
+			return errStale // another process moved the chain: judge again with it
+		}
+		if v, err := e.fits(ctx, tx, res, pinned, h); err != nil || v != accept {
+			if err == nil {
+				err = errStale
+			}
+			return err
+		}
 		if err := tx.MergeOps(ctx, []vault.Op{op}, e.rotates); err != nil {
 			return err
 		}
@@ -341,11 +338,68 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 		}
 		return e.noteHeard(ctx, tx, h.Device, body.HLC)
 	})
+	if errors.Is(err, errStale) {
+		return wait, nil
+	}
 	if errors.Is(err, vault.ErrInvalidOp) {
 		return refuse, e.noteRefused(ctx, h)
 	}
 	if err != nil {
 		return wait, err
+	}
+	return accept, nil
+}
+
+var errStale = errors.New("the vault changed under this judgement")
+
+// headerReader is what judging an op reads: the store, or the transaction that merges it.
+type headerReader interface {
+	valueStore
+	SyncHeaderAt(ctx context.Context, device string, seq int64) (vault.SyncHeader, bool, error)
+}
+
+// fits checks h against what this device holds: its seq is free, no proof blocks it, a cutoff allows it
+// and it follows the device's previous op. A merge runs it again under the writer lock.
+func (e *Engine) fits(ctx context.Context, r headerReader, res membership.Resolution, pinned pinnedChain, h CoreHeader) (verdict, error) {
+	head := res.Head()
+	accepted, found, err := r.SyncHeaderAt(ctx, h.Device, h.Seq)
+	if err != nil {
+		return wait, err
+	}
+	if found {
+		if accepted.Hash == h.Hash() {
+			return refuse, nil // the same op again
+		}
+		return hold, nil // a twin: observe has kept the proof, and a cutoff may yet pin it
+	}
+	var proofs []Proof
+	if _, err := getJSON(ctx, r, keyProofs, &proofs); err != nil {
+		return wait, err
+	}
+	if from := divergenceIn(proofs, head, h.Device); from > 0 && h.Seq >= from {
+		return hold, nil
+	}
+	if cut, removed := head.Removal(h.Device); removed {
+		if h.Seq > cut.Seq {
+			return hold, nil
+		}
+		if v := pinned.judge(h.Seq, h.Hash()); v != accept {
+			if v == refuse {
+				v = hold
+			}
+			return v, nil
+		}
+	}
+	if h.Seq > 1 {
+		prev, found, err := r.SyncHeaderAt(ctx, h.Device, h.Seq-1)
+		if err != nil || !found {
+			return wait, err
+		}
+		if prev.Hash != h.Prev {
+			return hold, nil
+		}
+	} else if h.Prev != "" {
+		return refuse, nil
 	}
 	return accept, nil
 }

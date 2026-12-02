@@ -134,6 +134,9 @@ func (o ops) rebuild(ctx context.Context) error {
 		r.Apply(op)
 	}
 	r.init()
+	if err := o.rebindConnections(ctx, all); err != nil {
+		return err
+	}
 	for _, table := range []string{"sync_groups", "sync_record_groups"} {
 		if _, err := o.q.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 			return err
@@ -143,6 +146,20 @@ func (o ops) rebuild(ctx context.Context) error {
 		return err
 	}
 	return o.materialize(ctx, r.State(), scope{all: true})
+}
+
+// rebindConnections derives which account each connection id belongs to from the ops in the log alone, so
+// an op dropped from the log no longer holds a connection id against the op that replaces it.
+func (o ops) rebindConnections(ctx context.Context, all []Op) error {
+	if _, err := o.q.ExecContext(ctx, `DELETE FROM sync_connection_owners`); err != nil {
+		return err
+	}
+	for _, op := range all {
+		if err := o.bindConnection(ctx, op); err != nil && !errors.Is(err, ErrInvalidOp) {
+			return err
+		}
+	}
+	return nil
 }
 
 // scope is the part of the tables a materialization may change: all of it, or what a set of groups covers.
@@ -297,7 +314,7 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, w Accou
 		next.RefreshToken, next.RefreshPortable = f.RefreshToken, true
 	case !home[f.RefreshHome]:
 		next.RefreshHome = f.RefreshHome
-		if err := o.dropParkedFor(ctx, w.RecordID); err != nil {
+		if err := o.supersedeParkedFor(ctx, w.RecordID); err != nil {
 			return err
 		}
 	default:

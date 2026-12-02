@@ -31,7 +31,7 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 	}
 	defer st.Close()
 	if c, err := s.loadCatalog(); err == nil {
-		s.syncBeforeRead(ctx, c, st, false)
+		s.pullBeforeConnect(ctx, c, st, provider.ID, f.Alias)
 	}
 	if conflict, err := st.AliasInConflict(ctx, provider.ID, f.Alias); err != nil {
 		return nil, vaultError(err)

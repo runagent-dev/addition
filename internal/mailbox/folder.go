@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 )
@@ -20,8 +21,10 @@ type Folder struct {
 	fs   folderFS
 }
 
-// folderFS is the file system a folder mailbox runs on; a call may stall, as on a share that stopped answering.
+// folderFS is the file system a folder mailbox runs on, by paths relative to the folder; a call may stall,
+// as on a share that stopped answering.
 type folderFS interface {
+	statRoot() error
 	readDir(dir string) ([]os.DirEntry, error)
 	readFile(path string) ([]byte, error)
 	write(dir, name string, data []byte) error
@@ -31,15 +34,25 @@ type folderFS interface {
 var ErrNoFolder = errors.New("the mailbox folder does not exist or is not a directory")
 
 // OpenFolder opens the mailbox at path, which must already exist: a folder is shared before sync starts.
-func OpenFolder(path string) (*Folder, error) {
+func OpenFolder(path string) (*Folder, error) { return OpenFolderContext(context.Background(), path) }
+
+// OpenFolderContext is OpenFolder bounded by ctx, so a folder on a share that stopped answering cannot hold it.
+func OpenFolderContext(ctx context.Context, path string) (*Folder, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, ErrNoFolder
 	}
-	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+	return openFolder(ctx, abs, osFS{root: abs})
+}
+
+func openFolder(ctx context.Context, abs string, fsys folderFS) (*Folder, error) {
+	if _, err := within(ctx, func() (struct{}, error) { return struct{}{}, fsys.statRoot() }); err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
 		return nil, ErrNoFolder
 	}
-	return &Folder{root: abs, fs: osFS{}}, nil
+	return &Folder{root: abs, fs: fsys}, nil
 }
 
 func (f *Folder) Root() string { return f.root }
@@ -48,7 +61,7 @@ func (f *Folder) groupDir(group string) (string, error) {
 	if !ValidName(group) {
 		return "", ErrBadName
 	}
-	return filepath.Join(f.root, group), nil
+	return group, nil
 }
 
 // within runs a file system call so that ctx's deadline bounds the wait, even when the call itself hangs.
@@ -86,7 +99,7 @@ func (f *Folder) Put(ctx context.Context, group string, blob []byte) (string, er
 	}
 	name := Name(blob)
 	return within(ctx, func() (string, error) {
-		if existing, err := f.fs.readFile(filepath.Join(dir, name)); err == nil && Name(existing) == name {
+		if existing, err := f.fs.readFile(path.Join(dir, name)); err == nil && Name(existing) == name {
 			return name, nil
 		}
 		if err := f.fs.write(dir, name, blob); err != nil {
@@ -130,7 +143,7 @@ func (f *Folder) Get(ctx context.Context, group, name string) ([]byte, error) {
 	if !ValidName(name) {
 		return nil, ErrBadName
 	}
-	data, err := within(ctx, func() ([]byte, error) { return f.fs.readFile(filepath.Join(dir, name)) })
+	data, err := within(ctx, func() ([]byte, error) { return f.fs.readFile(path.Join(dir, name)) })
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -146,13 +159,41 @@ func (f *Folder) Get(ctx context.Context, group, name string) ([]byte, error) {
 	return data, nil
 }
 
-// osFS is the real file system.
-type osFS struct{}
+// osFS is the real file system under the folder, reached through os.Root: no path, symlink included,
+// leads out of the folder.
+type osFS struct{ root string }
 
-func (osFS) readDir(dir string) ([]os.DirEntry, error) { return os.ReadDir(dir) }
+func (o osFS) statRoot() error {
+	info, err := os.Stat(o.root)
+	if err == nil && !info.IsDir() {
+		err = ErrNoFolder
+	}
+	return err
+}
 
-func (osFS) readFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+func (o osFS) open() (*os.Root, error) { return os.OpenRoot(o.root) }
+
+func (o osFS) readDir(dir string) ([]os.DirEntry, error) {
+	r, err := o.open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	d, err := r.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return d.ReadDir(-1)
+}
+
+func (o osFS) readFile(name string) ([]byte, error) {
+	r, err := o.open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	file, err := r.Open(name)
 	if err != nil {
 		return nil, err
 	}
@@ -160,27 +201,36 @@ func (osFS) readFile(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(file, MaxBlob+1))
 }
 
-func (osFS) write(dir, name string, data []byte) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+// write writes data to a temporary file, syncs it, and renames it into place, all inside the folder.
+func (o osFS) write(dir, name string, data []byte) error {
+	r, err := o.open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	var suffix [8]byte
 	_, _ = rand.Read(suffix[:])
-	tmp := filepath.Join(dir, ".tmp-"+hex.EncodeToString(suffix[:]))
-	if err := writeSynced(tmp, data); err != nil {
-		_ = os.Remove(tmp)
+	tmp := path.Join(dir, ".tmp-"+hex.EncodeToString(suffix[:]))
+	if err := writeSynced(r, tmp, data); err != nil {
+		_ = r.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		_ = os.Remove(tmp)
+	if err := r.Rename(tmp, path.Join(dir, name)); err != nil {
+		_ = r.Remove(tmp)
 		return err
 	}
-	syncDir(dir)
+	if d, err := r.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return nil
 }
 
-func writeSynced(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func writeSynced(r *os.Root, name string, data []byte) error {
+	file, err := r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -193,12 +243,4 @@ func writeSynced(path string, data []byte) error {
 		return err
 	}
 	return file.Close()
-}
-
-// syncDir makes the rename durable where the platform allows it.
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 }

@@ -25,6 +25,8 @@ const (
 	defaultSyncPullInterval = 5 * time.Minute
 	defaultSyncWait         = syncengine.InviteLifetime
 	defaultSyncPoll         = 2 * time.Second
+	// defaultSyncCommandTimeout bounds an explicit sync command's mailbox work.
+	defaultSyncCommandTimeout = 60 * time.Second
 )
 
 // LinePrompter is a prompter that can also read a visible line, for answers that are not secret.
@@ -94,8 +96,14 @@ type syncSession struct {
 
 func (ss *syncSession) Close() { _ = ss.store.Close() }
 
-func (s *Service) newEngine(c *catalog.Catalog, st *vault.Store, location string) (*syncengine.Engine, error) {
-	box, err := mailbox.OpenFolder(location)
+func (s *Service) newEngine(ctx context.Context, c *catalog.Catalog, st *vault.Store, location string) (*syncengine.Engine, error) {
+	open := s.d.OpenMailbox
+	if open == nil {
+		open = func(ctx context.Context, location string) (mailbox.Mailbox, error) {
+			return mailbox.OpenFolderContext(ctx, location)
+		}
+	}
+	box, err := open(ctx, location)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +126,7 @@ func (s *Service) openSync(ctx context.Context) (*syncSession, error) {
 	}
 	var eng *syncengine.Engine
 	if err == nil {
-		eng, err = s.newEngine(c, st, cfg.Location)
+		eng, err = s.newEngine(ctx, c, st, cfg.Location)
 	}
 	if err != nil {
 		_ = st.Close()
@@ -144,13 +152,13 @@ func (s *Service) syncBeforeRead(ctx context.Context, c *catalog.Catalog, st *va
 	if err != nil || !found {
 		return false
 	}
-	eng, err := s.newEngine(c, st, cfg.Location)
+	ctx, cancel := context.WithTimeout(ctx, s.syncTimeout())
+	defer cancel()
+	eng, err := s.newEngine(ctx, c, st, cfg.Location)
 	if err != nil {
 		s.syncFailed.Store(true)
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.syncTimeout())
-	defer cancel()
 	if n, err := eng.Unpushed(ctx); err == nil && n > 0 {
 		if _, err := eng.Push(ctx); err != nil {
 			s.syncFailed.Store(true)
@@ -175,43 +183,65 @@ func (s *Service) SyncNotice(ctx context.Context) (code, message string) {
 	if !s.d.Sync || !s.syncOn.Load() {
 		return "", ""
 	}
-	left := s.pushAfterWrite(ctx)
+	left, pushed := s.pushAfterWrite(ctx)
 	switch {
 	case left > 0:
 		return "sync-pending", fmt.Sprintf("%d changes exist only on this device until a push to the sync mailbox succeeds; run `addition sync` later", left)
+	case !pushed:
+		return "sync-pending", "changes may exist only on this device: the push to the sync mailbox did not finish; run `addition sync` later"
 	case s.syncFailed.Load():
 		return "sync-unavailable", "the sync mailbox could not be reached in time, so this command used the copy on this device"
 	}
 	return "", ""
 }
 
-// pushAfterWrite uploads this device's queued ops, bounded by the sync timeout, and returns how many remain
-// only on this device, counted even when the mailbox cannot be reached.
-func (s *Service) pushAfterWrite(ctx context.Context) int {
+// pushAfterWrite uploads this device's queued ops, bounded by the sync timeout. It returns how many remain
+// only on this device, counted afresh after the push whatever became of it, and whether the push finished.
+func (s *Service) pushAfterWrite(ctx context.Context) (left int, pushed bool) {
 	c, err := s.loadCatalog()
 	if err != nil {
-		return 0
+		return 0, true
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.syncTimeout())
-	defer cancel()
-	st, err := vault.Open(ctx, s.d.Env)
+	base := context.WithoutCancel(ctx)
+	count := func(st *vault.Store) (int, error) {
+		ctx, cancel := context.WithTimeout(base, s.syncTimeout())
+		defer cancel()
+		return syncengine.New(syncengine.Options{Store: st, Rotates: rotationPolicy(c), Now: s.now}).Unpushed(ctx)
+	}
+	openCtx, cancelOpen := context.WithTimeout(base, s.syncTimeout())
+	st, err := vault.Open(openCtx, s.d.Env)
+	cancelOpen()
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer st.Close()
-	cfg, found, err := syncengine.LoadConfig(ctx, st)
+	cfg, found, err := syncengine.LoadConfig(base, st)
 	if err != nil || !found {
-		return 0
+		return 0, true
 	}
-	counter := syncengine.New(syncengine.Options{Store: st, Rotates: rotationPolicy(c), Now: s.now})
-	if n, err := counter.Unpushed(ctx); err != nil || n == 0 {
-		return 0
+	if n, err := count(st); err != nil || n == 0 {
+		return n, err == nil
 	}
-	if eng, err := s.newEngine(c, st, cfg.Location); err == nil {
-		_, _ = eng.Push(ctx)
+	pushCtx, cancelPush := context.WithTimeout(base, s.syncTimeout())
+	eng, err := s.newEngine(pushCtx, c, st, cfg.Location)
+	if err == nil {
+		_, err = eng.Push(pushCtx)
 	}
-	n, _ := counter.Unpushed(ctx)
-	return n
+	cancelPush()
+	n, countErr := count(st)
+	return n, err == nil && countErr == nil
+}
+
+// commandContext bounds an explicit sync command, so a mailbox that stopped answering cannot hold it.
+func (s *Service) commandContext(ctx context.Context, waits bool) (context.Context, context.CancelFunc) {
+	d := s.d.SyncCommandTimeout
+	if d == 0 {
+		d = defaultSyncCommandTimeout
+	}
+	if waits {
+		d += s.syncWait()
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 // SyncInitResult is `sync init`'s output; the recovery kit goes only to the terminal.
@@ -225,10 +255,12 @@ type SyncInitResult struct {
 // SyncInit creates a sync group with this device as its primary, for a person at a terminal: the
 // recovery kit is shown there once, before anything is written.
 func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResult, error) {
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	if err := s.RequireHuman("sync init"); err != nil {
 		return nil, err
 	}
-	location, err := absoluteFolder(location)
+	location, err := absoluteFolder(ctx, location)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +284,7 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 		}
 		return nil, syncError(err)
 	}
-	eng, err := s.newEngine(c, st, location)
+	eng, err := s.newEngine(ctx, c, st, location)
 	if err != nil {
 		return nil, syncError(err)
 	}
@@ -279,7 +311,7 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 	return &SyncInitResult{Group: created.Group, Device: created.Device, Mailbox: location, Pushed: created.Pushed}, nil
 }
 
-func absoluteFolder(location string) (string, error) {
+func absoluteFolder(ctx context.Context, location string) (string, error) {
 	if location == "" {
 		return "", usageError("name the mailbox folder with --mailbox <path>: a folder your machines share")
 	}
@@ -287,7 +319,7 @@ func absoluteFolder(location string) (string, error) {
 	if err != nil {
 		return "", usageError("the mailbox path cannot be resolved")
 	}
-	if _, err := mailbox.OpenFolder(abs); err != nil {
+	if _, err := mailbox.OpenFolderContext(ctx, abs); err != nil {
 		return "", syncError(err)
 	}
 	return abs, nil
@@ -299,6 +331,8 @@ type InviteResult struct {
 }
 
 func (s *Service) SyncInvite(ctx context.Context) (*InviteResult, error) {
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	if err := s.RequireHuman("sync invite"); err != nil {
 		return nil, err
 	}
@@ -352,10 +386,12 @@ const (
 // takes a lost group over with the recovery kit. A machine with no vault gets one first, as `init` makes.
 // It waits for the other side as long as the invite lives, and can be run again to continue.
 func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, error) {
+	ctx, cancel := s.commandContext(ctx, true)
+	defer cancel()
 	if err := s.RequireHuman("sync join"); err != nil {
 		return nil, err
 	}
-	location, err := absoluteFolder(o.Mailbox)
+	location, err := absoluteFolder(ctx, o.Mailbox)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +412,7 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, err
 	}
 	defer st.Close()
-	eng, err := s.newEngine(c, st, location)
+	eng, err := s.newEngine(ctx, c, st, location)
 	if err != nil {
 		return nil, syncError(err)
 	}
@@ -574,6 +610,8 @@ func (s *Service) syncPoll() time.Duration {
 // SyncApprove, on the primary, enrolls a device that asked to join, shows the pairing words, and once
 // the new device accepted and the person confirms, seals the group key to it.
 func (s *Service) SyncApprove(ctx context.Context, device string) (*PairingState, error) {
+	ctx, cancel := s.commandContext(ctx, true)
+	defer cancel()
 	if err := s.RequireHuman("sync approve"); err != nil {
 		return nil, err
 	}
@@ -685,9 +723,12 @@ func short(id string) string { return id[:min(8, len(id))] }
 type ExposureStep struct {
 	Account  string `json:"account,omitempty"`
 	Client   string `json:"client,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
 	Identity string `json:"identity,omitempty"`
 	Stored   bool   `json:"stored"`
 	Step     string `json:"step"`
+	// records are the account or client records the entry stands for.
+	records []string
 }
 
 // RemoveSyncResult is `sync remove`'s output.
@@ -701,6 +742,8 @@ type RemoveSyncResult struct {
 
 // SyncRemove cuts a device off on the primary and lists everything it could have read, with the step for each.
 func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncResult, error) {
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	if err := s.RequireHuman("sync remove"); err != nil {
 		return nil, err
 	}
@@ -717,7 +760,7 @@ func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncRes
 	if err != nil {
 		return nil, syncError(err)
 	}
-	steps, err := exposureList(ctx, ss.catalog, ss.store, id)
+	steps, err := exposureList(ctx, ss.catalog, ss.store, map[string]bool{id: true})
 	if err != nil {
 		return nil, err
 	}
@@ -725,9 +768,9 @@ func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncRes
 		Next: "run `addition sync` on every remaining device before connecting anything new"}, nil
 }
 
-// exposureList is everything the group held, from the credential history and the clients, with the
-// provider's step for each (docs/sync-plan.md §5.4).
-func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, removed string) ([]ExposureStep, error) {
+// exposureList is everything the group held, from the credential history and every OAuth client the op
+// log ever set, with the provider's step for each (docs/sync-plan.md §5.4). removed are the devices cut off.
+func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, removed map[string]bool) ([]ExposureStep, error) {
 	history, err := st.CredentialHistory(ctx)
 	if err != nil {
 		return nil, vaultError(err)
@@ -744,11 +787,15 @@ func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, remo
 	for _, h := range history {
 		ref := h.Provider + ":" + h.Alias
 		acct, stored := current[h.ConnectionID]
-		step := ExposureStep{Account: ref, Identity: h.Identity, Stored: stored}
+		step := ExposureStep{Account: ref, Identity: h.Identity, Stored: stored, records: []string{h.AccountRecordID}}
 		p, _ := c.Provider(h.Provider)
 		cred := snap.Credentials[acct.ID]
+		homedThere := stored && removed[cred.RefreshHome]
+		for _, home := range h.RefreshHomes {
+			homedThere = homedThere || removed[home]
+		}
 		switch {
-		case slices.Contains(h.RefreshHomes, removed) || stored && cred.RefreshHome == removed:
+		case homedThere:
 			step.Step = "its refresh token lived on the removed device: revoke the app's access on the provider's account page, then `addition connect " + h.Provider + " --as " + h.Alias + "`"
 		case h.Kind == vault.KindAPIKey && stored:
 			step.Step = "rotate the token on the provider's token page, then `addition connect " + h.Provider + " --as " + h.Alias + "` with the new one"
@@ -765,15 +812,48 @@ func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, remo
 		}
 		out = append(out, step)
 	}
-	for _, cl := range snap.Clients {
-		out = append(out, ExposureStep{Client: cl.Provider, Stored: true,
-			Step: "rotate the client secret in the provider's console, then `addition client add " + cl.Provider + " --file client_secret.json` on any device; it syncs"})
+	clients, err := st.ClientHistory(ctx)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	for _, cl := range clients {
+		step := ExposureStep{Client: cl.Root, ClientID: cl.ClientID, Stored: cl.Current, records: cl.Records,
+			Step: "rotate the client secret in the provider's console, then `addition client add " + cl.Root + " --file client_secret.json` on any device; it syncs"}
+		if !cl.Current {
+			step.Step = "a replaced client whose secret the group held: rotate its secret in the provider's console, or delete the client there if nothing uses it"
+		}
+		out = append(out, step)
+	}
+	return out, nil
+}
+
+// exposedSteps names the records the exposure rule listed, current, deleted or replaced, with their steps.
+func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, exposed []syncengine.Exposure) ([]ExposureStep, error) {
+	removed := map[string]bool{}
+	records := map[string]bool{}
+	for _, x := range exposed {
+		records[x.Record] = true
+		for _, d := range x.Removed {
+			removed[d] = true
+		}
+	}
+	all, err := exposureList(ctx, c, st, removed)
+	if err != nil {
+		return nil, err
+	}
+	out := []ExposureStep{}
+	for _, step := range all {
+		if slices.ContainsFunc(step.records, func(r string) bool { return records[r] }) {
+			out = append(out, step)
+		}
 	}
 	return out, nil
 }
 
 // SyncPrimary hands the primary role to another device, or, with take, takes it with the recovery key.
 func (s *Service) SyncPrimary(ctx context.Context, device string, take bool) (*syncengine.Status, error) {
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	if err := s.RequireHuman("sync primary"); err != nil {
 		return nil, err
 	}
@@ -814,6 +894,8 @@ func (s *Service) SyncPrimary(ctx context.Context, device string, take bool) (*s
 
 // SyncNow pushes the queue and pulls, now.
 func (s *Service) SyncNow(ctx context.Context) (*syncengine.Report, error) {
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	ss, err := s.openSync(ctx)
 	if err != nil {
 		return nil, err
@@ -829,9 +911,10 @@ func (s *Service) SyncNow(ctx context.Context) (*syncengine.Report, error) {
 // SyncStatusResult is `sync status`: the engine's view, with exposed records and conflicts named.
 type SyncStatusResult struct {
 	syncengine.Status
-	ExposedAccounts []string `json:"exposed_accounts"`
-	Conflicts       int      `json:"conflicts"`
-	Warnings        []string `json:"warnings"`
+	ExposedAccounts []string       `json:"exposed_accounts"`
+	ExposedSteps    []ExposureStep `json:"exposed_steps"`
+	Conflicts       int            `json:"conflicts"`
+	Warnings        []string       `json:"warnings"`
 }
 
 func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
@@ -855,6 +938,9 @@ func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
 				out.ExposedAccounts = append(out.ExposedAccounts, a.Provider+":"+a.Alias)
 			}
 		}
+	}
+	if out.ExposedSteps, err = exposedSteps(ctx, ss.catalog, ss.store, st.Exposed); err != nil {
+		return nil, err
 	}
 	conflicts, err := ss.store.Conflicts(ctx)
 	if err != nil {
@@ -881,8 +967,8 @@ func statusWarnings(st syncengine.Status, out *SyncStatusResult) []string {
 			w = append(w, "device "+short(d.ID)+" has not been heard from for over a week")
 		}
 	}
-	if len(out.ExposedAccounts) > 0 {
-		w = append(w, "some records were written under an epoch a removed device held; rotate them: "+strings.Join(out.ExposedAccounts, ", "))
+	if len(out.ExposedSteps) > 0 {
+		w = append(w, "some records were written under an epoch a removed device held; follow exposed_steps to rotate them")
 	}
 	if out.Conflicts > 0 {
 		w = append(w, "two devices created the same alias or client while apart; see `addition sync conflicts` and choose with `addition sync pick`")

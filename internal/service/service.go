@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/runagent-dev/addition/internal/catalog"
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/syncengine"
 	"github.com/runagent-dev/addition/internal/vault"
 )
@@ -60,6 +61,10 @@ type Deps struct {
 	SyncPullInterval time.Duration
 	SyncWait         *time.Duration
 	SyncPoll         time.Duration
+	// SyncCommandTimeout bounds an explicit sync command's mailbox work; zero means a minute.
+	SyncCommandTimeout time.Duration
+	// OpenMailbox opens the mailbox at a location; nil opens a folder. Tests swap it for a stalled one.
+	OpenMailbox func(ctx context.Context, location string) (mailbox.Mailbox, error)
 
 	// Limits; zero means the default.
 	VerifyTimeout  time.Duration

@@ -51,6 +51,11 @@ type Engine struct {
 	rotates vault.RotationPolicy
 	now     func() time.Time
 	random  io.Reader
+	// beforeMerge and beforeSeal are for tests: they run just before an op is merged and just before this
+	// device's ops are sealed, so a test can change the vault from another process in that window.
+	beforeMerge, beforeSeal func()
+	// recovering lets Recover's own steps use a group whose recovery has not finished.
+	recovering bool
 }
 
 type Options struct {
@@ -79,6 +84,9 @@ type Config struct {
 	LastPull time.Time `json:"last_pull,omitzero"`
 	// Joining is set from a join request until the device is confirmed.
 	Joining *Joining `json:"joining,omitempty"`
+	// Recovering is set while `sync join --recovery` runs: the group counts as configured only once its
+	// history is read and the takeover is published, and running the recovery again resumes it.
+	Recovering bool `json:"recovering,omitempty"`
 }
 
 type Joining struct {
@@ -102,6 +110,11 @@ const (
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
 func LoadConfig(ctx context.Context, store *vault.Store) (Config, bool, error) {
+	c, found, err := loadRawConfig(ctx, store)
+	return c, found && !c.Recovering, err
+}
+
+func loadRawConfig(ctx context.Context, store *vault.Store) (Config, bool, error) {
 	var c Config
 	found, err := getJSON(ctx, store, keyConfig, &c)
 	return c, found, err
@@ -128,7 +141,10 @@ func putJSON(ctx context.Context, s valueStore, key string, v any) error {
 }
 
 func (e *Engine) config(ctx context.Context) (Config, error) {
-	c, found, err := LoadConfig(ctx, e.store)
+	c, found, err := loadRawConfig(ctx, e.store)
+	if c.Recovering && !e.recovering {
+		found = false
+	}
 	if err == nil && !found {
 		err = ErrNotConfigured
 	}

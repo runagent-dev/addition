@@ -17,13 +17,20 @@ type Proof struct {
 	B      SignedHeader `json:"b"`
 }
 
+// Proof storage is capped, per device and in all.
+const (
+	maxProofsPerDevice = 4
+	maxProofs          = 64
+)
+
 // observedPerDevice bounds how many signed headers of one device this device keeps to compare against.
 const observedPerDevice = 256
 
 // observe checks signed headers, gossiped or an op's own, against what this device accepted and every other
-// header of that device it has seen at the same seq. A header whose signature fails is ignored, so a member
-// cannot frame another with one it made up.
-func (e *Engine) observe(ctx context.Context, headers []SignedHeader, signers map[string]ed25519.PublicKey) error {
+// header of that device it has seen at the same seq. Only a confirmed member's headers count, and only once
+// their signature verifies, so a member cannot frame another and a pending or removed device cannot fill the
+// store; proofs are capped per device and in all.
+func (e *Engine) observe(ctx context.Context, head membership.State, headers []SignedHeader, signers map[string]ed25519.PublicKey) error {
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		observed := map[string][]SignedHeader{}
 		if _, err := getJSON(ctx, tx, keyObserved, &observed); err != nil {
@@ -37,7 +44,7 @@ func (e *Engine) observe(ctx context.Context, headers []SignedHeader, signers ma
 		for _, s := range headers {
 			h := s.Header
 			key, known := signers[h.Device]
-			if !known || !s.verify(key) {
+			if !known || !head.Confirmed(h.Device) || !s.verify(key) {
 				continue
 			}
 			hash := h.Hash()
@@ -53,7 +60,14 @@ func (e *Engine) observe(ctx context.Context, headers []SignedHeader, signers ma
 				}
 				others = append(others, prior)
 			}
+			perDevice := 0
+			for _, p := range proofs {
+				if p.Device == h.Device {
+					perDevice++
+				}
+			}
 			if i := slices.IndexFunc(others, func(o SignedHeader) bool { return o.Header.Seq == h.Seq && o.Header.Hash() != hash }); i >= 0 &&
+				perDevice < maxProofsPerDevice && len(proofs) < maxProofs &&
 				!slices.ContainsFunc(proofs, func(p Proof) bool { return p.Device == h.Device && p.Seq == h.Seq }) {
 				proofs = append(proofs, Proof{Device: h.Device, Seq: h.Seq, A: others[i], B: s})
 				changed = true
@@ -81,19 +95,13 @@ func (e *Engine) proofs(ctx context.Context) ([]Proof, error) {
 	return proofs, err
 }
 
-// blocked reports whether a proof stops device's op at seq: one at or before it, unless a recorded cutoff
-// covers it, where the pinned chain decides instead.
-func (e *Engine) blocked(ctx context.Context, head membership.State, device string, seq int64) (bool, error) {
-	from, err := e.divergence(ctx, head, device)
-	return from > 0 && seq >= from, err
-}
-
 // divergence is the first seq of device's ops a proof refuses, 0 for none.
 func (e *Engine) divergence(ctx context.Context, head membership.State, device string) (int64, error) {
 	proofs, err := e.proofs(ctx)
-	if err != nil {
-		return 0, err
-	}
+	return divergenceIn(proofs, head, device), err
+}
+
+func divergenceIn(proofs []Proof, head membership.State, device string) int64 {
 	cut, removed := head.Removal(device)
 	var from int64
 	for _, p := range proofs {
@@ -104,7 +112,7 @@ func (e *Engine) divergence(ctx context.Context, head membership.State, device s
 			from = p.Seq
 		}
 	}
-	return from, nil
+	return from
 }
 
 // enforce drops every accepted op the chain or a proof now refuses (sealed under a membership off the line,
@@ -227,7 +235,7 @@ func (e *Engine) republishFormer(ctx context.Context, res membership.Resolution)
 		return err
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		done := map[string]int64{}
+		done := map[string][]int64{}
 		if _, err := getJSON(ctx, tx, keyRepublish, &done); err != nil {
 			return err
 		}
@@ -237,21 +245,23 @@ func (e *Engine) republishFormer(ctx context.Context, res membership.Resolution)
 			if !removed && listed(res, f) {
 				continue // a former id the line still lists keeps its own ops
 			}
-			ops, err := tx.OpsBy(ctx, f, max(cut.Seq, done[f]))
+			ops, err := tx.OpsBy(ctx, f, cut.Seq) // against the cutoff the line holds now, however it moved
 			if err != nil {
 				return err
 			}
-			if len(ops) == 0 {
-				continue
-			}
-			bodies := make([]vault.OpBody, 0, len(ops))
+			var bodies []vault.OpBody
 			for _, op := range ops {
-				bodies = append(bodies, op.Body)
+				if !slices.Contains(done[f], op.Seq) {
+					bodies = append(bodies, op.Body)
+					done[f] = append(done[f], op.Seq)
+				}
+			}
+			if len(bodies) == 0 {
+				continue
 			}
 			if _, err := tx.Republish(ctx, bodies); err != nil {
 				return err
 			}
-			done[f] = ops[len(ops)-1].Seq
 			changed = true
 		}
 		if !changed {

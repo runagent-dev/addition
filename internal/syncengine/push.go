@@ -25,10 +25,10 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := e.publishChanges(ctx, cfg, res, names); err != nil {
-		return 0, err
-	}
 	if _, err := e.enforce(ctx, res, nil); err != nil {
+		return 0, err // the head is stored: what it refuses is dropped before anything can fail upstream
+	}
+	if err := e.publishChanges(ctx, cfg, res, names); err != nil {
 		return 0, err
 	}
 	id, err := e.identity(ctx)
@@ -38,20 +38,34 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if !res.Head().Confirmed(id.device.ID) {
 		return 0, nil
 	}
-	if err := e.sealNewOps(ctx, cfg, res, id); err != nil {
+	if err := e.sealNewOps(ctx, cfg, id); err != nil {
 		return 0, err
 	}
 	return e.upload(ctx, cfg, id.device.ID)
 }
 
-func (e *Engine) sealNewOps(ctx context.Context, cfg Config, res membership.Resolution, id identity) error {
+func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error {
 	me := id.device.ID
-	head := res.Head()
-	gk, ok := e.groupKeys(res, id)[head.Epoch]
-	if !ok {
-		return fmt.Errorf("%w: this device cannot open the current epoch's key", ErrNotMember)
+	if e.beforeSeal != nil {
+		e.beforeSeal()
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		c, err := loadChain(ctx, tx)
+		if err != nil {
+			return err
+		}
+		res, err := membership.Resolve(cfg.Group, c.changes, c.head) // the head as it stands under the lock
+		if err != nil {
+			return err
+		}
+		head := res.Head()
+		if !head.Confirmed(me) {
+			return nil
+		}
+		gk, ok := e.groupKeys(res, id)[head.Epoch]
+		if !ok {
+			return fmt.Errorf("%w: this device cannot open the current epoch's key", ErrNotMember)
+		}
 		last, err := tx.LastOutboxSeq(ctx, me)
 		if err != nil {
 			return err
