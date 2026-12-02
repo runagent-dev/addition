@@ -71,7 +71,7 @@ func newVaultExportCmd(d deps) *cobra.Command {
 	cmd.Flags().StringVarP(&o.output, "output", "o", "", "the bundle file to write, or - for stdout")
 	cmd.Flags().StringSliceVar(&o.only, "only", nil, "export only these accounts (app:alias, comma-separated) and the clients they need")
 	cmd.Flags().BoolVar(&o.clientsOnly, "clients-only", false, "export the OAuth clients and no account")
-	cmd.Flags().BoolVar(&o.choose, "passphrase", false, "type your own passphrase instead of getting a generated one")
+	cmd.Flags().BoolVar(&o.choose, "passphrase", false, "type your own random passphrase instead of getting a generated one (never a phrase or quotation)")
 	cmd.Flags().BoolVar(&o.force, "force", false, "replace the file if it exists")
 	_ = cmd.MarkFlagRequired("output")
 	cmd.MarkFlagsMutuallyExclusive("only", "clients-only")
@@ -118,15 +118,21 @@ func runExport(cmd *cobra.Command, d deps, o exportOptions) error {
 	if err != nil {
 		return &Error{Code: "bundle", Message: "sealing the bundle: " + err.Error(), Exit: ExitInternal}
 	}
-	if err := writeBundle(cmd, o, data); err != nil {
-		return err
+	if len(data) > maxBundleBytes {
+		return &Error{Code: "bundle-too-large", Exit: ExitUsage, Message: fmt.Sprintf(
+			"the bundle would be over %d MiB, more than import reads; export fewer accounts with --only", maxBundleBytes>>20)}
 	}
 	if err := s.Audit(cmd.Context(), vault.VaultExportEvent{Clients: len(payload.Clients), Accounts: len(payload.Accounts)}); err != nil {
 		return vaultError(err)
 	}
-
+	// The passphrase is shown before the bundle exists, so no bundle is left that nobody can open.
 	if generated {
-		fmt.Fprintf(tty, "Passphrase (shown once; keep it apart from the file):\n\n    %s\n\n", passphrase)
+		if _, err := fmt.Fprintf(tty, "Passphrase (shown once; keep it apart from the file):\n\n    %s\n\n", passphrase); err != nil {
+			return &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the passphrase on the terminal; nothing was written"}
+		}
+	}
+	if err := writeBundle(cmd, o, data); err != nil {
+		return err
 	}
 	file := o.output
 	if !toStdout {
@@ -185,6 +191,7 @@ func buildPayload(c *catalog.Catalog, snap vault.Snapshot, o exportOptions) (bun
 	payload := bundle.Payload{Clients: []bundle.Client{}, Accounts: []bundle.Account{}, Defaults: map[string]string{}}
 	skipped := []skippedEntry{}
 	if o.clientsOnly {
+		payload.ClientsOnly = true
 		for _, cl := range snap.Clients {
 			payload.Clients = append(payload.Clients, bundle.Client{Provider: cl.Provider, ClientID: cl.ClientID, ClientSecret: cl.ClientSecret})
 		}
@@ -237,9 +244,14 @@ func selectAccounts(all []vault.Account, only []string) ([]vault.Account, error)
 	for _, ref := range only {
 		i := slices.IndexFunc(all, func(a vault.Account) bool { return a.Provider+":"+a.Alias == ref })
 		if i < 0 {
+			if _, alias, _ := strings.Cut(ref, ":"); vault.LooksLikeCredential(ref) || vault.LooksLikeCredential(alias) {
+				ref = "<app>:<alias>" // a token typed where an alias belongs is never repeated
+			}
 			return nil, &Error{Code: "unknown-account", Exit: ExitUsage, Message: "no account " + ref + " (see `addition accounts list`)"}
 		}
-		out = append(out, all[i])
+		if !slices.ContainsFunc(out, func(a vault.Account) bool { return a.ID == all[i].ID }) {
+			out = append(out, all[i])
+		}
 	}
 	return out, nil
 }
@@ -447,7 +459,7 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 
 	for _, cl := range p.Clients {
 		i := slices.IndexFunc(existingClients, func(e vault.OAuthClient) bool { return e.Provider == cl.Provider })
-		if i < 0 || existingClients[i].ClientID == cl.ClientID {
+		if i < 0 || existingClients[i].ClientID == cl.ClientID && existingClients[i].ClientSecret == cl.ClientSecret {
 			plan.clients = append(plan.clients, cl)
 			continue
 		}
@@ -461,7 +473,7 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 		case o.skipExisting:
 			skippedRoots[cl.Provider] = true
 			plan.skipped = append(plan.skipped, skippedEntry{Client: cl.Provider, Reason: "exists"})
-		case o.replace && len(p.Accounts) == 0:
+		case o.replace && p.ClientsOnly:
 			plan.clients = append(plan.clients, cl)
 			for _, a := range existingAccounts {
 				if rootOf(a.Provider) == cl.Provider {

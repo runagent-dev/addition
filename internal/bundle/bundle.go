@@ -40,6 +40,8 @@ type Payload struct {
 	Clients  []Client          `json:"clients"`
 	Accounts []Account         `json:"accounts"`
 	Defaults map[string]string `json:"defaults"`
+	// ClientsOnly marks an export of the OAuth clients alone, which may replace a client under existing accounts.
+	ClientsOnly bool `json:"clients_only,omitempty"`
 }
 
 type Client struct {
