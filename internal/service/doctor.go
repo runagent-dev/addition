@@ -94,6 +94,9 @@ func (s *Service) Doctor(ctx context.Context, o DoctorOptions) (*DoctorReport, e
 		return finishDoctor(rep)
 	}
 	defer store.Close()
+	if err := s.classifyRefreshTokens(ctx, store); err != nil {
+		return nil, err
+	}
 	snap, err := store.Snapshot(ctx)
 	if err != nil {
 		return nil, vaultError(err)

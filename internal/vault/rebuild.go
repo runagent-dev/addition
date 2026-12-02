@@ -34,11 +34,14 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPol
 		return fmt.Errorf("%w: merging needs the providers' rotation policy", ErrInvalidOp)
 	}
 	limit := s.now().Add(maxClockSkew).UnixMilli()
-	for _, op := range incoming {
-		if err := validateForeignOp(op, limit, rotates); err != nil {
+	canonical := make([]Op, len(incoming))
+	for i, op := range incoming {
+		var err error
+		if canonical[i], err = validateForeignOp(op, limit, rotates); err != nil {
 			return err
 		}
 	}
+	incoming = canonical
 	return s.WithImmediateTx(ctx, func(tx *Tx) error {
 		var fresh []Op
 		for _, op := range incoming {
@@ -48,6 +51,9 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPol
 			}
 			if held > 0 || slices.ContainsFunc(fresh, func(f Op) bool { return f.Author == op.Author && f.Seq == op.Seq }) {
 				continue
+			}
+			if err := tx.bindConnection(ctx, op); err != nil {
+				return err
 			}
 			if err := tx.insertOp(ctx, op); err != nil {
 				return err
@@ -66,24 +72,26 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPol
 	})
 }
 
-func validateForeignOp(op Op, wallLimit int64, rotates RotationPolicy) error {
-	if err := validateOp(op); err != nil {
-		return err
+// validateForeignOp checks an op from another device and returns it in its canonical encoding.
+func validateForeignOp(op Op, wallLimit int64, rotates RotationPolicy) (Op, error) {
+	op, err := canonicalOp(op)
+	if err != nil {
+		return Op{}, err
 	}
 	if op.Body.HLC.Wall > wallLimit {
-		return invalidOp("it is dated too far ahead of this device's clock")
+		return Op{}, invalidOp("it is dated too far ahead of this device's clock")
 	}
 	if op.Body.Kind != OpConnection {
-		return nil
+		return op, nil
 	}
 	var f ConnectionFields
 	if err := json.Unmarshal(op.Body.Fields, &f); err != nil {
-		return invalidOp("its fields are malformed")
+		return Op{}, invalidOp("its fields are malformed")
 	}
 	if f.Credential != nil && f.Credential.RefreshToken != "" && rotates(f.Provider) {
-		return invalidOp("it carries a refresh token of a provider that rotates them")
+		return Op{}, invalidOp("it carries a refresh token of a provider that rotates them")
 	}
-	return nil
+	return op, nil
 }
 
 // rebuild derives the whole state from the log, replacing the stored merge state and every synced row.
@@ -321,8 +329,8 @@ type conflictBody struct {
 	Fields   json.RawMessage `json:"fields"`
 }
 
-func conflictSlot(kind, record string) slot {
-	return slot{"sync_conflicts", kind + "/" + record, "body_encrypted"}
+func conflictSlot(kind, group, record string) slot {
+	return slot{"sync_conflicts", kind + "/" + group + "/" + record, "body_encrypted"}
 }
 
 // conflictGroup is the name of the group a conflict was lost in.
@@ -349,12 +357,13 @@ func (o ops) materializeConflicts(ctx context.Context, conflicts []Conflict, sc 
 		if err != nil {
 			return err
 		}
-		sealed, err := o.seal(conflictSlot(c.Kind, c.RecordID), string(body))
+		group := o.groupKey(conflictGroup(c))
+		sealed, err := o.seal(conflictSlot(c.Kind, group, c.RecordID), string(body))
 		if err != nil {
 			return err
 		}
 		if _, err := o.q.ExecContext(ctx, `INSERT INTO sync_conflicts (kind, record_id, group_key, body_encrypted) VALUES (?, ?, ?, ?)`,
-			c.Kind, c.RecordID, o.groupKey(conflictGroup(c)), sealed); err != nil {
+			c.Kind, c.RecordID, group, sealed); err != nil {
 			return err
 		}
 	}
@@ -365,18 +374,18 @@ func (o ops) materializeConflicts(ctx context.Context, conflicts []Conflict, sc 
 func (s *Store) Conflicts(ctx context.Context) ([]Conflict, error) { return s.conflicts(ctx) }
 
 func (o ops) conflicts(ctx context.Context) ([]Conflict, error) {
-	rows, err := o.q.QueryContext(ctx, `SELECT kind, record_id, body_encrypted FROM sync_conflicts`)
+	rows, err := o.q.QueryContext(ctx, `SELECT kind, group_key, record_id, body_encrypted FROM sync_conflicts`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Conflict
 	for rows.Next() {
-		var kind, record, sealed string
-		if err := rows.Scan(&kind, &record, &sealed); err != nil {
+		var kind, group, record, sealed string
+		if err := rows.Scan(&kind, &group, &record, &sealed); err != nil {
 			return nil, err
 		}
-		plain, err := o.open(conflictSlot(kind, record), sealed)
+		plain, err := o.open(conflictSlot(kind, group, record), sealed)
 		if err != nil {
 			return nil, err
 		}

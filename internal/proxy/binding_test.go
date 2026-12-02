@@ -171,3 +171,51 @@ func TestARenewAfterAnotherProcessRefreshedChecksTheClient(t *testing.T) {
 		t.Errorf("Renew = %q, %v; want ErrClientChanged instead of the token another process refreshed", got, err)
 	}
 }
+
+func TestARefreshWithALongClientIDStampsTheCredential(t *testing.T) {
+	f := newVaultFixture(t, expiringIn(-time.Minute))
+	long := strings.Repeat("9", 5000) + ".apps.example"
+	if err := f.store.PutOAuthClient(context.Background(), vault.OAuthClient{Provider: "google", ClientID: long, ClientSecret: clientSecret}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.manager(f.store).Access(context.Background()); err != nil {
+		t.Fatalf("Access: %v", err)
+	}
+	if f.credential().IssuerClientID != long {
+		t.Error("the long client id was not recorded as the issuer")
+	}
+}
+
+func TestAClientRestoredBeforeTheLockLeavesTheAccountActive(t *testing.T) {
+	cred := stamped(clientID)
+	cred.ExpiresAt = t0.Add(time.Hour)
+	f := newVaultFixture(t, cred)
+	ctx := context.Background()
+	_ = f.store.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "replacement.apps.example", ClientSecret: "s"})
+	m := f.manager(f.store)
+	m.BeforeWriterLock = func() {
+		_ = f.open().PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: clientID, ClientSecret: clientSecret})
+	}
+
+	got, err := m.Access(ctx)
+
+	if err != nil || got != oldAccess || f.status() != vault.AccountActive {
+		t.Errorf("Access = %q, %v, status %s; the issuing client is current again, so nothing is wrong", got, err, f.status())
+	}
+}
+
+func TestAMissingClientFailsClosedForAStampedCredential(t *testing.T) {
+	cred := stamped(clientID)
+	cred.ExpiresAt = t0.Add(time.Hour)
+	f := newVaultFixture(t, cred)
+	if _, err := f.rawDB().Exec(`DELETE FROM oauth_clients`); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := f.manager(f.store).Access(context.Background())
+
+	if err == nil || got != "" || f.status() != vault.AccountNeedsReauth {
+		t.Errorf("Access = %q, %v, status %s; with no client the issuer cannot be confirmed, so nothing is sent", got, err, f.status())
+	}
+}

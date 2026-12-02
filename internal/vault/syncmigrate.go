@@ -221,6 +221,9 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 		if len(c.ClientID) <= maxOpToken && len(c.ClientSecret) <= maxOpToken {
 			continue
 		}
+		if err := o.parkLegacy(ctx, c.RecordID, parkedLegacy{Client: &c}); err != nil {
+			return err
+		}
 		if _, err := o.q.ExecContext(ctx, `DELETE FROM oauth_clients WHERE provider = ?`, c.Provider); err != nil {
 			return err
 		}
@@ -231,43 +234,44 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 		return err
 	}
 	for _, a := range accounts {
-		reconnect := false
+		cred, err := o.GetCredential(ctx, a.ID)
+		held := err == nil
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if held && canonicalTokenType(cred.TokenType) != cred.TokenType {
+			cred.TokenType = canonicalTokenType(cred.TokenType)
+			if _, err := o.q.ExecContext(ctx, `UPDATE credentials SET token_type = ? WHERE account_id = ?`, cred.TokenType, a.ID); err != nil {
+				return err
+			}
+		}
 		if len(a.Identity) > maxOpText {
 			a.Identity = a.Identity[:maxOpText]
+			if err := o.updateLegacyAccount(ctx, a); err != nil {
+				return err
+			}
 		}
-		if len(a.Subject) > maxOpText {
-			a.Subject, reconnect = "", true
+		if legacyConnectionFits(a, cred, held) {
+			continue
 		}
-		if len(a.Scopes) > maxOpScopes || slices.ContainsFunc(a.Scopes, func(s string) bool { return s == "" || len(s) > maxOpText }) {
-			a.Scopes, reconnect = []string{}, true
+		legacy := parkedLegacy{Account: &a}
+		if held {
+			legacy.Credential = &cred
 		}
-		cred, err := o.GetCredential(ctx, a.ID)
-		switch {
-		case errors.Is(err, ErrNotFound):
-		case err != nil:
+		if err := o.parkLegacy(ctx, a.RecordID, legacy); err != nil {
 			return err
-		case len(cred.AccessToken) > maxOpToken || len(cred.RefreshToken) > maxOpToken || len(cred.IssuerClientID) > maxOpText:
+		}
+		a.Subject, a.Scopes, a.Status = "", []string{}, AccountNeedsReauth
+		if held && !legacyConnectionFits(a, cred, true) {
 			if _, err := o.q.ExecContext(ctx, `DELETE FROM credentials WHERE account_id = ?`, a.ID); err != nil {
 				return err
 			}
-			reconnect = true
-		case canonicalTokenType(cred.TokenType) != cred.TokenType:
-			if _, err := o.q.ExecContext(ctx, `UPDATE credentials SET token_type = ? WHERE account_id = ?`, canonicalTokenType(cred.TokenType), a.ID); err != nil {
-				return err
-			}
 		}
-		if reconnect {
-			a.Status = AccountNeedsReauth
-			notes = append(notes, fmt.Sprintf("%s:%s held a value too large to sync and needs a reconnect: run `addition connect %s --as %s`", a.Provider, a.Alias, a.Provider, a.Alias))
-		}
-		scopes, err := json.Marshal(nonNil(a.Scopes))
-		if err != nil {
+		if err := o.updateLegacyAccount(ctx, a); err != nil {
 			return err
 		}
-		if _, err := o.q.ExecContext(ctx, `UPDATE accounts SET identity = ?, subject = ?, scopes = ?, status = ? WHERE id = ?`,
-			a.Identity, a.Subject, string(scopes), a.Status, a.ID); err != nil {
-			return err
-		}
+		notes = append(notes, fmt.Sprintf("%s:%s held more than one sync op can carry; it was kept aside and needs a reconnect: run `addition connect %s --as %s`",
+			a.Provider, a.Alias, a.Provider, a.Alias))
 	}
 	if len(notes) == 0 {
 		return nil
@@ -277,6 +281,52 @@ func (o ops) normaliseLegacyRows(ctx context.Context) error {
 		return err
 	}
 	return setMeta(ctx, o.q, metaUpgradeNotes, string(data))
+}
+
+// legacyConnectionFits reports whether the account's connection op, as the seed will write it, passes validation.
+func legacyConnectionFits(a Account, cred Credential, held bool) bool {
+	conn := ConnectionFields{Provider: a.Provider, Alias: a.Alias, ConnectionID: newUUID(), Identity: a.Identity, Subject: a.Subject,
+		Scopes: nonNil(a.Scopes), Status: a.Status}
+	if held {
+		conn.Credential = syncedCredential(cred, newUUID())
+	}
+	data, err := json.Marshal(conn)
+	if err != nil {
+		return false
+	}
+	_, err = canonicalOp(Op{Author: newUUID(), Seq: 1, Body: OpBody{Version: OpVersion, Origin: newUUID(), Record: newUUID(), Kind: OpConnection, Fields: data}})
+	return err == nil
+}
+
+func (o ops) updateLegacyAccount(ctx context.Context, a Account) error {
+	scopes, err := json.Marshal(nonNil(a.Scopes))
+	if err != nil {
+		return err
+	}
+	_, err = o.q.ExecContext(ctx, `UPDATE accounts SET identity = ?, subject = ?, scopes = ?, status = ? WHERE id = ?`,
+		a.Identity, a.Subject, string(scopes), a.Status, a.ID)
+	return err
+}
+
+// parkedLegacy is a legacy row as it was before the upgrade changed it, kept sealed so nothing is lost.
+type parkedLegacy struct {
+	Account    *Account     `json:"account,omitempty"`
+	Credential *Credential  `json:"credential,omitempty"`
+	Client     *OAuthClient `json:"client,omitempty"`
+}
+
+func (o ops) parkLegacy(ctx context.Context, record string, legacy parkedLegacy) error {
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		return err
+	}
+	sealed, err := o.seal(slot{"upgrade_parked", record, "body_encrypted"}, string(data))
+	if err != nil {
+		return err
+	}
+	_, err = o.q.ExecContext(ctx, `INSERT INTO upgrade_parked (record_id, body_encrypted) VALUES (?, ?)
+		ON CONFLICT (record_id) DO UPDATE SET body_encrypted = excluded.body_encrypted`, record, sealed)
+	return err
 }
 
 // UpgradeNotes says what the upgrade to sync had to drop and what to do about it.

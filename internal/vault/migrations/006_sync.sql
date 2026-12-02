@@ -12,10 +12,10 @@ CREATE TABLE IF NOT EXISTS sync_ops (
 -- group_key is the opaque key of the alias or root they lost in.
 CREATE TABLE IF NOT EXISTS sync_conflicts (
     kind           TEXT NOT NULL,
-    record_id      TEXT NOT NULL,
     group_key      TEXT NOT NULL,
+    record_id      TEXT NOT NULL,
     body_encrypted TEXT NOT NULL,
-    PRIMARY KEY (kind, record_id)
+    PRIMARY KEY (kind, group_key, record_id)
 );
 
 CREATE INDEX IF NOT EXISTS sync_conflicts_by_group ON sync_conflicts (group_key);
@@ -44,5 +44,19 @@ CREATE TABLE IF NOT EXISTS credential_history (
 -- issuing client. They outlive their account row, so a record that wins its alias back gets its token again.
 CREATE TABLE IF NOT EXISTS home_refresh_tokens (
     connection_id  TEXT PRIMARY KEY,
+    body_encrypted TEXT NOT NULL
+);
+
+-- The account record and (keyed-hash) provider each connection id was first seen with; an op that reuses
+-- the id for another account is refused.
+CREATE TABLE IF NOT EXISTS sync_connection_owners (
+    connection_id TEXT PRIMARY KEY,
+    record_id     TEXT NOT NULL,
+    provider_key  TEXT NOT NULL
+);
+
+-- Legacy rows the upgrade could not carry in an op, kept sealed by record id.
+CREATE TABLE IF NOT EXISTS upgrade_parked (
+    record_id      TEXT PRIMARY KEY,
     body_encrypted TEXT NOT NULL
 );

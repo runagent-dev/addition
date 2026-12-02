@@ -206,6 +206,9 @@ func (o ops) flushJournal(ctx context.Context) ([]Op, error) {
 			return appended, err
 		}
 		appended = append(appended, op)
+		if err := o.bindConnection(ctx, op); err != nil {
+			return appended, err
+		}
 		if op.Body.Kind == OpConnection {
 			if err := o.recordHistory(ctx, op); err != nil {
 				return appended, err
@@ -313,7 +316,8 @@ func (o ops) appendLocalOp(ctx context.Context, author, record string, kind OpKi
 		return Op{}, err
 	}
 	op := Op{Author: author, Seq: last + 1, Body: OpBody{Version: OpVersion, HLC: hlc, Origin: author, Record: record, Kind: kind, Fields: data}}
-	if err := validateOp(op); err != nil {
+	op, err = canonicalOp(op)
+	if err != nil {
 		return Op{}, err
 	}
 	return op, o.insertOp(ctx, op)

@@ -474,6 +474,9 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 			}
 		}
 		switch {
+		case o.Replace && existingClients[i].ClientID == cl.ClientID:
+			// Only the secret changed: the same client issued every refresh token there, so they all stay.
+			plan.clients = append(plan.clients, cl)
 		case o.SkipExisting:
 			skippedRoots[cl.Provider] = true
 			plan.skipped = append(plan.skipped, SkippedEntry{Client: cl.Provider, Reason: "exists"})

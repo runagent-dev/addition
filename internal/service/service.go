@@ -40,6 +40,8 @@ type Deps struct {
 	BeforeRemoveCommit func()
 	// AfterSiblingSelection runs in a revoking remove once the grant's siblings are chosen, before the revocation.
 	AfterSiblingSelection func()
+	// AfterRemoveSelection runs in `accounts remove` once the account to remove is chosen.
+	AfterRemoveSelection func()
 	// BeforeCallLog runs just before a call's started event is written.
 	BeforeCallLog func()
 	// Caller reports who is running the command, for the call log; nil records nobody.

@@ -47,19 +47,27 @@ func (s *Service) RemoveAccount(ctx context.Context, ref string, f RemoveOptions
 		return RemoveResult{}, err
 	}
 	defer a.store.Close()
-	acct, err := a.storedAccount(ctx, ref)
+	selected, err := a.storedAccount(ctx, ref)
 	if err != nil {
 		return RemoveResult{}, err
+	}
+	// The account, its connection and the credential any revocation sends are read together, so a reconnect
+	// after this point can only make the commit refuse, never have its new token revoked.
+	acct, cred, hasCred, err := a.store.AccountWithCredential(ctx, selected.Provider, selected.Alias)
+	if errors.Is(err, vault.ErrNotFound) {
+		return RemoveResult{}, a.missingAccount(accountRef{provider: selected.Provider, alias: selected.Alias})
+	}
+	if err != nil {
+		return RemoveResult{}, vaultError(err)
+	}
+	if s.d.AfterRemoveSelection != nil {
+		s.d.AfterRemoveSelection()
 	}
 	var siblings []vault.Account
 	revokedIssuer := ""
 	outcome := RevokeOutcome{}
 	if f.Revoke {
-		// The siblings and the revocation both come from this one read of the credential.
-		cred, hasCred, err := a.credential(ctx, acct)
-		if err != nil {
-			return RemoveResult{}, err
-		}
+		// The siblings and the revocation both come from the one read of the credential above.
 		revokedIssuer = cred.IssuerClientID
 		if siblings, err = a.grantSiblings(ctx, acct, cred, hasCred); err != nil {
 			return RemoveResult{}, err

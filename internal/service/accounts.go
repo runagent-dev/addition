@@ -96,11 +96,15 @@ func (a *accountSession) refuseConflict(ctx context.Context, acct vault.Account)
 		return vaultError(err)
 	}
 	if conflict {
-		return &Error{Code: "alias-conflict", Exit: ExitUsage, Message: fmt.Sprintf(
-			"%s:%s was created on two devices while they were apart, so it names two accounts; nothing was used. run `addition sync pick` to choose one",
-			acct.Provider, acct.Alias)}
+		return aliasConflict(acct.Provider, acct.Alias)
 	}
 	return nil
+}
+
+func aliasConflict(provider, alias string) *Error {
+	return &Error{Code: "alias-conflict", Exit: ExitUsage, Message: fmt.Sprintf(
+		"%s:%s was created on two devices while they were apart, so it names two accounts; nothing was used. Run `addition sync pick` to choose one",
+		provider, alias)}
 }
 
 func (a *accountSession) missingAccount(r accountRef) *Error {

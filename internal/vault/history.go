@@ -135,3 +135,30 @@ func (s *Store) CredentialHistory(ctx context.Context) ([]HistoryEntry, error) {
 	}
 	return out, nil
 }
+
+// bindConnection records which account record and provider a connection op's connection id belongs to, the
+// first time it is seen, and refuses an op that names the same connection for another account.
+func (o ops) bindConnection(ctx context.Context, op Op) error {
+	if op.Body.Kind != OpConnection {
+		return nil
+	}
+	var conn ConnectionFields
+	if err := json.Unmarshal(op.Body.Fields, &conn); err != nil {
+		return invalidOp("its fields are malformed")
+	}
+	provider := o.groupKey("provider\x00" + conn.Provider)
+	var record, owner string
+	err := o.q.QueryRowContext(ctx, `SELECT record_id, provider_key FROM sync_connection_owners WHERE connection_id = ?`, conn.ConnectionID).Scan(&record, &owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = o.q.ExecContext(ctx, `INSERT INTO sync_connection_owners (connection_id, record_id, provider_key) VALUES (?, ?, ?)`,
+			conn.ConnectionID, op.Body.Record, provider)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if record != op.Body.Record || owner != provider {
+		return invalidOp("it reuses a connection id that belongs to another account")
+	}
+	return nil
+}

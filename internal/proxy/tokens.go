@@ -54,6 +54,11 @@ func (m *TokenManager) AuthMethod() string {
 
 // Access returns the account's access token, refreshing it first if it expires within AccessTokenSkew.
 func (m *TokenManager) Access(ctx context.Context) (string, error) {
+	return m.access(ctx, false)
+}
+
+// access is Access; retried says the credential already changed under it once, so it does not try again.
+func (m *TokenManager) access(ctx context.Context, retried bool) (string, error) {
 	acct, err := m.Store.GetAccount(ctx, m.Account.Provider, m.Account.Alias)
 	if errors.Is(err, vault.ErrNotFound) {
 		return "", ErrNoCredential
@@ -65,7 +70,7 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 		return "", ErrAccountChanged
 	}
 	if acct.Status != vault.AccountActive {
-		return "", reauthError(ctx, m.Store, acct.ID, m.Provider.IdentityRoot)
+		return "", m.reauthError(ctx, m.Store, acct.ID)
 	}
 	cred, err := m.Store.GetCredential(ctx, acct.ID)
 	if errors.Is(err, vault.ErrNotFound) {
@@ -75,8 +80,19 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 		return "", err
 	}
 	m.remember(cred)
-	if m.issuedByReplacedClient(ctx, cred) {
-		return "", m.refuseReplacedClient(ctx, cred)
+	replaced, err := m.issuerReplaced(ctx, m.Store, cred)
+	if err != nil {
+		return "", err
+	}
+	if replaced {
+		switch verdict, err := m.refuseReplacedClient(ctx, cred); {
+		case err != nil:
+			return "", err
+		case verdict == credentialChanged && !retried:
+			return m.access(ctx, true)
+		case verdict != issuerCurrent:
+			return "", ErrClientChanged
+		}
 	}
 	if cred.Kind == vault.KindAPIKey || !m.expiring(cred) {
 		return cred.AccessToken, nil
@@ -84,33 +100,61 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 	return m.refresh(ctx, seen{revision: cred.Revision, haveRevision: true})
 }
 
-// issuedByReplacedClient reports whether cred's refresh token was issued by a client other than the stored
-// one, which makes even its unexpired access token unusable here. A token that is never refreshed is exempt.
-func (m *TokenManager) issuedByReplacedClient(ctx context.Context, cred vault.Credential) bool {
-	if cred.Kind == vault.KindAPIKey || m.Provider.OAuth2 == nil || !m.Provider.OAuth2.RefreshSupported {
-		return false
+// issuerReplaced reports whether cred's refresh token was issued by a client other than the stored one, which
+// makes even its unexpired access token unusable here. With no stored client the issuer cannot be confirmed,
+// so it counts as replaced; a client that cannot be read is an error. A token never refreshed is exempt.
+func (m *TokenManager) issuerReplaced(ctx context.Context, store credentialReader, cred vault.Credential) (bool, error) {
+	if cred.Kind == vault.KindAPIKey || cred.RefreshToken == "" || cred.IssuerClientID == "" ||
+		m.Provider.OAuth2 == nil || !m.Provider.OAuth2.RefreshSupported {
+		return false, nil
 	}
-	client, err := m.Store.GetOAuthClient(ctx, m.Provider.IdentityRoot)
-	return err == nil && issuedByAnother(cred, client)
+	client, err := store.GetOAuthClient(ctx, m.Provider.IdentityRoot)
+	if errors.Is(err, vault.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return issuedByAnother(cred, client), nil
 }
 
-// refuseReplacedClient records the account as needing a reconnect, naming the connection that was judged.
-func (m *TokenManager) refuseReplacedClient(ctx context.Context, judged vault.Credential) error {
+type issuerVerdict int
+
+const (
+	issuerMarked      issuerVerdict = iota // the account was marked needs-reauth
+	issuerCurrent                          // the issuing client is the stored one again
+	credentialChanged                      // the credential or account changed since it was judged
+)
+
+// refuseReplacedClient marks the account as needing a reconnect, after checking again under the writer lock
+// that the credential judged is still the account's and its issuing client is still not the stored one.
+func (m *TokenManager) refuseReplacedClient(ctx context.Context, judged vault.Credential) (issuerVerdict, error) {
+	if m.BeforeWriterLock != nil {
+		m.BeforeWriterLock()
+	}
+	verdict := issuerMarked
 	err := m.Store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		acct, err := tx.GetAccount(ctx, m.Account.Provider, m.Account.Alias)
 		if err != nil || acct.ID != m.Account.ID || acct.Status != vault.AccountActive {
+			verdict = credentialChanged
 			return nil
 		}
 		cred, err := tx.GetCredential(ctx, acct.ID)
 		if err != nil || cred.Revision != judged.Revision {
+			verdict = credentialChanged
+			return nil
+		}
+		replaced, err := m.issuerReplaced(ctx, tx, cred)
+		if err != nil {
+			return err
+		}
+		if !replaced {
+			verdict = issuerCurrent
 			return nil
 		}
 		return recordRefreshFailure(ctx, tx, acct, true)
 	})
-	if err != nil {
-		return err
-	}
-	return ErrClientChanged
+	return verdict, err
 }
 
 // Renew replaces an access token the API rejected. If another process committed a refresh since
@@ -148,7 +192,7 @@ func (m *TokenManager) remember(c vault.Credential) {
 
 // reauthError says the account must be reconnected: with a new token if its credential is an API key, and
 // why, if its refresh token belongs to a replaced OAuth client.
-func reauthError(ctx context.Context, store credentialReader, accountID int64, root string) error {
+func (m *TokenManager) reauthError(ctx context.Context, store credentialReader, accountID int64) error {
 	cred, err := store.GetCredential(ctx, accountID)
 	if err != nil {
 		return ErrNeedsReauth
@@ -156,7 +200,7 @@ func reauthError(ctx context.Context, store credentialReader, accountID int64, r
 	if cred.Kind == vault.KindAPIKey {
 		return ErrTokenRejected
 	}
-	if client, err := store.GetOAuthClient(ctx, root); err == nil && issuedByAnother(cred, client) {
+	if replaced, err := m.issuerReplaced(ctx, store, cred); err == nil && replaced {
 		return ErrClientChanged
 	}
 	return ErrNeedsReauth
@@ -222,7 +266,7 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			return nil
 		}
 		if acct.Status != vault.AccountActive {
-			failure = reauthError(ctx, tx, acct.ID, m.Provider.IdentityRoot)
+			failure = m.reauthError(ctx, tx, acct.ID)
 			return nil
 		}
 		cred, err := tx.GetCredential(ctx, acct.ID)
@@ -233,13 +277,15 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 		if err != nil {
 			return err
 		}
+		replaced, err := m.issuerReplaced(ctx, tx, cred)
+		if err != nil {
+			return err
+		}
+		if replaced {
+			failure = ErrClientChanged
+			return recordRefreshFailure(ctx, tx, acct, true)
+		}
 		if !caller.isStale(cred) {
-			if cred.Kind != vault.KindAPIKey && m.Provider.OAuth2 != nil && m.Provider.OAuth2.RefreshSupported {
-				if client, err := tx.GetOAuthClient(ctx, m.Provider.IdentityRoot); err == nil && issuedByAnother(cred, client) {
-					failure = ErrClientChanged
-					return recordRefreshFailure(ctx, tx, acct, true)
-				}
-			}
 			latest = cred
 			return nil
 		}
@@ -260,10 +306,6 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 		}
 		if err != nil {
 			return err
-		}
-		if issuedByAnother(cred, client) {
-			failure = ErrClientChanged
-			return recordRefreshFailure(ctx, tx, acct, true)
 		}
 		if m.BeforeExchange != nil {
 			m.BeforeExchange()

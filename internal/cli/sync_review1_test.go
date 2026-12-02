@@ -138,14 +138,7 @@ func TestUpgradingClassifiesRefreshTokensFromProviderData(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`
-		DROP TABLE sync_ops; DROP TABLE sync_conflicts; DROP TABLE credential_history; DROP TABLE home_refresh_tokens;
-		DROP INDEX accounts_by_record;
-		ALTER TABLE accounts DROP COLUMN record_id; ALTER TABLE accounts DROP COLUMN connection_id;
-		ALTER TABLE oauth_clients DROP COLUMN record_id;
-		ALTER TABLE credentials DROP COLUMN issuer_client_id; ALTER TABLE credentials DROP COLUMN refresh_portable;
-		DELETE FROM meta WHERE key LIKE 'device_%' OR key LIKE 'sync_%';
-		UPDATE meta SET value = '5' WHERE key = 'schema_version'`); err != nil {
+	if _, err := db.Exec(downgradeToSchemaFive); err != nil {
 		t.Fatal(err)
 	}
 

@@ -303,14 +303,25 @@ Details the sections above leave open, fixed by S1a (`internal/vault`):
   in the clear only by a keyed hash). Each new op, local or merged, is applied to the groups it touches and only those
   are re-resolved, in the same transaction; `RebuildFromLog` replays the whole log and is the reference they must equal.
   Materialising frees every alias that changes hands before taking any, so swaps never collide.
+- **One encoding:** an op's fields are decoded strictly and encoded again (Go's compact JSON) before anything
+  hashes, size-checks or stores them, so every tie-break and limit sees the stored bytes.
+- **Connection ids** are bound to the account record and provider they first appear with; an op reusing one for
+  another account is refused.
 - **Validation:** every op is checked before it is stored or applied (UUID ids, known kind and status, valid provider
-  and alias, the credential shapes above, a known token type: Bearer, MAC, DPoP or N_A, size caps, a logical counter
+  and alias, the credential shapes above, a known token type: Bearer, MAC, DPoP or N_A, an expiry in years 2000 to 9999, size caps (client ids and stamps 16 KiB), a logical counter
   below 2^31); a merged op dated more than 24 hours ahead, or carrying a refresh token of a provider the catalog says
   rotates (unknown counts as rotating), is refused too. One bad op refuses its whole batch.
 - **HLC:** a logical counter at its bound carries into the next millisecond.
-- **Conflicts** are keyed by kind and record id, so one record can lose an alias and a client at once.
-- **Upgrades** normalise legacy rows (token types, long identities); a value too large to sync is dropped, the account
-  needs a reconnect, and `doctor` shows why. Export bundles now carry each credential's issuing client (an optional
+- **Conflicts** are keyed by kind, group and record id, so one record id can lose an alias and a client, or clients
+  under two roots, at once. Whichever client line adopts the other's exact client (id and secret), the conflict clears.
+- **Issuer checks** fail closed: a stamped credential whose root has no client counts as replaced, and the
+  needs-reauth write checks the client and the credential revision again under the writer lock. A clients-only
+  `--replace` that keeps the client id (a new secret) keeps every refresh token. `connect` refuses an alias in
+  conflict before any authorization, and `accounts remove --revoke` reads the account and the credential it revokes
+  together.
+- **Upgrades** normalise legacy rows (token types, long identities). A connection whose whole op would be too large
+  is kept sealed in `upgrade_parked`, slimmed to what syncs, marked needs-reauth, and `doctor` shows why. Every
+  command that opens the vault, `doctor` included, classifies the upgraded refresh tokens once. Export bundles now carry each credential's issuing client (an optional
   field; older bundles import unstamped).
 - **Revocation siblings** are only accounts whose grant can share the revoked one's client: a sibling stamped with
   another client is left alone, and an unstamped one is marked but listed as `unverified_issuer`.

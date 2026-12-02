@@ -26,63 +26,88 @@ func invalidOp(format string, args ...any) error {
 
 // validateOp checks every field of op before it is stored or applied; nothing in the error repeats a value.
 func validateOp(op Op) error {
+	_, err := canonicalOp(op)
+	return err
+}
+
+// canonicalOp validates op and returns it with its fields in the one encoding this binary hashes, size-checks
+// and stores: the fields decoded strictly and encoded again. Ops that differ only in how their JSON was
+// written become the same op, so every tie-break and every limit sees the same bytes.
+func canonicalOp(op Op) (Op, error) {
 	b := op.Body
 	switch {
 	case !uuidPattern.MatchString(op.Author) || !uuidPattern.MatchString(b.Origin):
-		return invalidOp("its author and origin must be device ids")
+		return Op{}, invalidOp("its author and origin must be device ids")
 	case op.Seq < 1:
-		return invalidOp("its seq must be positive")
+		return Op{}, invalidOp("its seq must be positive")
 	case b.Version != OpVersion:
-		return invalidOp("unknown version")
+		return Op{}, invalidOp("unknown version")
 	case b.HLC.Logical > maxOpLogical || b.HLC.Wall < 0:
-		return invalidOp("its clock is out of range")
+		return Op{}, invalidOp("its clock is out of range")
 	case len(b.Fields) > maxOpFields:
-		return invalidOp("its fields are too large")
+		return Op{}, invalidOp("its fields are too large")
+	case b.Kind != OpDefault && !uuidPattern.MatchString(b.Record):
+		return Op{}, invalidOp("its record must be a UUID")
 	}
-	if b.Kind != OpDefault && !uuidPattern.MatchString(b.Record) {
-		return invalidOp("its record must be a UUID")
+	fields, err := checkedFields(b)
+	if err != nil {
+		return Op{}, err
 	}
+	canonical, err := json.Marshal(fields)
+	if err != nil {
+		return Op{}, invalidOp("its fields are malformed")
+	}
+	if len(canonical) > maxOpFields {
+		return Op{}, invalidOp("its fields are too large")
+	}
+	op.Body.Fields = canonical
+	return op, nil
+}
+
+// checkedFields decodes and validates the fields of b's kind.
+func checkedFields(b OpBody) (any, error) {
 	switch b.Kind {
 	case OpClient:
 		var f ClientFields
 		if err := decodeStrict(b.Fields, &f); err != nil {
-			return err
+			return nil, err
 		}
-		return validateClient(f)
+		return f, validateClient(f)
 	case OpConnection:
 		var f ConnectionFields
 		if err := decodeStrict(b.Fields, &f); err != nil {
-			return err
+			return nil, err
 		}
-		return validateConnection(f)
+		return f, validateConnection(f)
 	case OpStatus:
 		var f StatusFields
 		if err := decodeStrict(b.Fields, &f); err != nil {
-			return err
+			return nil, err
 		}
 		if !uuidPattern.MatchString(f.ConnectionID) || !knownStatus(f.Status) {
-			return invalidOp("a status op needs a connection id and a known status")
+			return nil, invalidOp("a status op needs a connection id and a known status")
 		}
+		return f, nil
 	case OpTombstone:
 		var f TombstoneFields
 		if err := decodeStrict(b.Fields, &f); err != nil {
-			return err
+			return nil, err
 		}
 		if ValidateAccountName(f.Provider, f.Alias) != nil {
-			return invalidOp("a tombstone needs a valid provider and alias")
+			return nil, invalidOp("a tombstone needs a valid provider and alias")
 		}
+		return f, nil
 	case OpDefault:
 		var f DefaultFields
 		if err := decodeStrict(b.Fields, &f); err != nil {
-			return err
+			return nil, err
 		}
 		if !providerIDPattern.MatchString(f.Provider) || b.Record != f.Provider || !uuidPattern.MatchString(f.Account) {
-			return invalidOp("a default op names its provider as record and an account id")
+			return nil, invalidOp("a default op names its provider as record and an account id")
 		}
-	default:
-		return invalidOp("unknown kind")
+		return f, nil
 	}
-	return nil
+	return nil, invalidOp("unknown kind")
 }
 
 func decodeStrict(data json.RawMessage, into any) error {
@@ -146,8 +171,10 @@ func validateCredential(c CredentialFields) error {
 		return invalidOp("a refreshable access token never travels")
 	case c.Kind == KindAPIKey && (refreshable || c.AccessToken == ""):
 		return invalidOp("an API token has its token and no refresh token")
-	case !boundedText(c.AccessToken, maxOpToken) || !boundedText(c.RefreshToken, maxOpToken) || !boundedText(c.IssuerClientID, maxOpText):
+	case !boundedText(c.AccessToken, maxOpToken) || !boundedText(c.RefreshToken, maxOpToken) || !boundedText(c.IssuerClientID, maxOpToken):
 		return invalidOp("a credential field is too large")
+	case !c.ExpiresAt.IsZero() && (c.ExpiresAt.UTC().Year() < 2000 || c.ExpiresAt.UTC().Year() > 9999):
+		return invalidOp("the expiry is outside years 2000 to 9999")
 	}
 	return nil
 }

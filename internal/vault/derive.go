@@ -124,9 +124,10 @@ func (r *Replica) init() {
 	}
 }
 
-// Apply adds op; an op that fails validation is ignored.
+// Apply adds op in its canonical encoding; an op that fails validation is ignored.
 func (r *Replica) Apply(op Op) {
-	if validateOp(op) != nil {
+	op, err := canonicalOp(op)
+	if err != nil {
 		return
 	}
 	r.init()
@@ -278,8 +279,8 @@ func sortConflicts(conflicts []Conflict) {
 
 // resolveClients walks a root's client puts in merge order. A put that replaced the current client, or
 // sets the same client again, takes over; one that replaced something else was made without seeing
-// the current one and is kept as a conflict, unless a later put of its own line replaced it. A losing
-// line that comes to set the winner's client again is no longer in conflict.
+// the current one and is kept as a conflict, unless a later put of its own line replaced it. Whichever
+// line adopts the other's exact client, the conflict clears.
 func resolveClients(puts []clientPut) (ClientRecord, []clientPut) {
 	order := slices.Clone(puts)
 	sort.Slice(order, func(i, j int) bool { return order[i].At.less(order[j].At) })
@@ -306,7 +307,9 @@ func resolveClients(puts []clientPut) (ClientRecord, []clientPut) {
 	}
 	out := make([]clientPut, 0, len(lost))
 	for _, put := range lost {
-		out = append(out, put)
+		if !sameClient(*current, put) { // a line that ended on the winner's exact client is not in conflict
+			out = append(out, put)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Record < out[j].Record })
 	return ClientRecord{RecordID: current.Record, ClientFields: current.Fields}, out

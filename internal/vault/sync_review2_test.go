@@ -85,15 +85,11 @@ func TestAParkedTokenIsNotHandedToAnotherAccountReusingItsConnectionID(t *testin
 		Provider: "slack", Alias: "other", ConnectionID: acct.ConnectionID, Scopes: []string{}, Status: vault.AccountActive,
 		Credential: &vault.CredentialFields{Kind: vault.KindOAuth2, TokenType: "Bearer", RefreshHome: dev.ID, IssuerClientID: "client-1"}})
 
-	if err := s.MergeOps(ctx, []vault.Op{thief}, rotation); err != nil {
-		t.Fatal(err)
+	if err := s.MergeOps(ctx, []vault.Op{thief}, rotation); err == nil {
+		t.Error("an op reusing another account's connection id was accepted")
 	}
-	other, err := s.GetAccount(ctx, "slack", "other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cred, _ := s.GetCredential(ctx, other.ID); cred.RefreshToken != "" {
-		t.Error("a parked refresh token went to another account that reused its connection id")
+	if _, err := s.GetAccount(ctx, "slack", "other"); err == nil {
+		t.Error("the account that reused the connection id was stored")
 	}
 }
 
@@ -242,15 +238,7 @@ func TestUpgradingNormalisesLegacyRowsInsteadOfFailing(t *testing.T) {
 	_ = s.PutCredential(ctx, huge.ID, vault.Credential{AccessToken: accessToken, RefreshToken: refreshToken})
 	_ = s.Close()
 	db := rawDB(t, f.home)
-	if _, err := db.Exec(`
-		DROP TABLE sync_ops; DROP TABLE sync_conflicts; DROP TABLE credential_history; DROP TABLE home_refresh_tokens;
-		DROP TABLE sync_groups; DROP TABLE sync_record_groups;
-		DROP INDEX accounts_by_record;
-		ALTER TABLE accounts DROP COLUMN record_id; ALTER TABLE accounts DROP COLUMN connection_id;
-		ALTER TABLE oauth_clients DROP COLUMN record_id;
-		ALTER TABLE credentials DROP COLUMN issuer_client_id; ALTER TABLE credentials DROP COLUMN refresh_portable;
-		DELETE FROM meta WHERE key LIKE 'device_%' OR key LIKE 'sync_%';
-		UPDATE meta SET value = '5' WHERE key = 'schema_version'`); err != nil {
+	if _, err := db.Exec(downgradeToSchemaFive); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE credentials SET token_type = 'Bearer x9 secretish' WHERE account_id = ?`, odd.ID); err != nil {

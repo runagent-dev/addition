@@ -167,7 +167,8 @@ func identityNotAllowed(p *catalog.Provider) *Error {
 		"the identity URL of %s is not on one of its allowed hosts (api.allowed_hosts), so its access token cannot be sent there; nothing was sent", p.ID)}
 }
 
-// loadTarget loads the identity root's OAuth client and the scopes the app's alias already holds.
+// loadTarget loads the identity root's OAuth client and the scopes the app's alias already holds. An alias in
+// conflict is refused here, before any authorization starts.
 func loadTarget(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias string) (connectTarget, error) {
 	client, err := st.GetOAuthClient(ctx, provider.IdentityRoot)
 	if errors.Is(err, vault.ErrNotFound) {
@@ -179,6 +180,11 @@ func loadTarget(ctx context.Context, st *vault.Store, provider *catalog.Provider
 		return connectTarget{}, vaultError(err)
 	}
 	t := connectTarget{provider: provider, client: oauth.Client{ID: client.ClientID, Secret: client.ClientSecret}, alias: alias}
+	if conflict, err := st.AliasInConflict(ctx, provider.ID, alias); err != nil {
+		return connectTarget{}, vaultError(err)
+	} else if conflict {
+		return connectTarget{}, aliasConflict(provider.ID, alias)
+	}
 	existing, err := st.GetAccount(ctx, provider.ID, alias)
 	if err == nil {
 		t.accountScopes = existing.Scopes
