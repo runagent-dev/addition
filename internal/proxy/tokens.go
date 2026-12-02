@@ -65,7 +65,7 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 		return "", ErrAccountChanged
 	}
 	if acct.Status != vault.AccountActive {
-		return "", reauthError(ctx, m.Store, acct.ID)
+		return "", reauthError(ctx, m.Store, acct.ID, m.Provider.IdentityRoot)
 	}
 	cred, err := m.Store.GetCredential(ctx, acct.ID)
 	if errors.Is(err, vault.ErrNotFound) {
@@ -114,16 +114,30 @@ func (m *TokenManager) remember(c vault.Credential) {
 	}
 }
 
-// reauthError says the account must be reconnected: with a new token if its credential is an API key.
-func reauthError(ctx context.Context, store credentialReader, accountID int64) error {
-	if cred, err := store.GetCredential(ctx, accountID); err == nil && cred.Kind == vault.KindAPIKey {
+// reauthError says the account must be reconnected: with a new token if its credential is an API key, and
+// why, if its refresh token belongs to a replaced OAuth client.
+func reauthError(ctx context.Context, store credentialReader, accountID int64, root string) error {
+	cred, err := store.GetCredential(ctx, accountID)
+	if err != nil {
+		return ErrNeedsReauth
+	}
+	if cred.Kind == vault.KindAPIKey {
 		return ErrTokenRejected
+	}
+	if client, err := store.GetOAuthClient(ctx, root); err == nil && issuedByAnother(cred, client) {
+		return ErrClientChanged
 	}
 	return ErrNeedsReauth
 }
 
 type credentialReader interface {
 	GetCredential(ctx context.Context, accountID int64) (vault.Credential, error)
+	GetOAuthClient(ctx context.Context, provider string) (vault.OAuthClient, error)
+}
+
+// issuedByAnother reports whether cred's refresh token is stamped with a client other than client.
+func issuedByAnother(cred vault.Credential, client vault.OAuthClient) bool {
+	return cred.RefreshToken != "" && cred.IssuerClientID != "" && cred.IssuerClientID != client.ClientID
 }
 
 func (m *TokenManager) lastSeen(rejected string) seen {
@@ -176,7 +190,7 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			return nil
 		}
 		if acct.Status != vault.AccountActive {
-			failure = reauthError(ctx, tx, acct.ID)
+			failure = reauthError(ctx, tx, acct.ID, m.Provider.IdentityRoot)
 			return nil
 		}
 		cred, err := tx.GetCredential(ctx, acct.ID)
@@ -209,6 +223,10 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 		if err != nil {
 			return err
 		}
+		if issuedByAnother(cred, client) {
+			failure = ErrClientChanged
+			return recordRefreshFailure(ctx, tx, acct, true)
+		}
 		if m.BeforeExchange != nil {
 			m.BeforeExchange()
 		}
@@ -227,7 +245,7 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			}
 			return recordRefreshFailure(settle, tx, acct, isDeadGrant(err))
 		}
-		if err := storeRefreshed(settle, tx, acct, cred, fresh, m.now()); err != nil {
+		if err := storeRefreshed(settle, tx, acct, cred, client.ClientID, fresh, m.now()); err != nil {
 			return err
 		}
 		latest, err = tx.GetCredential(settle, acct.ID)
@@ -246,8 +264,10 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 	return latest.AccessToken, nil
 }
 
-func storeRefreshed(ctx context.Context, tx *vault.Tx, acct vault.Account, old vault.Credential, fresh oauth.Tokens, now time.Time) error {
-	next := vault.Credential{AccessToken: fresh.AccessToken, RefreshToken: old.RefreshToken, TokenType: old.TokenType}
+// storeRefreshed keeps the credential's connection; the client that refreshed it is its issuer from now on.
+func storeRefreshed(ctx context.Context, tx *vault.Tx, acct vault.Account, old vault.Credential, issuer string, fresh oauth.Tokens, now time.Time) error {
+	next := vault.Credential{AccessToken: fresh.AccessToken, RefreshToken: old.RefreshToken, TokenType: old.TokenType,
+		IssuerClientID: issuer, RefreshPortable: old.RefreshPortable}
 	if fresh.RefreshToken != "" {
 		next.RefreshToken = fresh.RefreshToken
 	}
@@ -257,7 +277,7 @@ func storeRefreshed(ctx context.Context, tx *vault.Tx, acct vault.Account, old v
 	if fresh.ExpiresIn > 0 {
 		next.ExpiresAt = now.Add(fresh.ExpiresIn)
 	}
-	if err := tx.PutCredential(ctx, acct.ID, next); err != nil {
+	if err := tx.RefreshCredential(ctx, acct.ID, next); err != nil {
 		return err
 	}
 	return tx.Audit(ctx, vault.RefreshEvent{AccountID: acct.ID, Outcome: vault.RefreshOK})

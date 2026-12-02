@@ -24,13 +24,14 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `identity-not-allowed` | 2 | Identity URL off the allowed hosts; nothing sent |
 | `revoke-affects-other-apps` | 2 | Add `--and-siblings`, or drop `--revoke` |
 | `account-required` | 2 | Pass `-a <alias>` or run `accounts default <app>:<alias>` |
+| `alias-conflict` | 2 | User runs `addition sync pick` |
 | `account-changed` | 2 | Repeat |
 | `bad-method`, `bad-path`, `bad-query`, `bad-header`, `forbidden-header`, `bad-data`, `body-too-large`, `bad-provider`, `bad-request` | 2 | Fix the call per `addition guide call` |
 | `host-not-allowed`, `path-not-allowed` | 2 | Only the app's own https hosts and paths |
 | `bad-output`, `file-exists`, `target-is-symlink`, `binary-response` | 2 | Fix the `-o` target; `--force` replaces; binary needs `-o` |
 | `not-connected`, `needs-reauth`, `legacy-account`, `scopes-not-granted` | 3 | `addition connect <app> --as <alias>`, ticking every permission; for a token account the same with `--token-stdin` and a new token |
 | `invalid-token` | 3 | The app refused the token and nothing was stored: create a new one where the message says, then `connect` again |
-| `client-changed` | 3 | The OAuth client was replaced mid-connect; run the same `connect` again |
+| `client-changed` | 3 | Client replaced: run the `connect` in the message |
 | `needs-action` | 3 | `addition doctor` found something for you to do; run its `next` command |
 | `access-denied`, `authorization-error` | 4 | Cancelled or refused; ask, then retry `connect` |
 | `token-exchange-rejected`, `identity-rejected`, `revoke-rejected`, `refresh-rejected` | 4 or 5 | Provider refused; check the OAuth client, reconnect |
@@ -38,7 +39,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `network`, `credential-echo` | 5 | Retry later |
 | `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
 | `log-unavailable` | 1 | Nothing was sent; retry |
-| `ui-unavailable` | 1 | `addition ui` could not start or reach its server (port in use, another one starting); the user retries it |
+| `ui-unavailable` | 1 | `addition ui` could not start or reach its server; the user retries it |
 | `vault-busy` | 1 | Another process holds the vault. A request may already have gone out (a renewal after a 401 can hit this): ask the user to check `addition log` before retrying a write |
 | `log-tampered` | 1 | The call log was changed outside addition: tell the user |
 | `not-initialized` | 2 | `addition init` |

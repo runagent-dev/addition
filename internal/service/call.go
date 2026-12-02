@@ -273,6 +273,10 @@ func callFailure(acct vault.Account, provider *catalog.Provider, err error) *Err
 	case errors.Is(err, proxy.ErrTokenRejected):
 		return &Error{Code: "needs-reauth", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
 			"the provider rejected the token of %s:%s; create a new one and run `%s`", acct.Provider, acct.Alias, reconnectCommand(provider, acct, vault.KindAPIKey))}
+	case errors.Is(err, proxy.ErrClientChanged):
+		return &Error{Code: "client-changed", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
+			"%s:%s was connected with a %s OAuth client that has since been replaced, so it is not refreshed with the new one; run `%s`",
+			acct.Provider, acct.Alias, provider.IdentityRoot, reconnectCommand(provider, acct, vault.KindOAuth2))}
 	case errors.Is(err, proxy.ErrNeedsReauth), errors.Is(err, proxy.ErrNoRefreshToken):
 		return &Error{Code: "needs-reauth", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
 			"%s:%s must be reconnected; run `%s`", acct.Provider, acct.Alias, reconnectCommand(provider, acct, vault.KindOAuth2))}
@@ -322,7 +326,16 @@ func (a *accountSession) app(ctx context.Context, name, alias string) (*catalog.
 }
 
 // callAccount picks the app's account a call uses: the alias, else the app's default, else its only account.
+// An alias another device's account also claims is refused until a person picks one.
 func (a *accountSession) callAccount(ctx context.Context, app *catalog.Provider, alias string) (vault.Account, error) {
+	acct, err := a.pickCallAccount(ctx, app, alias)
+	if err != nil {
+		return vault.Account{}, err
+	}
+	return acct, a.refuseConflict(ctx, acct)
+}
+
+func (a *accountSession) pickCallAccount(ctx context.Context, app *catalog.Provider, alias string) (vault.Account, error) {
 	if alias != "" {
 		acct, err := a.store.GetAccount(ctx, app.ID, alias)
 		if errors.Is(err, vault.ErrNotFound) {

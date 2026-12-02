@@ -79,7 +79,21 @@ func (a *accountSession) storedAccount(ctx context.Context, ref string) (vault.A
 	if err != nil {
 		return vault.Account{}, vaultError(err)
 	}
-	return acct, nil
+	return acct, a.refuseConflict(ctx, acct)
+}
+
+// refuseConflict refuses an alias that an account from another device also claims (§5.2 of docs/sync-plan.md).
+func (a *accountSession) refuseConflict(ctx context.Context, acct vault.Account) error {
+	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
+	if err != nil {
+		return vaultError(err)
+	}
+	if conflict {
+		return &Error{Code: "alias-conflict", Exit: ExitUsage, Message: fmt.Sprintf(
+			"%s:%s was created on two devices while they were apart, so it names two accounts; nothing was used. run `addition sync pick` to choose one",
+			acct.Provider, acct.Alias)}
+	}
+	return nil
 }
 
 func (a *accountSession) missingAccount(r accountRef) *Error {

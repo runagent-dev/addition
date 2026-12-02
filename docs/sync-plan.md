@@ -274,6 +274,31 @@ Vault changes in S1a, before anything syncs:
   reported by `sync status` and on any use of that alias (exit 2) until a human picks one with `sync pick`. Nothing is silently
   overwritten.
 
+### 5.2a What S1a pins
+
+Details the sections above leave open, fixed by S1a (`internal/vault`):
+
+- **Op body** (what S1b seals with GK, unchanged): `{"v":1,"hlc":{"wall":<unix ms>,"logical":<n>},"origin":"<device id>","record":"<id>","kind":"<kind>","fields":{…}}`.
+  `origin` and `hlc` are the first writer's and survive re-publishing. Kinds: `client` (record: client UUID; fields `root`,
+  `client_id`, `client_secret`, `replaces`), `connection` (record: account UUID; fields provider, alias, `connection_id`,
+  identity, subject, scopes, status and the credential's synced part), `status` (account UUID; `connection_id`, status),
+  `tombstone` (account UUID; provider, alias), `default` (record: provider id; the default account's UUID). Locally an op
+  is stored with its author and seq in the clear and its body sealed under the master key (AAD: author and seq).
+- **Credential in an op:** kind, token type and stamp, plus the refresh token, or `refresh_home` (a device id) when it
+  rotates, or, for a credential with no refresh token, its access token and expiry.
+- **The stamp is the OAuth `client_id`** that issued the refresh token, so re-adding the same client never strands a credential.
+- **Client conflicts** use `replaces`: a client add that replaced the root's current client (or sets the same id and
+  secret again) takes over; one that replaced something else was made without seeing it and is kept as a conflict.
+- **Alias conflicts:** the record whose first `connection` op is earliest holds the alias. Conflicts are derived, so
+  removing the holder hands the alias to the next claimant. A conflicted alias is refused on use (exit 2 `alias-conflict`).
+- **Tombstones** win over older writes only: a connection written after a removal brings the record back (last write wins).
+- **Status ops** apply only when they name the record's current connection and are newer than it.
+- **Upgrading a vault** gives every record its ids, makes the device keys and seeds the log from the existing data.
+  Existing credentials are unstamped, and their refresh tokens count as staying home until reconnected, since the vault
+  cannot tell which providers rotate; S1b can reclassify them from provider data when sync is turned on.
+- **Import** appends ops like any local write; bundles are unchanged and carry no stamp, so imported credentials are unstamped.
+- **Credential history** holds one entry per connection id, timed by its op.
+
 ### 5.3 Pairing and recovery
 
 ```bash

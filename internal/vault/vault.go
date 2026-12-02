@@ -105,6 +105,9 @@ func Init(ctx context.Context, env Env, opts InitOptions) (InitResult, error) {
 	if err := (ops{q: tx, key: key, vaultID: rec.vaultID}).sealGenesis(ctx); err != nil {
 		return InitResult{}, err
 	}
+	if err := (ops{q: tx, key: key, vaultID: rec.vaultID}).ensureDevice(ctx); err != nil {
+		return InitResult{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return InitResult{}, err
 	}

@@ -18,7 +18,7 @@ func TestRecordsGetStableUniqueIDs(t *testing.T) {
 	s, _ := newStore(t)
 	_ = s.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "id-1", ClientSecret: clientSecret})
 	a, _ := s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "work"})
-	b, _ := s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "home"})
+	_, _ = s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "home"})
 	_ = s.PutCredential(ctx, a.ID, vault.Credential{AccessToken: accessToken, RefreshToken: refreshToken})
 
 	client, _ := s.GetOAuthClient(ctx, "google")

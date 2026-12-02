@@ -361,7 +361,7 @@ func (s *Service) ImportVault(ctx context.Context, file string, o ImportOptions)
 		if err != nil {
 			return err
 		}
-		summary, err = plan.apply(ctx, tx)
+		summary, err = plan.apply(ctx, tx, c)
 		if err != nil {
 			return err
 		}
@@ -539,7 +539,7 @@ func apiKeyAccounts(ctx context.Context, tx *vault.Tx, accounts []vault.Account)
 	return out, nil
 }
 
-func (plan importPlan) apply(ctx context.Context, tx *vault.Tx) (ImportSummary, error) {
+func (plan importPlan) apply(ctx context.Context, tx *vault.Tx, c *catalog.Catalog) (ImportSummary, error) {
 	summary := ImportSummary{Skipped: plan.skipped, Replaced: []string{}, NeedsReauth: []string{}}
 	for _, cl := range plan.clients {
 		if err := tx.PutOAuthClient(ctx, vault.OAuthClient{Provider: cl.Provider, ClientID: cl.ClientID, ClientSecret: cl.ClientSecret}); err != nil {
@@ -572,7 +572,7 @@ func (plan importPlan) apply(ctx context.Context, tx *vault.Tx) (ImportSummary, 
 		}
 		if a.Credential != nil {
 			cred := vault.Credential{Kind: a.Credential.Kind, AccessToken: a.Credential.AccessToken, RefreshToken: a.Credential.RefreshToken,
-				TokenType: a.Credential.TokenType, ExpiresAt: a.Credential.ExpiresAt}
+				TokenType: a.Credential.TokenType, ExpiresAt: a.Credential.ExpiresAt, RefreshPortable: refreshPortable(c, a.Provider)}
 			if err := tx.PutCredential(ctx, created.ID, cred); err != nil {
 				return summary, err
 			}
@@ -607,6 +607,12 @@ func forgetRefreshToken(ctx context.Context, tx *vault.Tx, accountID int64) erro
 	if err != nil {
 		return err
 	}
-	cred.RefreshToken = ""
-	return tx.PutCredential(ctx, accountID, cred)
+	cred.RefreshToken, cred.IssuerClientID = "", ""
+	return tx.RefreshCredential(ctx, accountID, cred)
+}
+
+// refreshPortable reports whether the provider's refresh tokens may leave this device: it does not rotate them.
+func refreshPortable(c *catalog.Catalog, provider string) bool {
+	p, ok := c.Provider(provider)
+	return ok && p.OAuth2 != nil && !p.OAuth2.RotatesRefreshTokens()
 }
