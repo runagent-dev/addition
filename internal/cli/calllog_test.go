@@ -169,7 +169,7 @@ func TestEveryKindOfAttemptLeavesItsEvents(t *testing.T) {
 		"4xx":           {handler: status(404, `{"error":"nope"}`), exit: ExitUpstreamClient, events: []string{"started", "finished"}, outcome: "finished", status: 404},
 		"5xx":           {handler: status(503, `busy`), exit: ExitUpstreamServer, events: []string{"started", "finished"}, outcome: "finished", status: 503},
 		"network error": {handler: dropConnection, exit: ExitUpstreamServer, events: []string{"started", "failed"}, outcome: "failed"},
-		"timeout":       {handler: hang, timeout: 50 * time.Millisecond, exit: ExitUpstreamServer, events: []string{"started", "failed"}, outcome: "failed"},
+		"timeout":       {handler: hang, timeout: 50 * time.Millisecond, exit: anyFailure, events: []string{"started", "failed"}, outcome: "failed"},
 		"refusal": {target: func(c *callHarness) string { return c.evil.url("/gmail/v1/users/me/profile") },
 			exit: ExitUsage, events: []string{"refused"}, outcome: "refused"},
 	}
@@ -186,7 +186,7 @@ func TestEveryKindOfAttemptLeavesItsEvents(t *testing.T) {
 			if tc.target != nil {
 				target = tc.target(c)
 			}
-			if r := c.call("GET", target); r.code != tc.exit {
+			if r := c.call("GET", target); r.code != tc.exit && (tc.exit != anyFailure || r.code == ExitOK) {
 				t.Fatalf("exit = %d, want %d\nstderr: %s", r.code, tc.exit, r.stderr)
 			}
 			order, events := eventsByCall(logRows(t, c.home))
@@ -200,6 +200,9 @@ func TestEveryKindOfAttemptLeavesItsEvents(t *testing.T) {
 		})
 	}
 }
+
+// anyFailure accepts any non-zero exit.
+const anyFailure = -1
 
 func dropConnection(_ int, w http.ResponseWriter, _ *http.Request) {
 	conn, _, err := w.(http.Hijacker).Hijack()

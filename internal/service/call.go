@@ -135,15 +135,29 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	if err != nil {
 		return nil, err
 	}
+	calls := s.newCallLog(a, provider, acct, req, f.Notices)
 	target, err := proxy.ResolveURL(provider.API, f.Path, f.Query)
+	if err == nil {
+		calls.aimAt(a.catalog, target)
+		err = proxy.CheckTarget(provider.API, target, s.d.LoopbackProviders)
+	}
 	if err != nil {
-		return nil, callRequestError(err)
+		failure := requestFailure(err)
+		calls.refuse(ctx, target, f.Path, failure)
+		return nil, failure
 	}
 
 	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
 	token, err := tokens.Access(ctx)
 	if err != nil {
-		return nil, callFailure(acct, provider, err)
+		failure := callFailure(acct, provider, err)
+		if failure.Code != "interrupted" {
+			calls.refuse(ctx, target, f.Path, failure)
+		}
+		return nil, failure
+	}
+	if err := calls.start(ctx, target, token); err != nil {
+		return nil, err
 	}
 	engine := &proxy.Engine{
 		Client: s.d.HTTPClient, API: provider.API, AuthMethod: tokens.AuthMethod(), AllowCleartext: s.d.LoopbackProviders,
@@ -151,17 +165,22 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	}
 	resp, err := engine.Do(ctx, proxy.Request{Method: req.method, URL: target, Header: req.header, Body: req.body}, token)
 	if err != nil {
+		failure := callFailure(acct, provider, err)
+		calls.fail(ctx, failure)
 		if attempted, sent := errors.AsType[*proxy.Attempted](err); sent {
 			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
 		}
-		return nil, callFailure(acct, provider, err)
+		return nil, failure
 	}
 	defer resp.Body.Close()
 	if f.Status != nil {
 		f.Status(resp.Status)
 	}
 	s.recordCall(ctx, f.Notices, a.store, acct, req.method, resp.Status)
+	body := captureBody(resp, req.out != nil && resp.Status >= 200 && resp.Status <= 299)
+	resp.Body = body
 	saved, err := deliver(ctx, w, req.method, resp, req.out)
+	calls.finish(ctx, resp, body)
 	return saved, sealCallError(ctx, err)
 }
 
@@ -187,6 +206,10 @@ func (s *Service) recordCall(ctx context.Context, notices io.Writer, st *vault.S
 }
 
 func callRequestError(err error) error {
+	return requestFailure(err)
+}
+
+func requestFailure(err error) *Error {
 	if reqErr, ok := errors.AsType[*proxy.RequestError](err); ok {
 		return &Error{Code: reqErr.Code, Message: reqErr.Message, Exit: ExitUsage}
 	}
@@ -194,7 +217,7 @@ func callRequestError(err error) error {
 }
 
 // callFailure maps token and transport failures to exit codes. Every message is addition's own.
-func callFailure(acct vault.Account, provider *catalog.Provider, err error) error {
+func callFailure(acct vault.Account, provider *catalog.Provider, err error) *Error {
 	var refused *oauth.ProviderError
 	var tokenNet *oauth.NetworkError
 	var apiNet *proxy.NetworkError
@@ -221,7 +244,7 @@ func callFailure(acct vault.Account, provider *catalog.Provider, err error) erro
 		return &Error{Code: "network", Message: err.Error(), Exit: ExitUpstreamServer}
 	}
 	if reqErr, ok := errors.AsType[*proxy.RequestError](err); ok {
-		return callRequestError(reqErr)
+		return requestFailure(reqErr)
 	}
 	return vaultError(err)
 }

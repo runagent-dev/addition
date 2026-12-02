@@ -35,6 +35,8 @@ func newCallCmd(s *service.Service) *cobra.Command {
 			"3 when the account must be reconnected. A response that repeats the access token is withheld\n" +
 			"(credential-echo, exit 5), and so is one with any content coding\n" +
 			"(unsupported-encoding).\n\n" +
+			"Every call is recorded in the call log before it is sent, never with a token; only the user can read it\n" +
+			"(`addition log`). If it cannot be recorded, nothing is sent (log-unavailable, exit 1).\n\n" +
 			"-a is optional when the app has one account connected or a default is set.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

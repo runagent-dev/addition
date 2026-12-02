@@ -35,6 +35,6 @@ addition call google-calendar -a work POST /calendar/v3/calendars/primary/events
 
 ## Exit codes
 
-0 ok · 1 internal (addition failed, a `call` was interrupted, vault busy) · 2 usage (bad arguments, unknown app, path not allowed) · 3 not connected or needs reconnecting (`addition connect`) · 4 upstream 4xx or 3xx · 5 upstream 5xx, network, or a refused response (`unsupported-encoding`, `credential-echo`) · 6 policy denied (reserved).
+0 ok · 1 internal (addition failed, a `call` was interrupted, vault busy, the call could not be logged) · 2 usage (bad arguments, unknown app, path not allowed) · 3 not connected or needs reconnecting (`addition connect`) · 4 upstream 4xx or 3xx · 5 upstream 5xx, network, or a refused response (`unsupported-encoding`, `credential-echo`) · 6 policy denied.
 
 Codes and fixes: `addition guide errors`. Paginate with the API's own `pageToken`. Request bodies are capped at 64 MiB.

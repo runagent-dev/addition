@@ -40,6 +40,12 @@ type Deps struct {
 	BeforeRemoveCommit func()
 	// AfterSiblingSelection runs in a revoking remove once the grant's siblings are chosen, before the revocation.
 	AfterSiblingSelection func()
+	// BeforeCallLog runs just before a call's started event is written.
+	BeforeCallLog func()
+	// Caller reports who is running the command, for the call log; nil records nobody.
+	Caller func() Caller
+	// PollInterval is how often `log --follow` looks for new events.
+	PollInterval time.Duration
 
 	// Limits; zero means the default.
 	VerifyTimeout  time.Duration
@@ -80,6 +86,9 @@ func New(d Deps) *Service {
 	}
 	if d.AuditTimeout == 0 {
 		d.AuditTimeout = 5 * time.Second
+	}
+	if d.PollInterval == 0 {
+		d.PollInterval = time.Second
 	}
 	if d.MaxRequestBody == 0 {
 		d.MaxRequestBody = 64 << 20

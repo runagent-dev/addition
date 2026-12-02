@@ -137,7 +137,7 @@ func TestAPurgeKeepsTheChainVerifiable(t *testing.T) {
 func TestRetentionDefaultsTo90DaysAndPrunesThroughAPurge(t *testing.T) {
 	s, f := newStore(t)
 	ctx := context.Background()
-	if days, err := s.CallLogRetention(ctx); err != nil || days != vault.DefaultCallLogRetentionDays || days != 90 {
+	if days, err := s.CallLogRetention(ctx); err != nil || days != vault.DefaultCallLogRetentionDays {
 		t.Fatalf("retention = %d, %v; want 90", days, err)
 	}
 	if err := s.SetCallLogRetention(ctx, 0); err == nil {

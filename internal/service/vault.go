@@ -18,9 +18,8 @@ import (
 // maxBundleBytes bounds what `vault import` reads; a real bundle is a few kilobytes.
 const maxBundleBytes = 16 << 20
 
-// requireHuman refuses unless a person is at the terminal: a bundle is every token behind a passphrase,
-// so an agent must not be able to make or load one.
-func (s *Service) requireHuman(what string) error {
+// RequireHuman refuses unless a person is at the terminal, for commands an agent must never run.
+func (s *Service) RequireHuman(what string) error {
 	if s.d.Prompter == nil || !s.d.Prompter.Interactive() {
 		return &Error{Code: "human-only", Exit: ExitPolicyDenied,
 			Message: what + " needs a person at a terminal; run it yourself in a shell, not through an agent"}
@@ -57,7 +56,7 @@ type ExportSummary struct {
 // terminal only. With Output "-" the bundle goes to w and the summary to the terminal, and no summary is
 // returned; otherwise the bundle goes to the file and the summary is returned.
 func (s *Service) ExportVault(ctx context.Context, o ExportOptions, w io.Writer) (*ExportSummary, error) {
-	if err := s.requireHuman("vault export"); err != nil {
+	if err := s.RequireHuman("vault export"); err != nil {
 		return nil, err
 	}
 	tty, closeTTY, err := s.terminal()
@@ -147,7 +146,7 @@ func outsideDataDir(env vault.Env, output string) error {
 		home = resolved
 	}
 	if rel, err := filepath.Rel(home, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "the bundle cannot go in addition's data dir; write it somewhere else"}
+		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "the file cannot go in addition's data dir; write it somewhere else"}
 	}
 	return nil
 }
@@ -260,35 +259,40 @@ func selectAccounts(all []vault.Account, only []string) ([]vault.Account, error)
 	return out, nil
 }
 
-// writeBundle writes the bundle 0600. Without --force it never replaces a file; with it the new file
-// is renamed over the old one, so a failure leaves the old one whole.
+// writeBundle writes the bundle to w for "-", else to its file.
 func writeBundle(w io.Writer, o ExportOptions, data []byte) error {
 	if o.Output == "-" {
 		_, err := w.Write(data)
 		return err
 	}
+	return writePrivateFile(o.Output, o.Force, data)
+}
+
+// writePrivateFile writes data 0600. Without force it never replaces a file; with it the new file
+// is renamed over the old one, so a failure leaves the old one whole.
+func writePrivateFile(path string, force bool, data []byte) error {
 	fail := func(err error) error {
-		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "writing " + o.Output + ": " + err.Error()}
+		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "writing " + path + ": " + err.Error()}
 	}
-	if !o.Force {
-		f, err := os.OpenFile(o.Output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if !force {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if errors.Is(err, os.ErrExist) {
-			return &Error{Code: "file-exists", Exit: ExitUsage, Message: o.Output + " exists; pass --force to replace it"}
+			return &Error{Code: "file-exists", Exit: ExitUsage, Message: path + " exists; pass --force to replace it"}
 		}
 		if err != nil {
 			return fail(err)
 		}
 		created, statErr := f.Stat()
 		if err := writeAndSync(f, data); err != nil {
-			// Remove only the file this export created, never one swapped in at that path since.
-			if now, err := os.Lstat(o.Output); statErr == nil && err == nil && os.SameFile(created, now) {
-				_ = os.Remove(o.Output)
+			// Remove only the file this write created, never one swapped in at that path since.
+			if now, err := os.Lstat(path); statErr == nil && err == nil && os.SameFile(created, now) {
+				_ = os.Remove(path)
 			}
 			return fail(err)
 		}
 		return nil
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(o.Output), ".addition-bundle-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".addition-*")
 	if err != nil {
 		return fail(err)
 	}
@@ -300,7 +304,7 @@ func writeBundle(w io.Writer, o ExportOptions, data []byte) error {
 	if err := writeAndSync(tmp, data); err != nil {
 		return fail(err)
 	}
-	if err := os.Rename(tmp.Name(), o.Output); err != nil {
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fail(err)
 	}
 	return nil
@@ -327,7 +331,7 @@ type ImportOptions struct {
 // ImportVault opens the bundle in file with a passphrase read from the terminal and adds its clients and
 // accounts, creating the vault first if there is none; for a person at a terminal only.
 func (s *Service) ImportVault(ctx context.Context, file string, o ImportOptions) (ImportSummary, error) {
-	if err := s.requireHuman("vault import"); err != nil {
+	if err := s.RequireHuman("vault import"); err != nil {
 		return ImportSummary{}, err
 	}
 	data, err := readBundleFile(file)
