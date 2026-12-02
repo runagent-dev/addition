@@ -497,6 +497,10 @@ func copyBody(ctx context.Context, dst io.Writer, src io.Reader) error {
 	if err != nil {
 		return &Error{Code: "output", Exit: ExitInternal, Message: "writing output: " + err.Error()}
 	}
+	if ctx.Err() != nil {
+		// A cancelled transport can end the body with a clean EOF; the body may then be cut short.
+		return interrupted()
+	}
 	return nil
 }
 

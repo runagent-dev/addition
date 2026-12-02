@@ -162,7 +162,7 @@ func verifyToken(ctx context.Context, s *Service, provider *catalog.Provider, al
 	if identity == nil {
 		return oauth.Identity{}, nil
 	}
-	return readIdentity(ctx, resp, identity, token)
+	return readIdentity(checked, resp, identity, token)
 }
 
 func sendVerification(ctx context.Context, s *Service, provider *catalog.Provider, token string) (*proxy.Response, error) {
@@ -208,6 +208,9 @@ func readIdentity(ctx context.Context, resp *proxy.Response, identity *catalog.A
 	}
 	guard := proxy.NewEchoGuard(resp.Tokens)
 	body, err := io.ReadAll(io.LimitReader(guard.Reader(io.LimitReader(resp.Body, maxIdentityBody+int64(guard.Lookahead()))), maxIdentityBody))
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err() // a body cut off by the check's deadline can still end in a clean EOF
+	}
 	switch {
 	case errors.Is(err, proxy.ErrCredentialEcho):
 		return oauth.Identity{}, credentialEcho()
