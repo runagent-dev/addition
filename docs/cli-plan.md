@@ -455,7 +455,8 @@ design, the milestones (M7c, U0–U6) and the rules it changes are in `docs/ui-p
 
 Export/import, end-to-end encrypted sync through a mailbox that can read nothing, a broker for machines that should hold
 no credentials, then optional hosted pieces. Design, milestones (S0–S2b, H1, H2) and rule changes are in
-`docs/sync-plan.md`. S0 (export/import) ships before the UI track's U0.
+`docs/sync-plan.md`. Phase 4 and the UI track interleave: S0 (export/import) ships before U0, and
+`docs/sync-plan.md` §9 gives the order of the rest.
 
 - WhatsApp research: Business Cloud API vs the unofficial (whatsmeow)
   route, and its ToS risk.
