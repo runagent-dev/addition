@@ -102,7 +102,7 @@ func Init(ctx context.Context, env Env, opts InitOptions) (InitResult, error) {
 	if err := (ops{q: tx, now: env.Now}).Audit(ctx, InitEvent{KeySource: source}); err != nil {
 		return InitResult{}, err
 	}
-	if err := (ops{q: tx, key: key, vaultID: rec.vaultID}).sealGenesisHead(ctx); err != nil {
+	if err := (ops{q: tx, key: key, vaultID: rec.vaultID}).sealGenesis(ctx); err != nil {
 		return InitResult{}, err
 	}
 	if err := tx.Commit(); err != nil {

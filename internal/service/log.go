@@ -137,6 +137,9 @@ func (l *callLogSession) loadAccounts(ctx context.Context) error {
 
 // logError reports a tampered call log as such, and any other vault failure as usual.
 func logError(err error) *Error {
+	if _, partial := errors.AsType[*vault.PurgeStoppedError](err); partial && errors.Is(err, vault.ErrCallLogTampered) {
+		return &Error{Code: "log-tampered", Exit: ExitInternal, Message: err.Error()}
+	}
 	if errors.Is(err, vault.ErrCallLogTampered) {
 		return &Error{Code: "log-tampered", Exit: ExitInternal, Message: err.Error() + "; nothing was removed"}
 	}

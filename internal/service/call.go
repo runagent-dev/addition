@@ -176,6 +176,7 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	}
 
 	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
+	calls.obtained = tokens.Obtained
 	token, err := tokens.Access(ctx)
 	if err != nil {
 		failure := callFailure(acct, provider, err)

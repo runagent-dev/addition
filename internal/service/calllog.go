@@ -84,6 +84,8 @@ type callLog struct {
 	unsure bool
 	// grant marks a target that is one of the provider's OAuth endpoints.
 	grant bool
+	// obtained reports the tokens this process got for the account, such as a renewal's, straight from the token manager.
+	obtained func() []string
 }
 
 // newCallLog starts the record of a call; provider and acct may be unknown (nil, zero) for a refusal.
@@ -149,6 +151,9 @@ func isGrantEndpoint(p *catalog.Provider, target *url.URL) bool {
 // and returns all of them in each form a URL, header or body may carry them.
 func (l *callLog) secrets(ctx context.Context, sent ...string) []string {
 	l.seen = append(l.seen, sent...)
+	if l.obtained != nil {
+		l.seen = append(l.seen, l.obtained()...)
+	}
 	held, err := l.store.AllSecrets(ctx)
 	l.unsure = l.unsure || err != nil
 	l.seen = append(l.seen, held...)
@@ -237,11 +242,13 @@ func (l *callLog) refuse(ctx context.Context, c *catalog.Catalog, target *url.UR
 	} else if parsed, err := url.Parse(withoutUserinfo(rawPath)); err == nil {
 		l.row.Host = parsed.Host
 	}
-	d := l.request(target, rawPath, l.secrets(ctx))
-	d.Query, d.RequestBody = "", nil
-	l.row.RequestTruncated = false
-	d.Reason, d.Error = failure.Code, failure.Message
-	l.settle(ctx, vault.CallRefused, d)
+	l.settle(ctx, vault.CallRefused, func(secrets []string) CallDetails {
+		d := l.request(target, rawPath, secrets)
+		d.Query, d.RequestBody = "", nil
+		l.row.RequestTruncated = false
+		d.Reason, d.Error = failure.Code, failure.Message
+		return d
+	})
 }
 
 // start commits the started event; when it cannot, nothing may be sent.
@@ -298,40 +305,48 @@ func (l *callLog) sealed(event string, d CallDetails, secrets []string) (vault.C
 // fail records a call that got no usable response; status is the last one the API answered with, 0 if none.
 func (l *callLog) fail(ctx context.Context, failure *Error, status int, attempts []int) {
 	l.row.Status = status
-	l.settle(ctx, vault.CallFailed, CallDetails{Reason: failure.Code, Error: failure.Message, Attempts: attempts})
+	l.settle(ctx, vault.CallFailed, func([]string) CallDetails {
+		return CallDetails{Reason: failure.Code, Error: failure.Message, Attempts: attempts}
+	})
 }
 
 // finish records the response: its status, headers and what addition read of its body, and why delivering
 // it failed, if it did.
 func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCapture, failure *Error) {
-	secrets := l.secrets(ctx, resp.Tokens...)
+	l.seen = append(l.seen, resp.Tokens...)
 	l.row.Status = resp.Status
 	l.row.ResponseBytes = body.read
-	d := CallDetails{Attempts: resp.Attempts}
-	if !l.grant {
-		d.ResponseHeaders = scrubHeader(resp.Header, secrets)
-		d.ResponseBody = body.recorded(resp.Header.Get("Content-Type"), secrets, !l.unsure)
-	}
-	l.row.ResponseTruncated = d.ResponseBody != nil && d.ResponseBody.Truncated
-	if failure != nil {
-		d.Reason, d.Error = failure.Code, failure.Message
-	}
-	l.settle(ctx, vault.CallFinished, d)
+	l.settle(ctx, vault.CallFinished, func(secrets []string) CallDetails {
+		d := CallDetails{Attempts: resp.Attempts}
+		if !l.grant {
+			d.ResponseHeaders = scrubHeader(resp.Header, secrets)
+			d.ResponseBody = body.recorded(resp.Header.Get("Content-Type"), secrets, !l.unsure)
+		}
+		l.row.ResponseTruncated = d.ResponseBody != nil && d.ResponseBody.Truncated
+		if failure != nil {
+			d.Reason, d.Error = failure.Code, failure.Message
+		}
+		return d
+	})
 }
 
 // finishUnread records a response addition received but never read, such as a 401 whose token could not be
 // renewed: its status, every attempt and why the call stopped, with no headers or body.
 func (l *callLog) finishUnread(ctx context.Context, status int, attempts []int, failure *Error) {
 	l.row.Status = status
-	l.settle(ctx, vault.CallFinished, CallDetails{Attempts: attempts, Reason: failure.Code, Error: failure.Message})
+	l.settle(ctx, vault.CallFinished, func([]string) CallDetails {
+		return CallDetails{Attempts: attempts, Reason: failure.Code, Error: failure.Message}
+	})
 }
 
 // settle writes a closing event whatever ctx says, within AuditTimeout, then prunes past the retention.
-// The call has happened by now, so a failed write is a notice, not an error.
-func (l *callLog) settle(ctx context.Context, event string, d CallDetails) {
+// The credential scan runs under that same detached deadline, so a cancelled call keeps its details;
+// build makes them from the secrets. The call has happened by now, so a failed write is a notice, not an error.
+func (l *callLog) settle(ctx context.Context, event string, build func(secrets []string) CallDetails) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.s.d.AuditTimeout)
 	defer cancel()
-	row, err := l.sealed(event, d, l.secrets(ctx))
+	secrets := l.secrets(ctx)
+	row, err := l.sealed(event, build(secrets), secrets)
 	if !l.startAt.IsZero() {
 		row.DurationMS = l.s.now().Sub(l.startAt).Milliseconds()
 	}

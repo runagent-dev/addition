@@ -134,8 +134,12 @@ func (o ops) callLogHeadValue(id int64, rowHash string) string {
 // genesisHead is the head of a log that never held a row.
 func (o ops) genesisHead() string { return o.callLogHeadValue(0, "") }
 
-func (o ops) sealGenesisHead(ctx context.Context) error {
-	return setMeta(ctx, o.q, metaCallLogHead, o.genesisHead())
+// sealGenesis starts a call log: the genesis head and the default retention, both authenticated.
+func (o ops) sealGenesis(ctx context.Context) error {
+	if err := setMeta(ctx, o.q, metaCallLogHead, o.genesisHead()); err != nil {
+		return err
+	}
+	return o.setCallLogRetention(ctx, DefaultCallLogRetentionDays)
 }
 
 // checkedHead is the row_hash the next row links to: the newest row's, once the head's MAC holds, the head
@@ -479,12 +483,12 @@ func (s *Store) CallLogRetention(ctx context.Context) (int, error) {
 	return days, err
 }
 
-// callLogRetention reads the retention; one whose MAC fails reads as the default, so a forged record cannot
-// make pruning remove more.
+// callLogRetention reads the retention record. One that is missing or whose MAC fails is not authentic and
+// reads as the default, which nothing prunes by.
 func (o ops) callLogRetention(ctx context.Context) (days int, authentic bool, err error) {
 	raw, err := getMeta(ctx, o.q, metaCallLogRetention)
 	if errors.Is(err, ErrNotFound) {
-		return DefaultCallLogRetentionDays, true, nil
+		return DefaultCallLogRetentionDays, false, nil
 	}
 	if err != nil {
 		return 0, false, err
@@ -518,13 +522,29 @@ func (s *Store) PurgeCalls(ctx context.Context, before time.Time) (int64, error)
 	return s.purgeInBatches(ctx, func(*Tx) (time.Time, error) { return before, nil })
 }
 
-// PruneCalls purges the rows older than the retention.
+// PruneCalls purges the rows older than the retention. Without an authentic retention record it prunes
+// nothing and reports the record as tampered.
 func (s *Store) PruneCalls(ctx context.Context) (int64, error) {
 	return s.purgeInBatches(ctx, func(tx *Tx) (time.Time, error) {
-		days, _, err := tx.callLogRetention(ctx)
+		days, authentic, err := tx.callLogRetention(ctx)
+		if err == nil && !authentic {
+			err = fmt.Errorf("%w (its retention record)", ErrCallLogTampered)
+		}
 		return tx.now().AddDate(0, 0, -days), err
 	})
 }
+
+// PurgeStoppedError is a purge that earlier batches had already advanced, Removed rows, when Err stopped it.
+type PurgeStoppedError struct {
+	Removed int64
+	Err     error
+}
+
+func (e *PurgeStoppedError) Error() string {
+	return fmt.Sprintf("%v; %d rows were removed before it", e.Err, e.Removed)
+}
+
+func (e *PurgeStoppedError) Unwrap() error { return e.Err }
 
 // callPurgeBatch is the most rows one purge transaction removes, so the writer lock is never held for long.
 var callPurgeBatch = 1000
@@ -542,15 +562,23 @@ func (s *Store) purgeInBatches(ctx context.Context, cutoff func(*Tx) (time.Time,
 		if end, err = tx.purgeEnd(ctx, before); err != nil || end < 1 {
 			return err
 		}
-		total, more, err = tx.purgeBatch(ctx, end)
+		removed, next, err := tx.purgeBatch(ctx, end)
+		if err == nil {
+			total, more = removed, next
+		}
 		return err
 	})
 	for err == nil && more {
 		err = s.WithImmediateTx(ctx, func(tx *Tx) error {
 			removed, next, err := tx.purgeBatch(ctx, end)
-			total, more = total+removed, next
+			if err == nil {
+				total, more = total+removed, next
+			}
 			return err
 		})
+	}
+	if err != nil && total > 0 {
+		err = &PurgeStoppedError{Removed: total, Err: err}
 	}
 	return total, err
 }
@@ -575,12 +603,7 @@ func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more boo
 	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
 		return 0, false, err
 	}
-	limit := min(end, first.Int64+int64(callPurgeBatch)-1)
-	last, err := o.purgeBoundary(ctx, limit)
-	for err == nil && last < first.Int64 && limit < end {
-		limit = min(end, limit+int64(callPurgeBatch))
-		last, err = o.purgeBoundary(ctx, limit)
-	}
+	last, err := o.purgeBoundary(ctx, min(end, first.Int64+int64(callPurgeBatch)-1))
 	if err != nil || last < first.Int64 {
 		return 0, false, err
 	}

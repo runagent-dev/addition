@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +35,14 @@ type TokenManager struct {
 	mu        sync.Mutex
 	handedOut *seen
 	method    string
+	obtained  []string
+}
+
+// Obtained lists every access and refresh token this manager has read or received, oldest first.
+func (m *TokenManager) Obtained() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.obtained)
 }
 
 // AuthMethod is how the credential last handed out was obtained: catalog.MethodOAuth2 or MethodAPIKey.
@@ -98,6 +107,11 @@ func (m *TokenManager) remember(c vault.Credential) {
 	defer m.mu.Unlock()
 	m.handedOut = &seen{revision: c.Revision, haveRevision: true}
 	m.method = c.Kind
+	for _, token := range []string{c.AccessToken, c.RefreshToken} {
+		if token != "" && !slices.Contains(m.obtained, token) {
+			m.obtained = append(m.obtained, token)
+		}
+	}
 }
 
 // reauthError says the account must be reconnected: with a new token if its credential is an API key.

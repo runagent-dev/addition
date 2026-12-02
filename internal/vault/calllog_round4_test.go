@@ -47,8 +47,8 @@ func TestAForgedRetentionIsIgnoredAndReported(t *testing.T) {
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`); err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := s.PruneCalls(context.Background()); err != nil || removed != 0 {
-		t.Errorf("PruneCalls = %d, %v; want a forged 1-day retention ignored for the 90-day default", removed, err)
+	if removed, err := s.PruneCalls(context.Background()); removed != 0 || !errors.Is(err, vault.ErrCallLogTampered) {
+		t.Errorf("PruneCalls = %d, %v; want no pruning at all under a forged retention, reported as tamper", removed, err)
 	}
 	if _, err := s.VerifyCallLog(context.Background()); !errors.Is(err, vault.ErrCallLogTampered) || !strings.Contains(err.Error(), "retention") {
 		t.Errorf("verify = %v, want the retention record reported", err)

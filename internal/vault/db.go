@@ -199,9 +199,12 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 	return tx.Commit()
 }
 
-// sealMigratedGenesis writes the genesis head of an initialised vault's new call log. An empty vault has
-// no key yet; init seals its genesis head with the key it creates.
+// sealMigratedGenesis starts an initialised vault's new call log: its genesis head and retention record.
+// A head already present is left for verify to judge. An empty vault has no key yet; init seals them.
 func sealMigratedGenesis(ctx context.Context, tx *sql.Tx, unlockKey func(initRecords) (crypto.Key, error)) error {
+	if _, err := getMeta(ctx, tx, metaCallLogHead); err == nil || !errors.Is(err, ErrNotFound) {
+		return err
+	}
 	if _, err := getMeta(ctx, tx, metaVaultID); errors.Is(err, ErrNotFound) {
 		return nil
 	} else if err != nil {
@@ -215,7 +218,7 @@ func sealMigratedGenesis(ctx context.Context, tx *sql.Tx, unlockKey func(initRec
 	if err != nil {
 		return fmt.Errorf("upgrading the vault needs its master key: %w", err)
 	}
-	return ops{q: tx, key: key, vaultID: rec.vaultID}.sealGenesisHead(ctx)
+	return ops{q: tx, key: key, vaultID: rec.vaultID}.sealGenesis(ctx)
 }
 
 func schemaVersion(ctx context.Context, q querier) (int, error) {
