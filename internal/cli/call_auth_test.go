@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/runagent-dev/addition/internal/vault"
 )
 
 func TestCallRefreshesAnExpiredTokenBeforeSending(t *testing.T) {
@@ -239,5 +241,21 @@ func TestCallGivesUpAfterThreeThrottleRetries(t *testing.T) {
 		if d <= 0 || d > 30*time.Second {
 			t.Errorf("wait %s is outside (0, 30s]", d)
 		}
+	}
+}
+
+// An imported or synced credential arrives with a refresh token and no access token; it must be refreshed,
+// never sent with an empty Authorization.
+func TestCallRefreshesACredentialThatHasNoAccessToken(t *testing.T) {
+	c := newCallHarness(t)
+	c.replaceCredential("gmail", "work", vault.Credential{RefreshToken: fakeRefreshToken})
+
+	c.mustRun("call", "gmail", "-a", "work", "GET", "/x")
+
+	if c.google.refreshCount() != 1 {
+		t.Fatalf("refresh grants = %d, want 1", c.google.refreshCount())
+	}
+	if got := c.api.requests()[0].Header.Get("Authorization"); got != "Bearer "+refreshedAccessPrefix+"0001" {
+		t.Errorf("Authorization = %q, want the refreshed token", got)
 	}
 }
