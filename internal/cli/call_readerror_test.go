@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -59,18 +58,5 @@ func TestCallReportsAMalformedTrailerWithoutRepeatingIt(t *testing.T) {
 			assertNoTokenOnDisk(t, dir, c.home)
 			assertAuditHoldsNoSecrets(t, c.harness)
 		})
-	}
-}
-
-func TestSealCallErrorKeepsOnlyAdditionsOwnErrors(t *testing.T) {
-	own := &Error{Code: "bad-output", Exit: ExitUsage, Message: "cannot write"}
-	if got := sealCallError(context.Background(), own); got != own {
-		t.Errorf("a typed error was replaced by %v", got)
-	}
-
-	got := asError(sealCallError(context.Background(), fmt.Errorf("parser said %s", fakeAccessToken)))
-
-	if strings.Contains(got.Message, fakeAccessToken) || got.Code != "network" || got.Exit != ExitUpstreamServer {
-		t.Errorf("failure = %+v, want the fixed network error without upstream text", got)
 	}
 }

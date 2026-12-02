@@ -1,4 +1,4 @@
-package cli
+package service
 
 import (
 	"fmt"
@@ -41,8 +41,8 @@ func missingScopes(want, have []string) []string {
 	return missing
 }
 
-// appProvider resolves name, a provider id or toolkit command, to a connectable app.
-func appProvider(c *catalog.Catalog, name string) (*catalog.Provider, error) {
+// ResolveApp resolves name, a provider id or toolkit command, to a connectable app.
+func ResolveApp(c *catalog.Catalog, name string) (*catalog.Provider, error) {
 	p, ok := lookupProvider(c, name)
 	if !ok {
 		return nil, &Error{Code: "unknown-provider", Exit: ExitUsage, Message: "unknown provider (see `addition providers`)"}

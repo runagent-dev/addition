@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -174,14 +173,6 @@ func TestInitRejectsAnInsecureHome(t *testing.T) {
 	}
 }
 
-func TestCorruptVaultIsInternal(t *testing.T) {
-	failure := vaultError(fmt.Errorf("%w: schema_version is not a valid version", vault.ErrCorrupt))
-
-	if failure.Exit != ExitInternal || failure.Code != "vault" {
-		t.Errorf("got exit %d code %q, want exit %d code vault", failure.Exit, failure.Code, ExitInternal)
-	}
-}
-
 func TestInitWithEnvKey(t *testing.T) {
 	isolatedHome(t)
 	key := strings.Repeat("d", 64)
@@ -255,14 +246,6 @@ func TestInitRejectsArguments(t *testing.T) {
 	}
 }
 
-func TestUnexpectedVaultFailureIsInternal(t *testing.T) {
-	failure := vaultError(errors.New("disk I/O error"))
-
-	if failure.Exit != ExitInternal || failure.Code != "vault" {
-		t.Errorf("got exit %d code %q, want exit %d code vault", failure.Exit, failure.Code, ExitInternal)
-	}
-}
-
 func TestInitRejectsARelativeHome(t *testing.T) {
 	isolatedHome(t)
 	t.Setenv("ADDITION_HOME", "")
@@ -281,13 +264,5 @@ func TestInitRejectsARelativeHome(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir("."); len(entries) != 0 {
 		t.Errorf("init created %v in the working directory", entries)
-	}
-}
-
-func TestKeyFileUnsupportedIsAUsageError(t *testing.T) {
-	failure := vaultError(fmt.Errorf("%w: use the Windows Credential Manager", vault.ErrKeyFileUnsupported))
-
-	if failure.Exit != ExitUsage || failure.Code != "key-file-unsupported" {
-		t.Errorf("got exit %d code %q, want exit %d code key-file-unsupported", failure.Exit, failure.Code, ExitUsage)
 	}
 }

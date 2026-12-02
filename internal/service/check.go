@@ -1,4 +1,4 @@
-package cli
+package service
 
 import (
 	"context"
@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"time"
-
-	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/oauth"
@@ -18,38 +16,15 @@ import (
 // expiringWindow is how close to expiry an access token counts as expiring.
 const expiringWindow = 5 * time.Minute
 
-// newAuthCmd is the deprecated `addition auth check`, hidden from help and running `addition accounts check`.
-func newAuthCmd(d deps) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:    "auth",
-		Short:  "Deprecated: use `addition accounts check`",
-		Hidden: true,
-		Args:   cobra.NoArgs,
-		RunE:   func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
-	cmd.AddCommand(newAccountsCheckCmd(d))
-	return cmd
+// CheckOptions select the accounts `accounts check` reports: those Refs names (<app>:<alias>), or all
+// when it is empty. Live also asks the provider whether each token works.
+type CheckOptions struct {
+	Refs []string
+	Live bool
 }
 
-func newAccountsCheckCmd(d deps) *cobra.Command {
-	var live bool
-	check := &cobra.Command{
-		Use:   "check [<app>:<alias>] [--live]",
-		Short: "Report each account's token and scope status as JSON",
-		Long: "Report, from the vault alone, whether each account has tokens, whether the access token\n" +
-			"has expired, and whether its granted scopes cover its app's (scopes_ready, missing_scopes).\n" +
-			"It does not call the provider.\n\n" +
-			"With --live, also refresh an expiring token and ask the provider's identity endpoint whether\n" +
-			"the token works: each row gains live (true or false) and live_reason, a short code such as\n" +
-			"ok, needs-reauth, token-rejected or network. A refresh is recorded like any other.",
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error { return runAccountsCheck(cmd, d, args, live) },
-	}
-	check.Flags().BoolVar(&live, "live", false, "verify each token with the provider")
-	return check
-}
-
-type accountCheck struct {
+// AccountCheck is one account's token and scope status.
+type AccountCheck struct {
 	Provider        string     `json:"provider"`
 	Alias           string     `json:"alias"`
 	Connected       bool       `json:"connected"`
@@ -65,40 +40,44 @@ type accountCheck struct {
 	LiveReason      string     `json:"live_reason,omitempty"`
 }
 
-func runAccountsCheck(cmd *cobra.Command, d deps, args []string, live bool) error {
-	ctx := cmd.Context()
-	a, err := openAccountSession(ctx, d)
+// CheckAccounts reports, from the vault alone unless Live, whether each account's tokens and scopes are in place.
+func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountCheck, error) {
+	live := o.Live
+	a, err := s.openAccountSession(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer a.store.Close()
 	var accts []vault.Account
-	if len(args) == 1 {
-		acct, err := a.account(ctx, args[0])
+	for _, ref := range o.Refs {
+		acct, err := a.account(ctx, ref)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		accts = []vault.Account{acct}
-	} else if accts, err = a.store.ListAccounts(ctx, ""); err != nil {
-		return vaultError(err)
+		accts = append(accts, acct)
 	}
-	rows := []accountCheck{}
+	if len(o.Refs) == 0 {
+		if accts, err = a.store.ListAccounts(ctx, ""); err != nil {
+			return nil, vaultError(err)
+		}
+	}
+	rows := []AccountCheck{}
 	for _, acct := range accts {
 		reason := ""
 		if live {
-			reason = a.liveCheck(ctx, d, acct)
+			reason = a.liveCheck(ctx, s, acct)
 			if acct, err = a.store.GetAccount(ctx, acct.Provider, acct.Alias); err != nil {
-				return vaultError(err)
+				return nil, vaultError(err)
 			}
 		}
 		cred, found, err := a.credential(ctx, acct)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
-		row := accountCheck{
+		row := AccountCheck{
 			Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: a.statusOf(acct),
-			AccessToken: accessTokenState(cred, found, d.now()), ExpiresAt: expiryOf(cred),
+			AccessToken: accessTokenState(cred, found, s.now()), ExpiresAt: expiryOf(cred),
 			HasRefreshToken: cred.RefreshToken != "", Scopes: acct.Scopes, ScopesReady: ready, MissingScopes: missing,
 		}
 		if live {
@@ -107,7 +86,7 @@ func runAccountsCheck(cmd *cobra.Command, d deps, args []string, live bool) erro
 		}
 		rows = append(rows, row)
 	}
-	return writeJSON(cmd.OutOrStdout(), rows)
+	return rows, nil
 }
 
 func accessTokenState(cred vault.Credential, found bool, now time.Time) string {
@@ -130,7 +109,7 @@ const liveOK = "ok"
 // works. The result is a reason code addition chose, never provider text. The endpoint and the header
 // follow the kind of the one credential read that supplied the token, so a credential replaced
 // meanwhile by another kind is never sent where the old one belonged.
-func (a *accountSession) liveCheck(ctx context.Context, d deps, acct vault.Account) string {
+func (a *accountSession) liveCheck(ctx context.Context, s *Service, acct vault.Account) string {
 	provider, found := a.catalog.Provider(acct.Provider)
 	if found && !a.catalog.Connectable(provider.ID) {
 		return "legacy-account"
@@ -139,34 +118,34 @@ func (a *accountSession) liveCheck(ctx context.Context, d deps, acct vault.Accou
 		return "no-identity-endpoint"
 	}
 	if a.kindOf(ctx, acct) != vault.KindAPIKey {
-		if refusal := oauthIdentityRefusal(provider, d); refusal != "" {
+		if refusal := oauthIdentityRefusal(provider, s); refusal != "" {
 			return refusal
 		}
 	}
-	tokens := &proxy.TokenManager{Store: a.store, Client: d.httpClient, Provider: provider, Account: acct, Now: d.now}
-	if d.beforeLiveToken != nil {
-		d.beforeLiveToken()
+	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
+	if s.d.BeforeLiveToken != nil {
+		s.d.BeforeLiveToken()
 	}
 	token, err := tokens.Access(ctx)
 	if err != nil {
 		return liveTokenReason(err)
 	}
 	if tokens.AuthMethod() == vault.KindAPIKey {
-		return liveCheckToken(ctx, d, provider, acct, token)
+		return liveCheckToken(ctx, s, provider, acct, token)
 	}
-	if refusal := oauthIdentityRefusal(provider, d); refusal != "" {
+	if refusal := oauthIdentityRefusal(provider, s); refusal != "" {
 		return refusal
 	}
-	_, err = oauth.FetchIdentity(ctx, d.httpClient, provider, token)
+	_, err = oauth.FetchIdentity(ctx, s.d.HTTPClient, provider, token)
 	return liveIdentityReason(err)
 }
 
 // oauthIdentityRefusal says why an OAuth token cannot be checked at the provider's identity endpoint, or "".
-func oauthIdentityRefusal(provider *catalog.Provider, d deps) string {
+func oauthIdentityRefusal(provider *catalog.Provider, s *Service) string {
 	switch {
 	case provider.OAuth2 == nil || provider.OAuth2.Identity == nil:
 		return "no-identity-endpoint"
-	case !identityURLAllowed(provider, d.loopbackProviders):
+	case !identityURLAllowed(provider, s.d.LoopbackProviders):
 		return "identity-not-allowed"
 	}
 	return ""
@@ -218,13 +197,13 @@ func liveIdentityReason(err error) string {
 // The request goes through the call engine, so the host and path allow-lists apply. With an identity
 // schema the answer is read as connect reads it (bounded, echo-guarded, within the deadline) and must hold
 // the subject and display fields. A token is never refreshed, and a rejection does not change the account.
-func liveCheckToken(ctx context.Context, d deps, provider *catalog.Provider, acct vault.Account, token string) string {
+func liveCheckToken(ctx context.Context, s *Service, provider *catalog.Provider, acct vault.Account, token string) string {
 	if provider.APIKey == nil {
 		return "no-identity-endpoint"
 	}
-	checked, cancel := context.WithTimeout(ctx, verifyTimeout)
+	checked, cancel := context.WithTimeout(ctx, s.d.VerifyTimeout)
 	defer cancel()
-	resp, err := sendVerification(checked, d, provider, token)
+	resp, err := sendVerification(checked, s, provider, token)
 	if err != nil {
 		return liveVerificationReason(err)
 	}

@@ -238,8 +238,8 @@ stale: the next refresh gets `invalid_grant`, and the account is marked
 ### 2.5 `addition call`
 
 `addition call <app> [-a <alias>] <METHOD> <path> [--query k=v]… [--data @file|-|<json>] [-H 'Name: value']… [-o file] [--force]`
-sends one authenticated request to an app's API. It lives in `internal/proxy`; `internal/cli/call.go` is the
-thin command.
+sends one authenticated request to an app's API. It lives in `internal/proxy`; `internal/service/call.go` drives
+it and `internal/cli/call.go` is the thin command.
 
 **Account.** The app comes first, as a provider id or toolkit command (`google-chat`, `drive`); there is no
 `--provider` flag and nothing is inferred. A call without an app is `app-required` (exit `2`, naming the connected

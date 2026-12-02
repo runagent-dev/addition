@@ -1,4 +1,4 @@
-package cli
+package service
 
 import (
 	"bufio"
@@ -9,9 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
-
-	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/oauth"
@@ -22,58 +19,54 @@ import (
 // maxTokenBytes bounds the line read for a token; real tokens are far shorter.
 const maxTokenBytes = 16 << 10
 
-// verifyTimeout bounds one token check, from the request to the last byte of the identity response.
-var verifyTimeout = 15 * time.Second
-
 // maxIdentityBody bounds the identity response read to learn who a token belongs to.
 const maxIdentityBody = 1 << 20
 
 // connectWithToken stores an account for provider from a token the user created. The token is
 // read, shape-checked and proved with one GET through the request engine before anything is stored.
-func connectWithToken(cmd *cobra.Command, d deps, provider *catalog.Provider, f connectFlags) error {
-	ctx := cmd.Context()
-	s, err := d.openVault(ctx)
+func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provider, f ConnectOptions) (*ConnectResult, error) {
+	st, err := s.openVault(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer s.Close()
-	token, err := readToken(cmd, d, provider, f)
+	defer st.Close()
+	token, err := s.readToken(ctx, provider, f)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if token != "" && strings.Contains(f.alias, token) {
-		return &Error{Code: "invalid-account", Exit: ExitUsage, Message: "an alias must not contain a credential; nothing was sent"}
+	if token != "" && strings.Contains(f.Alias, token) {
+		return nil, &Error{Code: "invalid-account", Exit: ExitUsage, Message: "an alias must not contain a credential; nothing was sent"}
 	}
 	if err := checkTokenShape(provider.APIKey, token); err != nil {
-		return err
+		return nil, err
 	}
-	who, err := verifyToken(ctx, d, provider, f.alias, token)
+	who, err := verifyToken(ctx, s, provider, f.Alias, token)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	result, err := storeTokenAccount(ctx, s, provider, f.alias, token, who)
+	result, err := storeTokenAccount(ctx, st, provider, f.Alias, token, who)
 	if err != nil {
-		return commitError(err)
+		return nil, commitError(err)
 	}
-	return writeJSON(cmd.OutOrStdout(), result)
+	return &result, nil
 }
 
 // readToken gets the token from standard input, the named environment variable, or a prompt.
 // Without a flag it asks only a person at a terminal, and never when input is piped.
-func readToken(cmd *cobra.Command, d deps, provider *catalog.Provider, f connectFlags) (string, error) {
+func (s *Service) readToken(ctx context.Context, provider *catalog.Provider, f ConnectOptions) (string, error) {
 	switch {
-	case f.tokenStdin:
-		return readTokenLine(cmd.Context(), cmd.InOrStdin())
-	case f.tokenEnv != "":
-		value, set := d.lookupEnv(f.tokenEnv)
+	case f.TokenStdin:
+		return readTokenLine(ctx, f.Stdin)
+	case f.TokenEnv != "":
+		value, set := s.lookupEnv(f.TokenEnv)
 		if !set {
 			return "", &Error{Code: "token-env-unset", Exit: ExitUsage, Message: "the environment variable named by --token-env is not set"}
 		}
 		return strings.TrimSpace(value), nil
-	case d.prompter != nil && d.prompter.Interactive():
-		return promptToken(cmd, d.prompter, provider, f.alias)
+	case s.d.Prompter != nil && s.d.Prompter.Interactive():
+		return promptToken(f.Notices, s.d.Prompter, provider, f.Alias)
 	}
-	return "", tokenRequired(provider, f.alias)
+	return "", tokenRequired(provider, f.Alias)
 }
 
 func tokenRequired(provider *catalog.Provider, alias string) *Error {
@@ -87,9 +80,12 @@ func tokenRequired(provider *catalog.Provider, alias string) *Error {
 		key.CreateURL, provider.ID, alias, env)}
 }
 
-// promptToken explains where to create the token on stderr, then reads it without echo.
-func promptToken(cmd *cobra.Command, prompter secretPrompter, provider *catalog.Provider, alias string) (string, error) {
-	key, out := provider.APIKey, cmd.ErrOrStderr()
+// promptToken explains on out where to create the token, then reads it without echo.
+func promptToken(out io.Writer, prompter SecretPrompter, provider *catalog.Provider, alias string) (string, error) {
+	key := provider.APIKey
+	if out == nil {
+		out = io.Discard
+	}
 	fmt.Fprintf(out, "Create a token for %s at %s\n", provider.Name, key.CreateURL)
 	for _, step := range key.Instructions {
 		fmt.Fprintf(out, "  - %s\n", step)
@@ -150,10 +146,10 @@ func checkTokenShape(key *catalog.APIKey, token string) error {
 
 // verifyToken proves token with one GET of the app's identity endpoint, or its probe path, through
 // the engine `addition call` uses: the host and path allow-lists, the echo guard and no redirects apply.
-func verifyToken(ctx context.Context, d deps, provider *catalog.Provider, alias, token string) (oauth.Identity, error) {
-	checked, cancel := context.WithTimeout(ctx, verifyTimeout)
+func verifyToken(ctx context.Context, s *Service, provider *catalog.Provider, alias, token string) (oauth.Identity, error) {
+	checked, cancel := context.WithTimeout(ctx, s.d.VerifyTimeout)
 	defer cancel()
-	resp, err := sendVerification(checked, d, provider, token)
+	resp, err := sendVerification(checked, s, provider, token)
 	if err != nil {
 		return oauth.Identity{}, err
 	}
@@ -171,16 +167,16 @@ func verifyToken(ctx context.Context, d deps, provider *catalog.Provider, alias,
 	return readIdentity(ctx, resp, identity, token)
 }
 
-func sendVerification(ctx context.Context, d deps, provider *catalog.Provider, token string) (*proxy.Response, error) {
+func sendVerification(ctx context.Context, s *Service, provider *catalog.Provider, token string) (*proxy.Response, error) {
 	target, err := verificationURL(provider)
 	if err != nil {
 		return nil, callRequestError(err)
 	}
 	engine := &proxy.Engine{
-		Client: d.httpClient, API: provider.API, AuthMethod: catalog.MethodAPIKey, SingleAttempt: true,
-		AllowCleartext: d.loopbackProviders, Now: d.now, Sleep: d.sleep,
+		Client: s.d.HTTPClient, API: provider.API, AuthMethod: catalog.MethodAPIKey, SingleAttempt: true,
+		AllowCleartext: s.d.LoopbackProviders, Now: s.now, Sleep: s.d.Sleep,
 	}
-	header := http.Header{"Accept": {"application/json"}, "User-Agent": {"addition/" + currentBuild().Version}}
+	header := http.Header{"Accept": {"application/json"}, "User-Agent": {s.userAgent()}}
 	resp, err := engine.Do(ctx, proxy.Request{Method: http.MethodGet, URL: target, Header: header}, token)
 	if err != nil {
 		return nil, verificationFailure(err)
@@ -234,9 +230,9 @@ func readIdentity(ctx context.Context, resp *proxy.Response, identity *catalog.A
 
 // storeTokenAccount creates the account, or rebinds the alias to the same subject, and replaces
 // its credential with the token, in one transaction with the connect audit row.
-func storeTokenAccount(ctx context.Context, s *vault.Store, provider *catalog.Provider, alias, token string, who oauth.Identity) (connectResult, error) {
-	result := connectResult{Provider: provider.ID, Alias: alias, Identity: who.Display, Scopes: []string{}, Method: catalog.MethodAPIKey}
-	err := s.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias, token string, who oauth.Identity) (ConnectResult, error) {
+	result := ConnectResult{Provider: provider.ID, Alias: alias, Identity: who.Display, Scopes: []string{}, Method: catalog.MethodAPIKey}
+	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		acct, created, err := bindTokenAccount(ctx, tx, provider, alias, who)
 		if err != nil {
 			return err

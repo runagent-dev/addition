@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/runagent-dev/addition/internal/catalog"
+	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/internal/vault"
 	"github.com/runagent-dev/addition/shared"
 )
@@ -54,11 +54,29 @@ func productionDeps() deps {
 	}
 }
 
-// secretPrompter asks a person for a secret without echoing it.
-type secretPrompter interface {
-	// Interactive reports whether a person is at the terminal, so asking can work.
-	Interactive() bool
-	ReadSecret() (string, error)
+type secretPrompter = service.SecretPrompter
+
+// Package-level so tests can shorten or shrink them; service.New fills in the same defaults.
+var (
+	verifyTimeout         = 15 * time.Second
+	probeTimeout          = defaultProbeTimeout
+	auditTimeout          = 5 * time.Second
+	maxRequestBody  int64 = 64 << 20
+	linkInDirectory       = func(dir *os.Root, oldName, newName string) error { return dir.Link(oldName, newName) }
+)
+
+const defaultProbeTimeout = service.DefaultProbeTimeout
+
+// service builds the service the commands call from these edges.
+func (d deps) service() *service.Service {
+	return service.New(service.Deps{
+		CatalogFS: d.catalogFS, GuideFS: d.guideFS, Env: d.env, HTTPClient: d.httpClient,
+		OpenBrowser: d.openBrowser, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
+		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
+		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
+		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
+		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory,
+	})
 }
 
 // terminalPrompter reads from the controlling terminal on fd.
@@ -70,24 +88,6 @@ func (p terminalPrompter) ReadSecret() (string, error) {
 	secret, err := term.ReadPassword(p.fd)
 	return string(secret), err
 }
-
-// lookupEnv reads the process environment through the injected one.
-func (d deps) lookupEnv(name string) (string, bool) {
-	if d.env.LookupEnv == nil {
-		return os.LookupEnv(name)
-	}
-	return d.env.LookupEnv(name)
-}
-
-func (d deps) loadCatalog() (*catalog.Catalog, error) {
-	c, err := catalog.LoadWithOptions(d.catalogFS, catalog.Options{AllowHostPorts: d.loopbackProviders})
-	if err != nil {
-		return nil, &Error{Code: "catalog", Message: err.Error(), Exit: ExitInternal}
-	}
-	return c, nil
-}
-
-func (d deps) now() time.Time { return d.env.Now() }
 
 // terminal is where to write for the person at the keyboard, never stdout or stderr, which an agent may read.
 func (d deps) terminal() (io.Writer, func(), error) {
@@ -103,14 +103,6 @@ func (d deps) terminal() (io.Writer, func(), error) {
 		return nil, nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "cannot open the terminal to show this to you"}
 	}
 	return f, func() { _ = f.Close() }, nil
-}
-
-func (d deps) openVault(ctx context.Context) (*vault.Store, error) {
-	s, err := vault.Open(ctx, d.env)
-	if err != nil {
-		return nil, vaultError(err)
-	}
-	return s, nil
 }
 
 // openSystemBrowser hands url to the platform's launcher and reports, later, how it exited.

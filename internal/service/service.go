@@ -1,0 +1,129 @@
+// Package service holds the logic of every addition command, returning typed results and typed errors
+// so the CLI and other front ends stay thin callers.
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/catalog"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+// Deps are the edges of the process the service touches; tests swap them for fakes.
+type Deps struct {
+	CatalogFS       fs.FS
+	GuideFS         fs.FS
+	Env             vault.Env
+	HTTPClient      *http.Client
+	OpenBrowser     func(url string) (exited <-chan error)
+	LoopbackTimeout time.Duration
+	// Sleep replaces waiting between retries.
+	Sleep func(ctx context.Context, d time.Duration) error
+	// Prompter reads a secret from a person at a terminal; nil means there is none, and nothing is ever asked.
+	Prompter SecretPrompter
+	// Terminal opens where to write what only the person at the keyboard may see; nil means there is no terminal.
+	Terminal func() (w io.Writer, closeFn func(), err error)
+	// Version is addition's version, sent as the User-Agent and reported by doctor and the guide.
+	Version string
+	// LoopbackProviders lets providers list host:port API hosts and be reached over http; tests only.
+	LoopbackProviders bool
+
+	// BeforeLiveToken and BeforeRemoveCommit are for tests: they run just before the credential a live check
+	// reads, and just before `accounts remove` takes the writer lock, so a test can change the vault in that window.
+	BeforeLiveToken    func()
+	BeforeRemoveCommit func()
+	// AfterSiblingSelection runs in a revoking remove once the grant's siblings are chosen, before the revocation.
+	AfterSiblingSelection func()
+
+	// Limits; zero means the default.
+	VerifyTimeout  time.Duration
+	ProbeTimeout   time.Duration
+	AuditTimeout   time.Duration
+	MaxRequestBody int64
+	// LinkInDirectory publishes a file without replacing one; tests swap it for a file system without hard links.
+	LinkInDirectory func(dir *os.Root, oldName, newName string) error
+}
+
+// SecretPrompter asks a person for a secret without echoing it.
+type SecretPrompter interface {
+	// Interactive reports whether a person is at the terminal, so asking can work.
+	Interactive() bool
+	ReadSecret() (string, error)
+}
+
+// Service runs addition's commands against one set of Deps.
+type Service struct {
+	d Deps
+}
+
+// New returns a Service over d, filling unset limits with their defaults.
+func New(d Deps) *Service {
+	if d.Env.Now == nil {
+		d.Env.Now = time.Now
+	}
+	if d.VerifyTimeout == 0 {
+		d.VerifyTimeout = 15 * time.Second
+	}
+	if d.ProbeTimeout == 0 {
+		d.ProbeTimeout = DefaultProbeTimeout
+	}
+	if d.AuditTimeout == 0 {
+		d.AuditTimeout = 5 * time.Second
+	}
+	if d.MaxRequestBody == 0 {
+		d.MaxRequestBody = 64 << 20
+	}
+	if d.LinkInDirectory == nil {
+		d.LinkInDirectory = func(dir *os.Root, oldName, newName string) error { return dir.Link(oldName, newName) }
+	}
+	return &Service{d: d}
+}
+
+// lookupEnv reads the process environment through the injected one.
+func (s *Service) lookupEnv(name string) (string, bool) {
+	if s.d.Env.LookupEnv == nil {
+		return os.LookupEnv(name)
+	}
+	return s.d.Env.LookupEnv(name)
+}
+
+func (s *Service) loadCatalog() (*catalog.Catalog, error) {
+	c, err := catalog.LoadWithOptions(s.d.CatalogFS, catalog.Options{AllowHostPorts: s.d.LoopbackProviders})
+	if err != nil {
+		return nil, &Error{Code: "catalog", Message: err.Error(), Exit: ExitInternal}
+	}
+	return c, nil
+}
+
+func (s *Service) now() time.Time { return s.d.Env.Now() }
+
+// terminal is where to write for the person at the keyboard, never stdout or stderr, which an agent may read.
+func (s *Service) terminal() (io.Writer, func(), error) {
+	if s.d.Terminal == nil {
+		return nil, nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "cannot open the terminal to show this to you"}
+	}
+	return s.d.Terminal()
+}
+
+func (s *Service) openVault(ctx context.Context) (*vault.Store, error) {
+	st, err := vault.Open(ctx, s.d.Env)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	return st, nil
+}
+
+func (s *Service) userAgent() string { return "addition/" + s.d.Version }
+
+// writeJSON prints v without HTML escaping, so URLs stay copyable.
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
+}
