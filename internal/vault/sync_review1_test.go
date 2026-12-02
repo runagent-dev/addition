@@ -3,7 +3,6 @@ package vault_test
 import (
 	"context"
 	"encoding/json"
-	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -47,7 +46,7 @@ func losingDevice(t *testing.T) (a, b *vault.Store) {
 	_ = a.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: accessToken, RefreshToken: refreshToken, RefreshPortable: true})
 	mine, _ := b.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "work"})
 	_ = b.PutCredential(ctx, mine.ID, vault.Credential{AccessToken: "xoxp-cached", RefreshToken: homeRefresh, IssuerClientID: "client-b"})
-	if err := b.MergeOps(ctx, opsOf(t, a)); err != nil {
+	if err := b.MergeOps(ctx, opsOf(t, a), rotation); err != nil {
 		t.Fatal(err)
 	}
 	if conflicts, _ := b.Conflicts(ctx); len(conflicts) != 1 {
@@ -92,13 +91,13 @@ func TestAHomeRefreshTokenIsNotReattachedUnderAnotherStamp(t *testing.T) {
 	}
 	future := testNow.Add(time.Hour).UnixMilli()
 
-	if err := s.MergeOps(ctx, []vault.Op{restamp(1, future, "client-2")}); err != nil {
+	if err := s.MergeOps(ctx, []vault.Op{restamp(1, future, "client-2")}, rotation); err != nil {
 		t.Fatal(err)
 	}
 	if cred, _ := s.GetCredential(ctx, acct.ID); cred.RefreshToken != "" {
 		t.Error("a home refresh token issued by client-1 was relabelled as client-2's")
 	}
-	if err := s.MergeOps(ctx, []vault.Op{restamp(2, future+1, "client-1")}); err != nil {
+	if err := s.MergeOps(ctx, []vault.Op{restamp(2, future+1, "client-1")}, rotation); err != nil {
 		t.Fatal(err)
 	}
 	if cred, _ := s.GetCredential(ctx, acct.ID); cred.RefreshToken != homeRefresh {
@@ -109,7 +108,7 @@ func TestAHomeRefreshTokenIsNotReattachedUnderAnotherStamp(t *testing.T) {
 func TestEveryLocalWriteLeavesTheStateARebuildWouldGive(t *testing.T) {
 	d := newDevice(t, "laptop", 77)
 	_, other := losingDevice(t)
-	if err := d.s.MergeOps(context.Background(), opsOf(t, other)); err != nil {
+	if err := d.s.MergeOps(context.Background(), opsOf(t, other), rotation); err != nil {
 		t.Fatal(err)
 	}
 	for range 60 {
@@ -164,30 +163,14 @@ func TestCredentialHistoryMergesPerConnectionWhateverTheOrder(t *testing.T) {
 	}
 	x, _ := newStore(t)
 	y, _ := newStore(t)
-	_ = x.MergeOps(ctx, ops)
+	_ = x.MergeOps(ctx, ops, rotation)
 	for _, op := range reversed {
-		_ = y.MergeOps(ctx, []vault.Op{op})
+		_ = y.MergeOps(ctx, []vault.Op{op}, rotation)
 	}
 	hx, _ := x.CredentialHistory(ctx)
 	hy, _ := y.CredentialHistory(ctx)
 	if !reflect.DeepEqual(hx, hy) || !reflect.DeepEqual(hx, local) {
 		t.Errorf("history differs by arrival order:\n%+v\n%+v\n%+v", local, hx, hy)
-	}
-}
-
-func TestTheHLCCarriesIntoTheWallTimeInsteadOfWrapping(t *testing.T) {
-	ctx := context.Background()
-	s, _ := newStore(t)
-	future := testNow.Add(time.Hour).UnixMilli()
-	remote := mkOp(t, tid("remote"), 1, future, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: tid("rec-x")})
-	remote.Body.HLC.Logical = math.MaxUint32
-	if err := s.MergeOps(ctx, []vault.Op{remote}); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "after"})
-	ops := opsOf(t, s)
-	if got := ops[len(ops)-1].Body.HLC; got != (vault.HLC{Wall: future + 1}) {
-		t.Errorf("HLC after a maxed counter = %v, want the next millisecond with the counter reset", got)
 	}
 }
 
@@ -245,7 +228,7 @@ func TestMalformedOpsAreRefusedWhole(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, _ := newStore(t)
 			before := len(opsOf(t, s))
-			if err := s.MergeOps(ctx, []vault.Op{valid, bad}); err == nil {
+			if err := s.MergeOps(ctx, []vault.Op{valid, bad}, rotation); err == nil {
 				t.Fatal("a malformed op was accepted")
 			}
 			if len(opsOf(t, s)) != before {

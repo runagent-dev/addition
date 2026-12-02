@@ -296,17 +296,27 @@ Details the sections above leave open, fixed by S1a (`internal/vault`):
 - **Upgrading a vault** gives every record its ids, makes the device keys and seeds the log from the existing data.
   Existing credentials are unstamped. Their refresh tokens are kept home until the first command after the upgrade
   reads the catalog and marks those of non-rotating providers portable (once, recorded); every refresh classifies again.
-- **Home refresh tokens** are parked in a device-local sealed table by connection id and issuing client, apart from the
-  account row. A rebuild reattaches one only to its own connection under the same stamp, so an account that loses
-  its alias and later wins it back gets its token again.
-- **Local writes re-derive:** a transaction that appended ops rebuilds the tables from the log before it commits, so
-  alias ownership and conflicts after a local removal or `vault import --replace` are what a rebuild gives.
+- **Home refresh tokens** are parked in a device-local sealed table by connection id, sealed with the account
+  record, provider and issuing client they belong to. One is reattached only when all four match, so an account that
+  loses its alias and later wins it back gets its token again, and nothing else can claim it.
+- **Incremental application:** the merge state is kept sealed per group (each alias, identity root and default, named
+  in the clear only by a keyed hash). Each new op, local or merged, is applied to the groups it touches and only those
+  are re-resolved, in the same transaction; `RebuildFromLog` replays the whole log and is the reference they must equal.
+  Materialising frees every alias that changes hands before taking any, so swaps never collide.
 - **Validation:** every op is checked before it is stored or applied (UUID ids, known kind and status, valid provider
-  and alias, the credential shapes above, a short word as token type, size caps); one bad op refuses its whole batch.
-- **HLC:** a full logical counter carries into the next millisecond.
-- **Import** appends ops like any local write; bundles are unchanged and carry no stamp, so imported credentials are unstamped.
+  and alias, the credential shapes above, a known token type: Bearer, MAC, DPoP or N_A, size caps, a logical counter
+  below 2^31); a merged op dated more than 24 hours ahead, or carrying a refresh token of a provider the catalog says
+  rotates (unknown counts as rotating), is refused too. One bad op refuses its whole batch.
+- **HLC:** a logical counter at its bound carries into the next millisecond.
+- **Conflicts** are keyed by kind and record id, so one record can lose an alias and a client at once.
+- **Upgrades** normalise legacy rows (token types, long identities); a value too large to sync is dropped, the account
+  needs a reconnect, and `doctor` shows why. Export bundles now carry each credential's issuing client (an optional
+  field; older bundles import unstamped).
+- **Revocation siblings** are only accounts whose grant can share the revoked one's client: a sibling stamped with
+  another client is left alone, and an unstamped one is marked but listed as `unverified_issuer`.
+- **Import** appends ops like any local write and keeps the stamp a bundle carries.
 - **Credential history** holds one entry per connection id: the time of its first op, the fields of its newest, and
-  the newest issuer known, so arrival order never changes it.
+  the newest issuer known, ties broken as derivation breaks them, so arrival order never changes it.
 
 ### 5.3 Pairing and recovery
 

@@ -82,6 +82,13 @@ func (a *accountSession) storedAccount(ctx context.Context, ref string) (vault.A
 	return acct, a.refuseConflict(ctx, acct)
 }
 
+// inConflict reports whether the account's alias is in conflict; an unreadable conflict list counts as one,
+// so a credential is never sent on a guess.
+func (a *accountSession) inConflict(ctx context.Context, acct vault.Account) bool {
+	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
+	return err != nil || conflict
+}
+
 // refuseConflict refuses an alias that an account from another device also claims (§5.2 of docs/sync-plan.md).
 func (a *accountSession) refuseConflict(ctx context.Context, acct vault.Account) error {
 	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)

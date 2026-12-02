@@ -168,6 +168,8 @@ func liveTokenReason(err error) string {
 	var refused *oauth.ProviderError
 	var unreachable *oauth.NetworkError
 	switch {
+	case errors.Is(err, proxy.ErrClientChanged):
+		return "client-changed"
 	case errors.Is(err, proxy.ErrNeedsReauth):
 		return "needs-reauth"
 	case errors.Is(err, proxy.ErrNoRefreshToken):

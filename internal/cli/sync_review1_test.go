@@ -34,7 +34,7 @@ func claimFromAnotherDevice(t *testing.T, h *harness) {
 	acct, _ := remote.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "work", Identity: "other@example"})
 	_ = remote.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: fakeAccessToken + "-other"})
 	ops, _ := remote.Ops(ctx)
-	if err := h.openVault().MergeOps(ctx, ops); err != nil {
+	if err := h.openVault().MergeOps(ctx, ops, rotation); err != nil {
 		t.Fatal(err)
 	}
 }

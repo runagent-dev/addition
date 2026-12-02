@@ -223,7 +223,7 @@ func buildPayload(c *catalog.Catalog, snap vault.Snapshot, o ExportOptions) (bun
 		acct := bundle.Account{Provider: a.Provider, Alias: a.Alias, Identity: a.Identity, Subject: a.Subject, Scopes: a.Scopes, Status: a.Status}
 		if hasCred {
 			acct.Credential = &bundle.Credential{Kind: cred.Kind, AccessToken: cred.AccessToken, RefreshToken: cred.RefreshToken,
-				TokenType: cred.TokenType, ExpiresAt: cred.ExpiresAt}
+				TokenType: cred.TokenType, ExpiresAt: cred.ExpiresAt, IssuerClientID: cred.IssuerClientID}
 			if cred.Kind != vault.KindAPIKey {
 				roots[p.IdentityRoot] = true
 			}
@@ -576,7 +576,8 @@ func (plan importPlan) apply(ctx context.Context, tx *vault.Tx, c *catalog.Catal
 		}
 		if a.Credential != nil {
 			cred := vault.Credential{Kind: a.Credential.Kind, AccessToken: a.Credential.AccessToken, RefreshToken: a.Credential.RefreshToken,
-				TokenType: a.Credential.TokenType, ExpiresAt: a.Credential.ExpiresAt, RefreshPortable: refreshPortable(c, a.Provider)}
+				TokenType: a.Credential.TokenType, ExpiresAt: a.Credential.ExpiresAt, RefreshPortable: refreshPortable(c, a.Provider),
+				IssuerClientID: a.Credential.IssuerClientID}
 			if err := tx.PutCredential(ctx, created.ID, cred); err != nil {
 				return summary, err
 			}

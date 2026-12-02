@@ -36,6 +36,15 @@ func (h *harness) storedCredential(provider, alias string) (vault.Account, vault
 	return acct, cred
 }
 
+// rotation is the rotation policy of the shipped providers these tests merge.
+func rotation(provider string) bool {
+	switch provider {
+	case "gmail", "google-drive", "google-calendar", "github":
+		return false
+	}
+	return true
+}
+
 func writeOtherClientFile(t *testing.T) string {
 	t.Helper()
 	data, _ := json.Marshal(map[string]any{"installed": map[string]any{"client_id": "9999-other.apps.googleusercontent.com", "client_secret": fakeClientSecret + "-other"}})
@@ -158,7 +167,7 @@ func TestAnAliasInConflictIsRefusedOnUse(t *testing.T) {
 	acct, _ := remote.CreateAccount(context.Background(), vault.Account{Provider: "gmail", Alias: "work", Identity: "other@example"})
 	_ = remote.PutCredential(context.Background(), acct.ID, vault.Credential{AccessToken: fakeAccessToken + "-other"})
 	ops, _ := remote.Ops(context.Background())
-	if err := c.openVault().MergeOps(context.Background(), ops); err != nil {
+	if err := c.openVault().MergeOps(context.Background(), ops, rotation); err != nil {
 		t.Fatal(err)
 	}
 

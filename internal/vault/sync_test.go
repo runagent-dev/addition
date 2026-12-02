@@ -191,7 +191,7 @@ func TestTheSyncTablesHoldNoNameOrSecretInPlainColumns(t *testing.T) {
 		acct, _ := s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "secretalias", Identity: "someone@example.org", Scopes: []string{"scope-x"}})
 		_ = s.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: accessToken, RefreshToken: refreshToken, RefreshPortable: true})
 	}
-	if err := a.MergeOps(ctx, opsOf(t, b)); err != nil {
+	if err := a.MergeOps(ctx, opsOf(t, b), rotation); err != nil {
 		t.Fatal(err)
 	}
 	if conflicts, _ := a.Conflicts(ctx); len(conflicts) == 0 {
@@ -237,10 +237,10 @@ func TestTwoOfflineCreationsOfOneAliasEndInOneAccountAndOneConflict(t *testing.T
 	second, _ := b.GetAccount(ctx, "gmail", "work")
 	opsA, opsB := opsOf(t, a), opsOf(t, b)
 
-	if err := a.MergeOps(ctx, opsB); err != nil {
+	if err := a.MergeOps(ctx, opsB, rotation); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.MergeOps(ctx, opsA); err != nil {
+	if err := b.MergeOps(ctx, opsA, rotation); err != nil {
 		t.Fatal(err)
 	}
 
@@ -272,8 +272,8 @@ func TestTwoOfflineClientAddsForOneRootEndInOneConflict(t *testing.T) {
 	_ = b.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "client-b", ClientSecret: "secret-b"})
 	opsA, opsB := opsOf(t, a), opsOf(t, b)
 
-	_ = a.MergeOps(ctx, opsB)
-	_ = b.MergeOps(ctx, opsA)
+	_ = a.MergeOps(ctx, opsB, rotation)
+	_ = b.MergeOps(ctx, opsA, rotation)
 
 	for name, s := range map[string]*vault.Store{"a": a, "b": b} {
 		client, _ := s.GetOAuthClient(ctx, "google")
@@ -293,9 +293,9 @@ func TestAClientReplacedAfterSeeingTheOtherIsNoConflict(t *testing.T) {
 	b, fb := newStore(t)
 	fa.now, fb.now = testNow, testNow.Add(time.Minute)
 	_ = a.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "client-a", ClientSecret: "secret-a"})
-	_ = b.MergeOps(ctx, opsOf(t, a))
+	_ = b.MergeOps(ctx, opsOf(t, a), rotation)
 	_ = b.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "client-b", ClientSecret: "secret-b"})
-	_ = a.MergeOps(ctx, opsOf(t, b))
+	_ = a.MergeOps(ctx, opsOf(t, b), rotation)
 
 	for name, s := range map[string]*vault.Store{"a": a, "b": b} {
 		client, _ := s.GetOAuthClient(ctx, "google")
@@ -439,15 +439,15 @@ func TestMergingInAnyOrderConverges(t *testing.T) {
 	x, _ := newStore(t)
 	y, _ := newStore(t)
 	for _, log := range logs {
-		if err := x.MergeOps(ctx, log); err != nil {
+		if err := x.MergeOps(ctx, log, rotation); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := len(logs) - 1; i >= 0; i-- {
 		half := len(logs[i]) / 2
-		_ = y.MergeOps(ctx, logs[i][half:])
-		_ = y.MergeOps(ctx, logs[i][:half])
-		_ = y.MergeOps(ctx, logs[i][:half]) // a repeat changes nothing
+		_ = y.MergeOps(ctx, logs[i][half:], rotation)
+		_ = y.MergeOps(ctx, logs[i][:half], rotation)
+		_ = y.MergeOps(ctx, logs[i][:half], rotation) // a repeat changes nothing
 	}
 	if canonical(t, x, true) != canonical(t, y, true) {
 		t.Errorf("two devices merging the same ops in different orders differ:\n%s\n---\n%s", canonical(t, x, true), canonical(t, y, true))
@@ -494,7 +494,7 @@ func TestMergingObservesTheRemoteClock(t *testing.T) {
 	s, _ := newStore(t)
 	future := testNow.Add(24 * time.Hour).UnixMilli()
 	remote := mkOp(t, tid("dev-remote"), 1, future, "gmail", vault.OpDefault, vault.DefaultFields{Provider: "gmail", Account: tid("rec-x")})
-	if err := s.MergeOps(ctx, []vault.Op{remote}); err != nil {
+	if err := s.MergeOps(ctx, []vault.Op{remote}, rotation); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "after"})

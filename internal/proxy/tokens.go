@@ -234,6 +234,12 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			return err
 		}
 		if !caller.isStale(cred) {
+			if cred.Kind != vault.KindAPIKey && m.Provider.OAuth2 != nil && m.Provider.OAuth2.RefreshSupported {
+				if client, err := tx.GetOAuthClient(ctx, m.Provider.IdentityRoot); err == nil && issuedByAnother(cred, client) {
+					failure = ErrClientChanged
+					return recordRefreshFailure(ctx, tx, acct, true)
+				}
+			}
 			latest = cred
 			return nil
 		}

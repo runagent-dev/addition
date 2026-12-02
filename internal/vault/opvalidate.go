@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	maxOpFields    = 64 << 10
-	maxOpText      = 1024
-	maxOpToken     = 16 << 10
-	maxOpScopes    = 512
+	maxOpFields = 64 << 10
+	maxOpText   = 1024
+	maxOpToken  = 16 << 10
+	maxOpScopes = 512
+	// maxOpLogical leaves the logical counter room no honest device can use up.
+	maxOpLogical   = 1 << 31
 	opStatusActive = AccountActive
 )
 
@@ -32,6 +34,8 @@ func validateOp(op Op) error {
 		return invalidOp("its seq must be positive")
 	case b.Version != OpVersion:
 		return invalidOp("unknown version")
+	case b.HLC.Logical > maxOpLogical || b.HLC.Wall < 0:
+		return invalidOp("its clock is out of range")
 	case len(b.Fields) > maxOpFields:
 		return invalidOp("its fields are too large")
 	}
@@ -98,7 +102,7 @@ func validateClient(f ClientFields) error {
 	switch {
 	case !providerIDPattern.MatchString(f.Root):
 		return invalidOp("a client op needs a valid root")
-	case f.ClientID == "" || !boundedText(f.ClientID, maxOpText) || f.ClientSecret == "" || !boundedText(f.ClientSecret, maxOpToken):
+	case f.ClientID == "" || !boundedText(f.ClientID, maxOpToken) || f.ClientSecret == "" || !boundedText(f.ClientSecret, maxOpToken):
 		return invalidOp("a client op needs a client id and secret of bounded size")
 	case f.Replaces != "" && !uuidPattern.MatchString(f.Replaces):
 		return invalidOp("a client op replaces a client id")
@@ -132,8 +136,8 @@ func validateCredential(c CredentialFields) error {
 	switch {
 	case c.Kind != KindOAuth2 && c.Kind != KindAPIKey:
 		return invalidOp("unknown credential kind")
-	case !tokenTypePattern.MatchString(c.TokenType):
-		return invalidOp("the token type is not a short word")
+	case canonicalTokenType(c.TokenType) != c.TokenType:
+		return invalidOp("unknown token type")
 	case c.RefreshToken != "" && c.RefreshHome != "":
 		return invalidOp("a refresh token is either carried or kept home, not both")
 	case c.RefreshHome != "" && !uuidPattern.MatchString(c.RefreshHome):

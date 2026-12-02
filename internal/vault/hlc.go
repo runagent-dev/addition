@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 )
@@ -23,9 +22,9 @@ func (h HLC) Less(o HLC) bool {
 	return h.Logical < o.Logical
 }
 
-// successor is the least time after h; a full logical counter carries into the next millisecond.
+// successor is the least time after h; a logical counter at its bound carries into the next millisecond.
 func (h HLC) successor() HLC {
-	if h.Logical == math.MaxUint32 {
+	if h.Logical >= maxOpLogical {
 		return HLC{Wall: h.Wall + 1}
 	}
 	return HLC{Wall: h.Wall, Logical: h.Logical + 1}

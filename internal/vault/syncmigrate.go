@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -56,13 +57,19 @@ func migrateForSync(ctx context.Context, tx *sql.Tx, unlockKey func(initRecords)
 	if err := o.assignRecordIDs(ctx); err != nil {
 		return err
 	}
+	if err := o.normaliseLegacyRows(ctx); err != nil {
+		return err
+	}
 	if err := o.ensureDevice(ctx); err != nil {
 		return err
 	}
 	if err := o.parkMigratedRefreshTokens(ctx); err != nil {
 		return err
 	}
-	return o.seedOpLog(ctx)
+	if err := o.seedOpLog(ctx); err != nil {
+		return err
+	}
+	return o.rebuild(ctx)
 }
 
 // parkMigratedRefreshTokens parks every refresh token that is not known to be portable, and leaves a
@@ -81,7 +88,7 @@ func (o ops) parkMigratedRefreshTokens(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := o.parkHomeRefreshToken(ctx, a.ConnectionID, cred); err != nil {
+		if err := o.parkHomeRefreshToken(ctx, a, a.ConnectionID, cred); err != nil {
 			return err
 		}
 		pending = true
@@ -197,4 +204,93 @@ func (o ops) seedOpLog(ctx context.Context) error {
 	}
 	_, err = o.flushJournal(ctx)
 	return err
+}
+
+const metaUpgradeNotes = "sync_upgrade_notes"
+
+// normaliseLegacyRows makes every row one an op can carry. Token types become a known one and long display
+// names are cut; a client, subject, scope or token too large to sync is dropped, the account needs a
+// reconnect, and a note says why, so the upgrade never leaves a vault that will not open.
+func (o ops) normaliseLegacyRows(ctx context.Context) error {
+	var notes []string
+	clients, err := o.ListOAuthClients(ctx)
+	if err != nil {
+		return err
+	}
+	for _, c := range clients {
+		if len(c.ClientID) <= maxOpToken && len(c.ClientSecret) <= maxOpToken {
+			continue
+		}
+		if _, err := o.q.ExecContext(ctx, `DELETE FROM oauth_clients WHERE provider = ?`, c.Provider); err != nil {
+			return err
+		}
+		notes = append(notes, fmt.Sprintf("the %s OAuth client was too large to keep; run `addition client add %s` again", c.Provider, c.Provider))
+	}
+	accounts, err := o.ListAccounts(ctx, "")
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		reconnect := false
+		if len(a.Identity) > maxOpText {
+			a.Identity = a.Identity[:maxOpText]
+		}
+		if len(a.Subject) > maxOpText {
+			a.Subject, reconnect = "", true
+		}
+		if len(a.Scopes) > maxOpScopes || slices.ContainsFunc(a.Scopes, func(s string) bool { return s == "" || len(s) > maxOpText }) {
+			a.Scopes, reconnect = []string{}, true
+		}
+		cred, err := o.GetCredential(ctx, a.ID)
+		switch {
+		case errors.Is(err, ErrNotFound):
+		case err != nil:
+			return err
+		case len(cred.AccessToken) > maxOpToken || len(cred.RefreshToken) > maxOpToken || len(cred.IssuerClientID) > maxOpText:
+			if _, err := o.q.ExecContext(ctx, `DELETE FROM credentials WHERE account_id = ?`, a.ID); err != nil {
+				return err
+			}
+			reconnect = true
+		case canonicalTokenType(cred.TokenType) != cred.TokenType:
+			if _, err := o.q.ExecContext(ctx, `UPDATE credentials SET token_type = ? WHERE account_id = ?`, canonicalTokenType(cred.TokenType), a.ID); err != nil {
+				return err
+			}
+		}
+		if reconnect {
+			a.Status = AccountNeedsReauth
+			notes = append(notes, fmt.Sprintf("%s:%s held a value too large to sync and needs a reconnect: run `addition connect %s --as %s`", a.Provider, a.Alias, a.Provider, a.Alias))
+		}
+		scopes, err := json.Marshal(nonNil(a.Scopes))
+		if err != nil {
+			return err
+		}
+		if _, err := o.q.ExecContext(ctx, `UPDATE accounts SET identity = ?, subject = ?, scopes = ?, status = ? WHERE id = ?`,
+			a.Identity, a.Subject, string(scopes), a.Status, a.ID); err != nil {
+			return err
+		}
+	}
+	if len(notes) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(notes)
+	if err != nil {
+		return err
+	}
+	return setMeta(ctx, o.q, metaUpgradeNotes, string(data))
+}
+
+// UpgradeNotes says what the upgrade to sync had to drop and what to do about it.
+func (s *Store) UpgradeNotes(ctx context.Context) ([]string, error) {
+	raw, err := getMeta(ctx, s.q, metaUpgradeNotes)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var notes []string
+	if err := json.Unmarshal([]byte(raw), &notes); err != nil {
+		return nil, fmt.Errorf("%w: the upgrade notes are malformed", ErrCorrupt)
+	}
+	return notes, nil
 }

@@ -183,16 +183,16 @@ func (o ops) noteDefault(provider string) error {
 	return nil
 }
 
-// flushJournal appends the transaction's ops, in the order their records were first written, and reports how many.
-func (o ops) flushJournal(ctx context.Context) (int, error) {
+// flushJournal appends the transaction's ops, in the order their records were first written, and returns them.
+func (o ops) flushJournal(ctx context.Context) ([]Op, error) {
 	if o.journal == nil || len(o.journal.entries) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	author, err := o.deviceID(ctx)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	appended := 0
+	var appended []Op
 	for _, e := range o.journal.entries {
 		record, kind, fields, err := o.journalOp(ctx, author, e)
 		if err != nil {
@@ -205,7 +205,7 @@ func (o ops) flushJournal(ctx context.Context) (int, error) {
 		if err != nil {
 			return appended, err
 		}
-		appended++
+		appended = append(appended, op)
 		if op.Body.Kind == OpConnection {
 			if err := o.recordHistory(ctx, op); err != nil {
 				return appended, err
@@ -216,14 +216,14 @@ func (o ops) flushJournal(ctx context.Context) (int, error) {
 	return appended, nil
 }
 
-// commitJournal appends the transaction's ops and, if there were any, re-derives the tables from the log,
-// so a local write settles alias ownership and conflicts exactly as a rebuild would.
+// commitJournal appends the transaction's ops and applies them to the groups they touch, so a local write
+// settles alias ownership and conflicts exactly as a rebuild would.
 func (o ops) commitJournal(ctx context.Context) error {
 	appended, err := o.flushJournal(ctx)
-	if err != nil || appended == 0 {
+	if err != nil {
 		return err
 	}
-	return o.rebuild(ctx)
+	return o.applyOps(ctx, appended)
 }
 
 // journalOp reads the record's state as the transaction leaves it; nil fields means no op.

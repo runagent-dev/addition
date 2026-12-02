@@ -3,63 +3,99 @@ package vault
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 func homeRefreshSlot(connectionID string) slot {
-	return slot{"home_refresh_tokens", connectionID, "token_encrypted"}
+	return slot{"home_refresh_tokens", connectionID, "body_encrypted"}
+}
+
+// parkedToken is a refresh token kept on this device and what it belongs to: it is handed back only to
+// the same account record, provider, connection and issuing client.
+type parkedToken struct {
+	Token    string `json:"token"`
+	Record   string `json:"record"`
+	Provider string `json:"provider"`
+	Issuer   string `json:"issuer"`
 }
 
 // parkHomeRefreshToken keeps a refresh token that stays on this device under its connection, apart from the
 // account row; any other credential clears what the connection had parked.
-func (o ops) parkHomeRefreshToken(ctx context.Context, connectionID string, c Credential) error {
+func (o ops) parkHomeRefreshToken(ctx context.Context, acct Account, connectionID string, c Credential) error {
 	if c.Kind == KindAPIKey || c.RefreshToken == "" || c.RefreshPortable {
 		_, err := o.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, connectionID)
 		return err
 	}
-	sealed, err := o.seal(homeRefreshSlot(connectionID), c.RefreshToken)
+	body, err := json.Marshal(parkedToken{Token: c.RefreshToken, Record: acct.RecordID, Provider: acct.Provider, Issuer: c.IssuerClientID})
+	if err != nil {
+		return err
+	}
+	sealed, err := o.seal(homeRefreshSlot(connectionID), string(body))
 	if err != nil {
 		return err
 	}
 	_, err = o.q.ExecContext(ctx, `
-		INSERT INTO home_refresh_tokens (connection_id, issuer_client_id, token_encrypted) VALUES (?, ?, ?)
-		ON CONFLICT (connection_id) DO UPDATE SET issuer_client_id = excluded.issuer_client_id, token_encrypted = excluded.token_encrypted`,
-		connectionID, c.IssuerClientID, sealed)
+		INSERT INTO home_refresh_tokens (connection_id, body_encrypted) VALUES (?, ?)
+		ON CONFLICT (connection_id) DO UPDATE SET body_encrypted = excluded.body_encrypted`, connectionID, sealed)
 	return err
 }
 
-// homeRefreshToken returns the refresh token parked for the connection, only if the same client issued it.
-func (o ops) homeRefreshToken(ctx context.Context, connectionID, issuer string) (string, bool, error) {
-	var parkedIssuer, sealed string
-	err := o.q.QueryRowContext(ctx, `SELECT issuer_client_id, token_encrypted FROM home_refresh_tokens WHERE connection_id = ?`, connectionID).
-		Scan(&parkedIssuer, &sealed)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && parkedIssuer != issuer {
-		return "", false, nil
+func (o ops) parked(ctx context.Context, connectionID string) (parkedToken, bool, error) {
+	var sealed string
+	err := o.q.QueryRowContext(ctx, `SELECT body_encrypted FROM home_refresh_tokens WHERE connection_id = ?`, connectionID).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return parkedToken{}, false, nil
 	}
 	if err != nil {
+		return parkedToken{}, false, err
+	}
+	body, err := o.open(homeRefreshSlot(connectionID), sealed)
+	if err != nil {
+		return parkedToken{}, false, err
+	}
+	var p parkedToken
+	if err := json.Unmarshal([]byte(body), &p); err != nil {
+		return parkedToken{}, false, fmt.Errorf("%w: a parked refresh token is malformed", ErrCorrupt)
+	}
+	return p, true, nil
+}
+
+// homeRefreshToken returns the refresh token parked for the connection, only if it belongs to the same
+// account record and provider and the same client issued it.
+func (o ops) homeRefreshToken(ctx context.Context, record, provider, connectionID, issuer string) (string, bool, error) {
+	p, found, err := o.parked(ctx, connectionID)
+	if err != nil || !found || p.Record != record || p.Provider != provider || p.Issuer != issuer {
 		return "", false, err
 	}
-	token, err := o.open(homeRefreshSlot(connectionID), sealed)
-	return token, err == nil, err
+	return p.Token, true, nil
 }
 
 func (o ops) parkedRefreshTokens(ctx context.Context) ([]string, error) {
-	rows, err := o.q.QueryContext(ctx, `SELECT connection_id, token_encrypted FROM home_refresh_tokens`)
+	rows, err := o.q.QueryContext(ctx, `SELECT connection_id FROM home_refresh_tokens`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []string
+	var ids []string
 	for rows.Next() {
-		var connection, sealed string
-		if err := rows.Scan(&connection, &sealed); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		token, err := o.open(homeRefreshSlot(connection), sealed)
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, id := range ids {
+		p, _, err := o.parked(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, token)
+		out = append(out, p.Token)
 	}
-	return out, rows.Err()
+	return out, nil
 }

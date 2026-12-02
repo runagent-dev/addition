@@ -40,6 +40,9 @@ func (a *accountSession) liveChecks(ctx context.Context, s *Service, notices io.
 		switch {
 		case !slices.ContainsFunc(accts.healthy, func(h vault.Account) bool { return h.ID == acct.ID }) || !found:
 			checks = append(checks, DoctorCheck{ID: id, Status: checkSkip, Summary: "not probed: the account needs attention first"})
+		case a.inConflict(ctx, acct):
+			checks = append(checks, DoctorCheck{ID: id, Status: checkFail, Code: "alias-conflict", Fix: "addition sync pick",
+				Summary: "not probed: two devices created this alias while apart, so it names two accounts"})
 		default:
 			check, err := a.probe(ctx, s, notices, provider, acct)
 			if err != nil {
@@ -285,6 +288,9 @@ func probeFailure(provider *catalog.Provider, acct vault.Account, kind string, e
 		return unavailableVerdict("the API did not answer in time, so the account could not be checked"), nil
 	case errors.Is(err, proxy.ErrTokenRejected):
 		return probeNeedsReauth(provider, acct, vault.KindAPIKey, "the API rejected the account's token; it must be replaced"), nil
+	case errors.Is(err, proxy.ErrClientChanged):
+		return DoctorCheck{Status: checkFail, Code: "client-changed", Fix: reconnectCommand(provider, acct, kind),
+			Summary: "the account was connected with an OAuth client that has since been replaced; it must be reconnected"}, nil
 	case errors.Is(err, proxy.ErrNeedsReauth), errors.Is(err, proxy.ErrNoRefreshToken), errors.Is(err, proxy.ErrNoCredential):
 		return probeNeedsReauth(provider, acct, kind, "the account's tokens cannot be refreshed; it must be reconnected"), nil
 	case errors.Is(err, proxy.ErrNoOAuthClient):

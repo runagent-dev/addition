@@ -30,21 +30,12 @@ func historySlot(connectionID string) slot {
 
 // historyRecord is a history entry with the merge positions that make it independent of arrival order:
 // ConnectedAt is the earliest op's time, the other fields the newest op's, the issuer the newest one known.
+// Positions order as derivation does: HLC, original author, then the op's hash.
 type historyRecord struct {
-	Entry        HistoryEntry `json:"entry"`
-	First        HLC          `json:"first"`
-	FirstOrigin  string       `json:"first_origin"`
-	Latest       HLC          `json:"latest"`
-	LatestOrigin string       `json:"latest_origin"`
-	Issuer       HLC          `json:"issuer"`
-	IssuerOrigin string       `json:"issuer_origin"`
-}
-
-func before(h HLC, origin string, than HLC, thanOrigin string) bool {
-	if h != than {
-		return h.Less(than)
-	}
-	return origin < thanOrigin
+	Entry  HistoryEntry `json:"entry"`
+	First  position     `json:"first"`
+	Latest position     `json:"latest"`
+	Issuer *position    `json:"issuer,omitempty"`
 }
 
 // recordHistory merges the credential a connection op carries into its connection's history entry.
@@ -56,27 +47,22 @@ func (o ops) recordHistory(ctx context.Context, op Op) error {
 	if conn.Credential == nil || conn.ConnectionID == "" {
 		return nil
 	}
-	at, origin := op.Body.HLC, op.Body.Origin
+	at := positionOf(op)
 	rec, found, err := o.historyRecord(ctx, conn.ConnectionID)
 	if err != nil {
 		return err
 	}
-	if !found {
-		rec = historyRecord{First: at, FirstOrigin: origin, Latest: at, LatestOrigin: origin}
-		rec.Entry.ConnectedAt = time.UnixMilli(at.Wall).UTC()
+	if !found || at.less(rec.First) {
+		rec.First, rec.Entry.ConnectedAt = at, time.UnixMilli(at.HLC.Wall).UTC()
 	}
-	if before(at, origin, rec.First, rec.FirstOrigin) {
-		rec.First, rec.FirstOrigin, rec.Entry.ConnectedAt = at, origin, time.UnixMilli(at.Wall).UTC()
-	}
-	if !found || !before(at, origin, rec.Latest, rec.LatestOrigin) {
-		issuer := rec.Entry.IssuerClientID
+	if !found || rec.Latest.less(at) {
 		rec.Entry = HistoryEntry{ConnectionID: conn.ConnectionID, AccountRecordID: op.Body.Record, Provider: conn.Provider, Alias: conn.Alias,
-			Kind: conn.Credential.Kind, Identity: conn.Identity, Subject: conn.Subject, IssuerClientID: issuer,
+			Kind: conn.Credential.Kind, Identity: conn.Identity, Subject: conn.Subject, IssuerClientID: rec.Entry.IssuerClientID,
 			Scopes: nonNil(conn.Scopes), ConnectedAt: rec.Entry.ConnectedAt}
-		rec.Latest, rec.LatestOrigin = at, origin
+		rec.Latest = at
 	}
-	if issuer := conn.Credential.IssuerClientID; issuer != "" && (rec.Entry.IssuerClientID == "" || !before(at, origin, rec.Issuer, rec.IssuerOrigin)) {
-		rec.Entry.IssuerClientID, rec.Issuer, rec.IssuerOrigin = issuer, at, origin
+	if issuer := conn.Credential.IssuerClientID; issuer != "" && (rec.Issuer == nil || rec.Issuer.less(at)) {
+		rec.Entry.IssuerClientID, rec.Issuer = issuer, &at
 	}
 	body, err := json.Marshal(rec)
 	if err != nil {
@@ -138,8 +124,8 @@ func (s *Store) CredentialHistory(ctx context.Context) ([]HistoryEntry, error) {
 		recs = append(recs, rec)
 	}
 	sort.Slice(recs, func(i, j int) bool {
-		if recs[i].First != recs[j].First || recs[i].FirstOrigin != recs[j].FirstOrigin {
-			return before(recs[i].First, recs[i].FirstOrigin, recs[j].First, recs[j].FirstOrigin)
+		if recs[i].First != recs[j].First {
+			return recs[i].First.less(recs[j].First)
 		}
 		return recs[i].Entry.ConnectionID < recs[j].Entry.ConnectionID
 	})

@@ -1,7 +1,10 @@
 package vault
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 )
 
@@ -48,61 +51,77 @@ type Conflict struct {
 
 // position is where an op falls in the merge order.
 type position struct {
-	hlc    HLC
-	origin string
-	// tie decides between different ops a misbehaving device gave one time; honest ones never need it.
-	tie string
+	HLC    HLC    `json:"hlc"`
+	Origin string `json:"origin"`
+	// Tie decides between different ops a misbehaving device gave one time; honest ones never need it.
+	Tie string `json:"tie"`
 }
 
 func positionOf(op Op) position {
-	return position{hlc: op.Body.HLC, origin: op.Body.Origin, tie: string(op.Body.Kind) + "\x00" + op.Body.Record + "\x00" + string(op.Body.Fields)}
+	sum := sha256.Sum256([]byte(string(op.Body.Kind) + "\x00" + op.Body.Record + "\x00" + string(op.Body.Fields)))
+	return position{HLC: op.Body.HLC, Origin: op.Body.Origin, Tie: hex.EncodeToString(sum[:])}
 }
 
 func (p position) less(q position) bool {
-	if p.hlc != q.hlc {
-		return p.hlc.Less(q.hlc)
+	if p.HLC != q.HLC {
+		return p.HLC.Less(q.HLC)
 	}
-	if p.origin != q.origin {
-		return p.origin < q.origin
+	if p.Origin != q.Origin {
+		return p.Origin < q.Origin
 	}
-	return p.tie < q.tie
+	return p.Tie < q.Tie
 }
 
 // Replica accumulates ops in any order, any number of times, and always derives the same State from
-// the same set: every accumulator keeps a maximum, a minimum or a set.
+// the same set: every accumulator keeps a maximum, a minimum or a set. Its parts serialise, so a vault
+// keeps them per group and applies new ops to the groups they touch.
 type Replica struct {
 	accounts map[string]*accountOps
-	clients  map[string]map[position]clientPut
-	defaults map[string]defaultOp
+	clients  map[string]*clientOps
+	defaults map[string]*defaultOp
 }
 
 type accountOps struct {
-	created     position
-	latest      *connectionOp
-	tombstone   *position
-	statusByRun map[string]statusOp // connection id → latest status judged on it
+	Created   *position           `json:"created,omitempty"`
+	Latest    *connectionOp       `json:"latest,omitempty"`
+	Tombstone *position           `json:"tombstone,omitempty"`
+	TombAlias [2]string           `json:"tomb_alias"`
+	Status    map[string]statusOp `json:"status,omitempty"` // connection id → latest status judged on it
 }
 
 type connectionOp struct {
-	at     position
-	fields ConnectionFields
-	raw    json.RawMessage
+	At     position         `json:"at"`
+	Fields ConnectionFields `json:"fields"`
+	Raw    json.RawMessage  `json:"raw"`
 }
 
 type statusOp struct {
-	at     position
-	status string
+	At     position `json:"at"`
+	Status string   `json:"status"`
+}
+
+type clientOps struct {
+	Root string      `json:"root"`
+	Puts []clientPut `json:"puts"`
 }
 
 type clientPut struct {
-	record string
-	fields ClientFields
-	raw    json.RawMessage
+	At     position        `json:"at"`
+	Record string          `json:"record"`
+	Fields ClientFields    `json:"fields"`
+	Raw    json.RawMessage `json:"raw"`
 }
 
 type defaultOp struct {
-	at      position
-	account string
+	Provider string   `json:"provider"`
+	At       position `json:"at"`
+	Account  string   `json:"account"`
+}
+
+func (r *Replica) init() {
+	if r.accounts == nil {
+		r.accounts, r.clients, r.defaults = map[string]*accountOps{}, map[string]*clientOps{}, map[string]*defaultOp{}
+	}
 }
 
 // Apply adds op; an op that fails validation is ignored.
@@ -110,9 +129,7 @@ func (r *Replica) Apply(op Op) {
 	if validateOp(op) != nil {
 		return
 	}
-	if r.accounts == nil {
-		r.accounts, r.clients, r.defaults = map[string]*accountOps{}, map[string]map[position]clientPut{}, map[string]defaultOp{}
-	}
+	r.init()
 	at := positionOf(op)
 	switch op.Body.Kind {
 	case OpConnection:
@@ -120,55 +137,73 @@ func (r *Replica) Apply(op Op) {
 		if json.Unmarshal(op.Body.Fields, &f) != nil {
 			return
 		}
-		a := r.account(op.Body.Record, at)
-		if at.less(a.created) {
-			a.created = at
+		a := r.account(op.Body.Record)
+		if a.Created == nil || at.less(*a.Created) {
+			a.Created = &at
 		}
-		if a.latest == nil || a.latest.at.less(at) {
-			a.latest = &connectionOp{at: at, fields: f, raw: op.Body.Fields}
+		if a.Latest == nil || a.Latest.At.less(at) {
+			a.Latest = &connectionOp{At: at, Fields: f, Raw: op.Body.Fields}
 		}
 	case OpStatus:
 		var f StatusFields
 		if json.Unmarshal(op.Body.Fields, &f) != nil {
 			return
 		}
-		a := r.account(op.Body.Record, at)
-		if s, ok := a.statusByRun[f.ConnectionID]; !ok || s.at.less(at) {
-			a.statusByRun[f.ConnectionID] = statusOp{at: at, status: f.Status}
+		a := r.account(op.Body.Record)
+		if s, ok := a.Status[f.ConnectionID]; !ok || s.At.less(at) {
+			a.Status[f.ConnectionID] = statusOp{At: at, Status: f.Status}
 		}
 	case OpTombstone:
-		a := r.account(op.Body.Record, at)
-		if a.tombstone == nil || a.tombstone.less(at) {
-			a.tombstone = &at
+		var f TombstoneFields
+		if json.Unmarshal(op.Body.Fields, &f) != nil {
+			return
+		}
+		a := r.account(op.Body.Record)
+		if a.Tombstone == nil || a.Tombstone.less(at) {
+			a.Tombstone, a.TombAlias = &at, [2]string{f.Provider, f.Alias}
 		}
 	case OpClient:
 		var f ClientFields
 		if json.Unmarshal(op.Body.Fields, &f) != nil {
 			return
 		}
-		if r.clients[f.Root] == nil {
-			r.clients[f.Root] = map[position]clientPut{}
+		c, ok := r.clients[f.Root]
+		if !ok {
+			c = &clientOps{Root: f.Root}
+			r.clients[f.Root] = c
 		}
-		r.clients[f.Root][at] = clientPut{record: op.Body.Record, fields: f, raw: op.Body.Fields}
+		if !slices.ContainsFunc(c.Puts, func(p clientPut) bool { return p.At == at }) {
+			c.Puts = append(c.Puts, clientPut{At: at, Record: op.Body.Record, Fields: f, Raw: op.Body.Fields})
+		}
 	case OpDefault:
 		var f DefaultFields
 		if json.Unmarshal(op.Body.Fields, &f) != nil {
 			return
 		}
-		if d, ok := r.defaults[f.Provider]; !ok || d.at.less(at) {
-			r.defaults[f.Provider] = defaultOp{at: at, account: f.Account}
+		if d, ok := r.defaults[f.Provider]; !ok || d.At.less(at) {
+			r.defaults[f.Provider] = &defaultOp{Provider: f.Provider, At: at, Account: f.Account}
 		}
 	}
 }
 
-// account returns the record's accumulator; at seeds its creation time, which only connection ops lower.
-func (r *Replica) account(record string, at position) *accountOps {
+func (r *Replica) account(record string) *accountOps {
 	a, ok := r.accounts[record]
 	if !ok {
-		a = &accountOps{created: position{hlc: HLC{Wall: 1<<63 - 1}}, statusByRun: map[string]statusOp{}}
+		a = &accountOps{Status: map[string]statusOp{}}
 		r.accounts[record] = a
 	}
 	return a
+}
+
+// aliasOf is the provider and alias the record's ops give it, if any: its latest connection's, else its tombstone's.
+func (a *accountOps) aliasOf() ([2]string, bool) {
+	if a.Latest != nil {
+		return [2]string{a.Latest.Fields.Provider, a.Latest.Fields.Alias}, true
+	}
+	if a.Tombstone != nil {
+		return a.TombAlias, true
+	}
+	return [2]string{}, false
 }
 
 // Derive is the State of a set of ops.
@@ -190,18 +225,18 @@ func (r *Replica) State() State {
 	}
 	byAlias := map[[2]string][]candidate{}
 	for record, a := range r.accounts {
-		if a.tombstone != nil {
-			st.Tombstones[record] = a.tombstone.hlc
+		if a.Tombstone != nil {
+			st.Tombstones[record] = a.Tombstone.HLC
 		}
-		if a.latest == nil || a.tombstone != nil && !a.tombstone.less(a.latest.at) {
+		if a.Latest == nil || a.Tombstone != nil && !a.Tombstone.less(a.Latest.At) {
 			continue
 		}
-		fields := a.latest.fields
-		if s, ok := a.statusByRun[fields.ConnectionID]; ok && a.latest.at.less(s.at) {
-			fields.Status = s.status
+		fields := a.Latest.Fields
+		if s, ok := a.Status[fields.ConnectionID]; ok && a.Latest.At.less(s.At) {
+			fields.Status = s.Status
 		}
 		key := [2]string{fields.Provider, fields.Alias}
-		byAlias[key] = append(byAlias[key], candidate{created: a.created, record: AccountRecord{RecordID: record, ConnectionFields: fields}, raw: a.latest.raw})
+		byAlias[key] = append(byAlias[key], candidate{created: *a.Created, record: AccountRecord{RecordID: record, ConnectionFields: fields}, raw: a.Latest.Raw})
 	}
 	for key, candidates := range byAlias {
 		sort.Slice(candidates, func(i, j int) bool {
@@ -215,66 +250,68 @@ func (r *Replica) State() State {
 			st.Conflicts = append(st.Conflicts, Conflict{Kind: ConflictAlias, RecordID: lost.record.RecordID, Provider: key[0], Alias: key[1], fields: lost.raw})
 		}
 	}
-	for root, puts := range r.clients {
-		winner, lost := resolveClients(puts)
+	for root, c := range r.clients {
+		winner, lost := resolveClients(c.Puts)
 		st.Clients[root] = winner
 		for _, put := range lost {
-			st.Conflicts = append(st.Conflicts, Conflict{Kind: ConflictClient, RecordID: put.record, Provider: root, fields: put.raw})
+			st.Conflicts = append(st.Conflicts, Conflict{Kind: ConflictClient, RecordID: put.Record, Provider: root, fields: put.Raw})
 		}
 	}
 	for provider, d := range r.defaults {
-		if a, ok := st.Accounts[d.account]; ok && a.Provider == provider {
+		if a, ok := st.Accounts[d.Account]; ok && a.Provider == provider {
 			st.Defaults[provider] = a.Alias
 		}
 	}
-	sort.Slice(st.Conflicts, func(i, j int) bool {
-		x, y := st.Conflicts[i], st.Conflicts[j]
+	sortConflicts(st.Conflicts)
+	return st
+}
+
+func sortConflicts(conflicts []Conflict) {
+	sort.Slice(conflicts, func(i, j int) bool {
+		x, y := conflicts[i], conflicts[j]
 		if x.Kind != y.Kind || x.Provider != y.Provider || x.Alias != y.Alias {
 			return x.Kind+"\x00"+x.Provider+"\x00"+x.Alias < y.Kind+"\x00"+y.Provider+"\x00"+y.Alias
 		}
 		return x.RecordID < y.RecordID
 	})
-	return st
 }
 
 // resolveClients walks a root's client puts in merge order. A put that replaced the current client, or
 // sets the same client again, takes over; one that replaced something else was made without seeing
-// the current one and is kept as a conflict, unless a later put of its own line replaced it.
-func resolveClients(puts map[position]clientPut) (ClientRecord, []clientPut) {
-	order := make([]position, 0, len(puts))
-	for at := range puts {
-		order = append(order, at)
-	}
-	sort.Slice(order, func(i, j int) bool { return order[i].less(order[j]) })
+// the current one and is kept as a conflict, unless a later put of its own line replaced it. A losing
+// line that comes to set the winner's client again is no longer in conflict.
+func resolveClients(puts []clientPut) (ClientRecord, []clientPut) {
+	order := slices.Clone(puts)
+	sort.Slice(order, func(i, j int) bool { return order[i].At.less(order[j].At) })
 	var current *clientPut
 	currentIDs := map[string]bool{}
 	lost := map[string]clientPut{}
-	for _, at := range order {
-		put := puts[at]
+	for _, put := range order {
 		switch {
-		case current == nil || currentIDs[put.fields.Replaces] || currentIDs[put.record]:
-		case put.fields.ClientID == current.fields.ClientID && put.fields.ClientSecret == current.fields.ClientSecret:
-			currentIDs[put.record] = true
+		case current == nil || currentIDs[put.Fields.Replaces] || currentIDs[put.Record]:
+		case sameClient(*current, put):
+			delete(lost, put.Fields.Replaces)
+			currentIDs[put.Record] = true
 			continue
 		default:
-			delete(lost, put.fields.Replaces)
-			lost[put.record] = put
+			delete(lost, put.Fields.Replaces)
+			lost[put.Record] = put
 			continue
 		}
 		if current == nil || !sameClient(*current, put) {
 			currentIDs = map[string]bool{}
 		}
 		current = &put
-		currentIDs[put.record] = true
+		currentIDs[put.Record] = true
 	}
 	out := make([]clientPut, 0, len(lost))
 	for _, put := range lost {
 		out = append(out, put)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].record < out[j].record })
-	return ClientRecord{RecordID: current.record, ClientFields: current.fields}, out
+	sort.Slice(out, func(i, j int) bool { return out[i].Record < out[j].Record })
+	return ClientRecord{RecordID: current.Record, ClientFields: current.Fields}, out
 }
 
 func sameClient(a, b clientPut) bool {
-	return a.fields.ClientID == b.fields.ClientID && a.fields.ClientSecret == b.fields.ClientSecret
+	return a.Fields.ClientID == b.Fields.ClientID && a.Fields.ClientSecret == b.Fields.ClientSecret
 }

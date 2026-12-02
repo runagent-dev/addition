@@ -146,3 +146,28 @@ func TestARefreshClassifiesTheRefreshTokenFromProviderData(t *testing.T) {
 		t.Error("a Google refresh token does not rotate; the refresh must mark it portable")
 	}
 }
+
+func TestARenewAfterAnotherProcessRefreshedChecksTheClient(t *testing.T) {
+	cred := stamped(clientID)
+	cred.ExpiresAt = t0.Add(time.Hour)
+	f := newVaultFixture(t, cred)
+	m := f.manager(f.store)
+	if _, err := m.Access(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	other := f.open()
+	refreshed := f.credential()
+	refreshed.AccessToken = newAccess
+	if err := other.RefreshCredential(context.Background(), f.account.ID, refreshed); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.PutOAuthClient(context.Background(), vault.OAuthClient{Provider: "google", ClientID: "replacement.apps.example", ClientSecret: "s"}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := m.Renew(context.Background(), oldAccess)
+
+	if !errors.Is(err, proxy.ErrClientChanged) || got != "" {
+		t.Errorf("Renew = %q, %v; want ErrClientChanged instead of the token another process refreshed", got, err)
+	}
+}

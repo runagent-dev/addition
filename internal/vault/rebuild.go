@@ -7,34 +7,46 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
+	"time"
 )
 
 // ErrInvalidOp refuses an op from another device that this binary cannot store; it never echoes the op.
 var ErrInvalidOp = errors.New("invalid op")
 
-// RebuildFromLog recreates the clients, accounts, credentials, defaults and conflicts from the op log.
-// What only this device holds (refreshable access tokens, refresh tokens that stay home) is kept for
-// each connection that is still current.
+// RebuildFromLog recreates the clients, accounts, credentials, defaults, conflicts and merge state from the
+// whole op log; it is the reference the incremental application of each new op must agree with. What only
+// this device holds (refreshable access tokens, parked refresh tokens) is kept for each current connection.
 func (s *Store) RebuildFromLog(ctx context.Context) error {
 	return s.WithImmediateTx(ctx, func(tx *Tx) error { return tx.rebuild(ctx) })
 }
 
-// MergeOps adds other devices' ops to the log, skipping any it already has, and rebuilds the state. One
-// malformed op refuses the whole batch before anything is stored.
-func (s *Store) MergeOps(ctx context.Context, incoming []Op) error {
+// RotationPolicy reports whether a provider's refresh tokens rotate; an unknown provider must count as rotating.
+type RotationPolicy func(provider string) bool
+
+// maxClockSkew is how far ahead of this device's clock another device's op may be.
+const maxClockSkew = 24 * time.Hour
+
+// MergeOps adds other devices' ops to the log, skipping any it already has, and applies them to the
+// records they touch. One op that is malformed, dated too far ahead, or carries a refresh token of a
+// provider that rotates refuses the whole batch before anything is stored.
+func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPolicy) error {
+	if rotates == nil {
+		return fmt.Errorf("%w: merging needs the providers' rotation policy", ErrInvalidOp)
+	}
+	limit := s.now().Add(maxClockSkew).UnixMilli()
 	for _, op := range incoming {
-		if err := validateOp(op); err != nil {
+		if err := validateForeignOp(op, limit, rotates); err != nil {
 			return err
 		}
 	}
 	return s.WithImmediateTx(ctx, func(tx *Tx) error {
+		var fresh []Op
 		for _, op := range incoming {
 			var held int
 			if err := tx.q.QueryRowContext(ctx, `SELECT count(*) FROM sync_ops WHERE author = ? AND seq = ?`, op.Author, op.Seq).Scan(&held); err != nil {
 				return err
 			}
-			if held > 0 {
+			if held > 0 || slices.ContainsFunc(fresh, func(f Op) bool { return f.Author == op.Author && f.Seq == op.Seq }) {
 				continue
 			}
 			if err := tx.insertOp(ctx, op); err != nil {
@@ -48,45 +60,90 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op) error {
 					return err
 				}
 			}
+			fresh = append(fresh, op)
 		}
-		return tx.rebuild(ctx)
+		return tx.applyOps(ctx, fresh)
 	})
 }
 
+func validateForeignOp(op Op, wallLimit int64, rotates RotationPolicy) error {
+	if err := validateOp(op); err != nil {
+		return err
+	}
+	if op.Body.HLC.Wall > wallLimit {
+		return invalidOp("it is dated too far ahead of this device's clock")
+	}
+	if op.Body.Kind != OpConnection {
+		return nil
+	}
+	var f ConnectionFields
+	if err := json.Unmarshal(op.Body.Fields, &f); err != nil {
+		return invalidOp("its fields are malformed")
+	}
+	if f.Credential != nil && f.Credential.RefreshToken != "" && rotates(f.Provider) {
+		return invalidOp("it carries a refresh token of a provider that rotates them")
+	}
+	return nil
+}
+
+// rebuild derives the whole state from the log, replacing the stored merge state and every synced row.
 func (o ops) rebuild(ctx context.Context) error {
 	all, err := o.loadOps(ctx)
 	if err != nil {
 		return err
 	}
-	return o.materialize(ctx, Derive(all))
+	var r Replica
+	for _, op := range all {
+		r.Apply(op)
+	}
+	r.init()
+	for _, table := range []string{"sync_groups", "sync_record_groups"} {
+		if _, err := o.q.ExecContext(ctx, `DELETE FROM `+table); err != nil {
+			return err
+		}
+	}
+	if _, err := o.saveReplica(ctx, &r, nil); err != nil {
+		return err
+	}
+	return o.materialize(ctx, r.State(), scope{all: true})
 }
 
-// materialize makes the tables hold st, writing only rows that differ.
-func (o ops) materialize(ctx context.Context, st State) error {
+// scope is the part of the tables a materialization may change: all of it, or what a set of groups covers.
+type scope struct {
+	all          bool
+	records      map[string]bool
+	aliases      map[[2]string]bool
+	roots        map[string]bool
+	defaults     map[string]bool
+	conflictKeys map[string]bool
+}
+
+// materialize makes the tables in sc hold st, writing only rows that differ.
+func (o ops) materialize(ctx context.Context, st State, sc scope) error {
 	home, err := o.deviceID(ctx)
 	if err != nil {
 		return err
 	}
-	if err := o.materializeClients(ctx, st.Clients); err != nil {
+	if err := o.materializeClients(ctx, st.Clients, sc); err != nil {
 		return err
 	}
-	if err := o.materializeAccounts(ctx, st.Accounts, home); err != nil {
+	if err := o.materializeAccounts(ctx, st.Accounts, sc, home); err != nil {
 		return err
 	}
-	if err := o.materializeDefaults(ctx, st.Defaults); err != nil {
+	if err := o.materializeDefaults(ctx, st.Defaults, sc); err != nil {
 		return err
 	}
-	return o.materializeConflicts(ctx, st.Conflicts)
+	return o.materializeConflicts(ctx, st.Conflicts, sc)
 }
 
-func (o ops) materializeClients(ctx context.Context, want map[string]ClientRecord) error {
+func (o ops) materializeClients(ctx context.Context, want map[string]ClientRecord, sc scope) error {
 	current, err := o.ListOAuthClients(ctx)
 	if err != nil {
 		return err
 	}
 	have := map[string]OAuthClient{}
 	for _, c := range current {
-		if _, keep := want[c.Provider]; !keep {
+		if _, keep := want[c.Provider]; !keep && (sc.all || sc.roots[c.Provider]) {
 			if _, err := o.q.ExecContext(ctx, `DELETE FROM oauth_clients WHERE provider = ?`, c.Provider); err != nil {
 				return err
 			}
@@ -115,14 +172,17 @@ func (o ops) materializeClients(ctx context.Context, want map[string]ClientRecor
 	return nil
 }
 
-func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRecord, home string) error {
+// materializeAccounts frees every alias that changes hands before taking any, so a batch that swaps or
+// moves aliases never trips over the unique alias of a row it is about to change.
+func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRecord, sc scope, home string) error {
 	current, err := o.ListAccounts(ctx, "")
 	if err != nil {
 		return err
 	}
 	have := map[string]Account{}
 	for _, a := range current {
-		if _, keep := want[a.RecordID]; !keep {
+		inScope := sc.all || sc.records[a.RecordID] || sc.aliases[[2]string{a.Provider, a.Alias}]
+		if _, keep := want[a.RecordID]; !keep && inScope {
 			if _, err := o.q.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, a.ID); err != nil {
 				return err
 			}
@@ -130,7 +190,15 @@ func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRec
 		}
 		have[a.RecordID] = a
 	}
-	for _, record := range slices.Sorted(maps.Keys(want)) {
+	records := slices.Sorted(maps.Keys(want))
+	for _, record := range records {
+		if a, ok := have[record]; ok && (a.Provider != want[record].Provider || a.Alias != want[record].Alias) {
+			if _, err := o.q.ExecContext(ctx, `UPDATE accounts SET alias = ? WHERE id = ?`, "~"+record, a.ID); err != nil {
+				return err
+			}
+		}
+	}
+	for _, record := range records {
 		w := want[record]
 		scopes, err := json.Marshal(nonNil(w.Scopes))
 		if err != nil {
@@ -160,7 +228,7 @@ func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRec
 				return err
 			}
 		}
-		if err := o.materializeCredential(ctx, a.ID, w.ConnectionID, w.Credential, sameConnection, home); err != nil {
+		if err := o.materializeCredential(ctx, a.ID, w, sameConnection, home); err != nil {
 			return err
 		}
 	}
@@ -170,7 +238,8 @@ func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRec
 // materializeCredential stores the synced credential f of connection. This device's cached access token is
 // kept while the connection stays current; a refresh token kept home comes from the parked ones, and only
 // under the stamp it was issued with.
-func (o ops) materializeCredential(ctx context.Context, accountID int64, connection string, f *CredentialFields, sameConnection bool, home string) error {
+func (o ops) materializeCredential(ctx context.Context, accountID int64, w AccountRecord, sameConnection bool, home string) error {
+	f := w.Credential
 	existing, err := o.GetCredential(ctx, accountID)
 	held := err == nil
 	if err != nil && !errors.Is(err, ErrNotFound) {
@@ -190,7 +259,7 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, connect
 	case f.RefreshToken != "":
 		next.RefreshToken, next.RefreshPortable = f.RefreshToken, true
 	case f.RefreshHome == home:
-		token, found, err := o.homeRefreshToken(ctx, connection, f.IssuerClientID)
+		token, found, err := o.homeRefreshToken(ctx, w.RecordID, w.Provider, w.ConnectionID, f.IssuerClientID)
 		if err != nil {
 			return err
 		}
@@ -216,16 +285,30 @@ func sameCredential(a, b Credential) bool {
 		a.RefreshToken == b.RefreshToken && a.IssuerClientID == b.IssuerClientID && a.RefreshPortable == b.RefreshPortable
 }
 
-func (o ops) materializeDefaults(ctx context.Context, want map[string]string) error {
+func (o ops) materializeDefaults(ctx context.Context, want map[string]string, sc scope) error {
 	have, err := readDefaults(ctx, o.q)
-	if err != nil || maps.Equal(have, want) {
+	if err != nil {
 		return err
 	}
-	if _, err := o.q.ExecContext(ctx, `DELETE FROM meta WHERE key LIKE ?`, defaultAccountKey("")+"%"); err != nil {
-		return err
+	providers := maps.Clone(sc.defaults)
+	if sc.all {
+		providers = map[string]bool{}
+		for p := range have {
+			providers[p] = true
+		}
+		for p := range want {
+			providers[p] = true
+		}
 	}
-	for provider, alias := range want {
-		if err := setMeta(ctx, o.q, defaultAccountKey(provider), alias); err != nil {
+	for _, provider := range slices.Sorted(maps.Keys(providers)) {
+		alias, ok := want[provider]
+		switch {
+		case ok && have[provider] != alias:
+			err = setMeta(ctx, o.q, defaultAccountKey(provider), alias)
+		case !ok:
+			_, err = o.q.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, defaultAccountKey(provider))
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -233,28 +316,45 @@ func (o ops) materializeDefaults(ctx context.Context, want map[string]string) er
 }
 
 type conflictBody struct {
-	Kind     string          `json:"kind"`
 	Provider string          `json:"provider"`
 	Alias    string          `json:"alias,omitempty"`
 	Fields   json.RawMessage `json:"fields"`
 }
 
-func conflictSlot(record string) slot { return slot{"sync_conflicts", record, "body_encrypted"} }
+func conflictSlot(kind, record string) slot {
+	return slot{"sync_conflicts", kind + "/" + record, "body_encrypted"}
+}
 
-func (o ops) materializeConflicts(ctx context.Context, conflicts []Conflict) error {
-	if _, err := o.q.ExecContext(ctx, `DELETE FROM sync_conflicts`); err != nil {
-		return err
+// conflictGroup is the name of the group a conflict was lost in.
+func conflictGroup(c Conflict) string {
+	if c.Kind == ConflictClient {
+		return clientGroup(c.Provider)
+	}
+	return aliasGroup(c.Provider, c.Alias)
+}
+
+func (o ops) materializeConflicts(ctx context.Context, conflicts []Conflict, sc scope) error {
+	if sc.all {
+		if _, err := o.q.ExecContext(ctx, `DELETE FROM sync_conflicts`); err != nil {
+			return err
+		}
+	}
+	for key := range sc.conflictKeys {
+		if _, err := o.q.ExecContext(ctx, `DELETE FROM sync_conflicts WHERE group_key = ?`, key); err != nil {
+			return err
+		}
 	}
 	for _, c := range conflicts {
-		body, err := json.Marshal(conflictBody{Kind: c.Kind, Provider: c.Provider, Alias: c.Alias, Fields: c.fields})
+		body, err := json.Marshal(conflictBody{Provider: c.Provider, Alias: c.Alias, Fields: c.fields})
 		if err != nil {
 			return err
 		}
-		sealed, err := o.seal(conflictSlot(c.RecordID), string(body))
+		sealed, err := o.seal(conflictSlot(c.Kind, c.RecordID), string(body))
 		if err != nil {
 			return err
 		}
-		if _, err := o.q.ExecContext(ctx, `INSERT INTO sync_conflicts (record_id, body_encrypted) VALUES (?, ?)`, c.RecordID, sealed); err != nil {
+		if _, err := o.q.ExecContext(ctx, `INSERT INTO sync_conflicts (kind, record_id, group_key, body_encrypted) VALUES (?, ?, ?, ?)`,
+			c.Kind, c.RecordID, o.groupKey(conflictGroup(c)), sealed); err != nil {
 			return err
 		}
 	}
@@ -265,18 +365,18 @@ func (o ops) materializeConflicts(ctx context.Context, conflicts []Conflict) err
 func (s *Store) Conflicts(ctx context.Context) ([]Conflict, error) { return s.conflicts(ctx) }
 
 func (o ops) conflicts(ctx context.Context) ([]Conflict, error) {
-	rows, err := o.q.QueryContext(ctx, `SELECT record_id, body_encrypted FROM sync_conflicts`)
+	rows, err := o.q.QueryContext(ctx, `SELECT kind, record_id, body_encrypted FROM sync_conflicts`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Conflict
 	for rows.Next() {
-		var record, sealed string
-		if err := rows.Scan(&record, &sealed); err != nil {
+		var kind, record, sealed string
+		if err := rows.Scan(&kind, &record, &sealed); err != nil {
 			return nil, err
 		}
-		plain, err := o.open(conflictSlot(record), sealed)
+		plain, err := o.open(conflictSlot(kind, record), sealed)
 		if err != nil {
 			return nil, err
 		}
@@ -284,9 +384,9 @@ func (o ops) conflicts(ctx context.Context) ([]Conflict, error) {
 		if err := json.Unmarshal([]byte(plain), &body); err != nil {
 			return nil, fmt.Errorf("%w: a sync conflict is malformed", ErrCorrupt)
 		}
-		out = append(out, Conflict{Kind: body.Kind, RecordID: record, Provider: body.Provider, Alias: body.Alias, fields: body.Fields})
+		out = append(out, Conflict{Kind: kind, RecordID: record, Provider: body.Provider, Alias: body.Alias, fields: body.Fields})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].RecordID < out[j].RecordID })
+	sortConflicts(out)
 	return out, rows.Err()
 }
 

@@ -497,13 +497,22 @@ func (o ops) putCredential(ctx context.Context, accountID int64, c Credential, n
 	if err := o.writeCredentialRow(ctx, accountID, c); err != nil {
 		return err
 	}
-	return o.parkHomeRefreshToken(ctx, connection, c)
+	return o.parkHomeRefreshToken(ctx, acct, connection, c)
 }
 
-var tokenTypePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,31}$`)
+// tokenTypes are the token types stored, by their lower-case form; providers send these, and any other text
+// is provider text that could carry anything. The type is informational: requests use the app's auth prefix.
+var tokenTypes = map[string]string{"bearer": "Bearer", "mac": "MAC", "dpop": "DPoP", "n_a": "N_A"}
 
-// normalizeCredential checks c's kind and fills the defaults; a token type that is not a short word is
-// provider text that could carry anything, so Bearer takes its place.
+// canonicalTokenType is the stored form of a token type, Bearer for anything not known.
+func canonicalTokenType(t string) string {
+	if canonical, ok := tokenTypes[strings.ToLower(t)]; ok {
+		return canonical
+	}
+	return "Bearer"
+}
+
+// normalizeCredential checks c's kind and fills the defaults, storing only a known token type.
 func normalizeCredential(c Credential) (Credential, error) {
 	switch c.Kind {
 	case "":
@@ -512,9 +521,7 @@ func normalizeCredential(c Credential) (Credential, error) {
 	default:
 		return Credential{}, fmt.Errorf("%w: unknown credential kind", ErrInvalidCredential)
 	}
-	if !tokenTypePattern.MatchString(c.TokenType) {
-		c.TokenType = "Bearer"
-	}
+	c.TokenType = canonicalTokenType(c.TokenType)
 	if c.RefreshToken == "" {
 		c.RefreshPortable = false
 	}

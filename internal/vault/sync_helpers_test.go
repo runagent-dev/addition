@@ -43,6 +43,15 @@ func opsText(t *testing.T, ops []vault.Op) string {
 	return string(data)
 }
 
+// rotation is the providers' rotation policy the tests merge under: Google's and GitHub's refresh tokens do not rotate.
+func rotation(provider string) bool {
+	switch provider {
+	case "gmail", "google-drive", "google-calendar", "github":
+		return false
+	}
+	return true
+}
+
 // tid is a fixed UUID for a short test name; names order as their ids do.
 func tid(name string) string {
 	b := make([]byte, 6)

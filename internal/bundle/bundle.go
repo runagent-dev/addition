@@ -66,6 +66,8 @@ type Credential struct {
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	TokenType    string    `json:"token_type"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	// IssuerClientID is the OAuth client that issued the refresh token; bundles written before it import unstamped.
+	IssuerClientID string `json:"issuer_client_id,omitempty"`
 }
 
 type Counts struct {

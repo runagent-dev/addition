@@ -109,6 +109,14 @@ func (s *Service) Doctor(ctx context.Context, o DoctorOptions) (*DoctorReport, e
 		DoctorCheck{ID: "vault", Status: checkOK, Summary: fmt.Sprintf("the vault is initialised (schema %d)", vault.SchemaVersion)},
 		DoctorCheck{ID: "master-key", Status: checkOK, Summary: fmt.Sprintf("the master key unlocks the vault (recorded source: %s)", snap.KeySource)},
 	)
+	notes, err := store.UpgradeNotes(ctx)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	if len(notes) > 0 {
+		rep.Checks = append(rep.Checks, DoctorCheck{ID: "vault-upgrade", Status: checkWarn, actionable: true,
+			Summary: "the upgrade for sync had to drop values too large to sync: " + strings.Join(notes, "; ")})
+	}
 	rep.Checks = append(rep.Checks, session.clientChecks(clientIDs, snap)...)
 	rep.Checks = append(rep.Checks, accounts.checks...)
 	rep.Checks = append(rep.Checks, session.cloudSetupChecks(snap, clientIDs)...)
