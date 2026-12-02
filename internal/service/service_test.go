@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -266,5 +267,27 @@ func TestOAuthConnectWithoutABrowserLauncherReportsTheURL(t *testing.T) {
 	}
 	if !strings.Contains(notices.String(), `"authorize_url"`) {
 		t.Errorf("notices = %q, want the authorize URL", notices.String())
+	}
+}
+
+func TestCallRefusesALocalOutputFileUnlessTheCallerMayWriteThem(t *testing.T) {
+	s := newTestService(t)
+	connectToken(t, s)
+	out := filepath.Join(t.TempDir(), "out.json")
+
+	_, err := s.Call(context.Background(), service.CallOptions{App: "tokenapp", Account: "me", Method: "GET", Path: "/v1/things", Output: out}, io.Discard)
+
+	if typed, ok := err.(*service.Error); !ok || typed.Code != "bad-output" {
+		t.Errorf("err = %v, want bad-output", err)
+	}
+	if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+		t.Error("the file was written")
+	}
+}
+
+func TestReadBodyWithoutAReaderIsATypedError(t *testing.T) {
+	_, err := service.ReadBody(context.Background(), nil, 10)
+	if typed, ok := err.(*service.Error); !ok || typed.Code != "bad-data" {
+		t.Errorf("err = %v, want bad-data", err)
 	}
 }

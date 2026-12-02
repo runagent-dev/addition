@@ -73,6 +73,9 @@ func (s *Service) prepareCall(ctx context.Context, f CallOptions) (callRequest, 
 	}
 	req := callRequest{method: method, header: header, body: body}
 	if f.Output != "" {
+		if !s.d.LocalFiles {
+			return callRequest{}, &Error{Code: "bad-output", Exit: ExitUsage, Message: "this caller cannot write responses to local files"}
+		}
 		if req.out, err = openOutputFile(f.Output, f.Force, s.d.LinkInDirectory); err != nil {
 			return callRequest{}, err
 		}
@@ -154,8 +157,11 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		return nil, callFailure(acct, provider, err)
 	}
 	defer resp.Body.Close()
+	if f.Status != nil {
+		f.Status(resp.Status)
+	}
 	s.recordCall(ctx, f.Notices, a.store, acct, req.method, resp.Status)
-	saved, err := deliver(ctx, w, req.method, resp, req.out, f.Status)
+	saved, err := deliver(ctx, w, req.method, resp, req.out)
 	return saved, sealCallError(ctx, err)
 }
 
@@ -289,6 +295,9 @@ func (a *accountSession) callAccount(ctx context.Context, app *catalog.Provider,
 
 // ReadBody reads at most limit bytes of r in the background, so cancelling ctx ends the wait.
 func ReadBody(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, &Error{Code: "bad-data", Exit: ExitUsage, Message: "no request body to read"}
+	}
 	type read struct {
 		data []byte
 		err  error
@@ -318,10 +327,7 @@ func capBody(data []byte, limit int64) ([]byte, error) {
 
 // deliver writes the final response: a success body to w or the -o file, anything else as an upstream failure.
 // Everything derived from the response passes the echo guard, so an access token never leaves addition.
-func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out *outputFile, status func(int)) (*SavedFile, error) {
-	if status != nil {
-		status(resp.Status)
-	}
+func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out *outputFile) (*SavedFile, error) {
 	guard := proxy.NewEchoGuard(resp.Tokens)
 	if mayHaveBody(method, resp.Status) && hasContentCoding(resp.Header) {
 		return nil, unsupportedEncoding(resp.Status)

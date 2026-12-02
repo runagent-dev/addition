@@ -46,6 +46,8 @@ type Deps struct {
 	ProbeTimeout   time.Duration
 	AuditTimeout   time.Duration
 	MaxRequestBody int64
+	// LocalFiles lets callers name local files to write, as `call -o` does; an HTTP caller leaves it false.
+	LocalFiles bool
 	// LinkInDirectory publishes a file without replacing one; tests swap it for a file system without hard links.
 	LinkInDirectory func(dir *os.Root, oldName, newName string) error
 }

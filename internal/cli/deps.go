@@ -75,7 +75,7 @@ func (d deps) service() *service.Service {
 		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
 		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
-		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory,
+		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true,
 	})
 }
 
