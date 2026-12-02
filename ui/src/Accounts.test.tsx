@@ -7,11 +7,20 @@ import { App } from "./App";
 
 class FakeEventSource {
   static readonly CLOSED = 2;
+  static last: FakeEventSource | undefined;
   readyState = 1;
-  constructor(readonly url: string) {}
-  addEventListener() {}
+  private listeners = new Map<string, (() => void)[]>();
+  constructor(readonly url: string) {
+    FakeEventSource.last = this;
+  }
+  addEventListener(name: string, fn: () => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), fn]);
+  }
   close() {
     this.readyState = 2;
+  }
+  emit(name: string) {
+    for (const fn of this.listeners.get(name) ?? []) fn();
   }
 }
 
@@ -48,6 +57,7 @@ interface Sent {
 }
 
 let initialized: boolean;
+let accountRows: object[];
 let clients: object[];
 let sent: Sent[];
 let answers: Map<string, () => [number, unknown]>;
@@ -60,6 +70,7 @@ function reply(status: number, body: unknown) {
 
 beforeEach(() => {
   initialized = true;
+  accountRows = [work];
   clients = [];
   sent = [];
   answers = new Map();
@@ -76,11 +87,11 @@ beforeEach(() => {
       if (custom) return reply(...custom());
       switch (`${method} ${path}`) {
         case "GET /api/v1/setup":
-          return reply(200, { initialized, key_file_supported: true, master_key_from_env: false });
+          return reply(200, { initialized, can_init: !initialized, problem: null, key_file_supported: true, master_key_from_env: false });
         case "GET /api/v1/doctor":
           return reply(200, doctor);
         case "GET /api/v1/accounts":
-          return reply(200, initialized ? [work] : []);
+          return reply(200, initialized ? accountRows : []);
         case "GET /api/v1/providers":
           return reply(200, apps);
         case "GET /api/v1/clients":
@@ -191,6 +202,7 @@ test("an OAuth connect links to the sign-in in a new tab and takes a pasted redi
         authorize_url: "https://accounts.example/auth?state=s",
         redirect_uri: "http://127.0.0.1:8787/oauth/callback",
         expires_at: "2026-11-20T09:10:00Z",
+        state: "s",
       },
     },
   ]);
@@ -271,4 +283,117 @@ test("the wizard creates the vault, then leads to adding a client", async () => 
   expect(writes()).toEqual([{ method: "POST", path: "/api/v1/init", body: { key_file: true }, marked: true }]);
   expect(container.textContent).not.toContain("Set up Addition");
   expect(container.textContent).toContain("Desktop app");
+});
+
+const changed = async () => {
+  await act(async () => FakeEventSource.last?.emit("change"));
+  await settle();
+};
+
+test("switching the app or the method forgets the token and the sign-in under way", async () => {
+  const dual = { ...apps[1], id: "dualapp", name: "Dual App", auth_methods: ["api_key", "oauth2"], identity_root: "google" };
+  answers.set("GET /api/v1/providers", () => [200, [...apps, dual]]);
+  answers.set("POST /api/v1/connections", () => [
+    200,
+    { authorization: { authorize_url: "https://accounts.example/auth?state=s", redirect_uri: "http://127.0.0.1:1/oauth/callback", expires_at: "", state: "s" } },
+  ]);
+  await render();
+
+  await fill(field<HTMLInputElement>("alias"), "home");
+  await click(button("Connect"));
+  expect(container.querySelector('a[href="https://accounts.example/auth?state=s"]')).not.toBeNull();
+  await fill(field<HTMLSelectElement>("app"), "tokenapp");
+  expect(container.querySelector('a[href="https://accounts.example/auth?state=s"]')).toBeNull();
+  expect(container.querySelector('[name="redirect"]')).toBeNull();
+
+  await fill(field<HTMLInputElement>("token"), "pk_live_for_tokenapp");
+  await fill(field<HTMLSelectElement>("app"), "dualapp");
+  expect(field<HTMLInputElement>("token").value).toBe("");
+  await fill(field<HTMLInputElement>("token"), "pk_live_for_dualapp");
+  const oauth = container.querySelector<HTMLInputElement>('[name="method"][value="oauth2"]')!;
+  await click(oauth);
+  expect(container.querySelector('[name="token"]')).toBeNull();
+  await click(container.querySelector<HTMLInputElement>('[name="method"][value="api_key"]')!);
+  expect(field<HTMLInputElement>("token").value).toBe("");
+  await click(oauth);
+  await click(button("Connect"));
+  const sentBodies = JSON.stringify(writes().map((w) => w.body));
+  expect(sentBodies).not.toContain("pk_live");
+});
+
+test("a server that refuses a secret over cleartext says so", async () => {
+  answers.set("POST /api/v1/clients", () => [
+    403,
+    { error: { code: "cleartext-refused", message: "this page reaches addition over plain http on the network" } },
+  ]);
+  await render();
+  const input = field<HTMLInputElement>("client-file");
+  Object.defineProperty(input, "files", { value: [new File(["{}"], "client_secret.json")] });
+  await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+  await settle();
+  expect(container.textContent).toContain("this page reaches addition over plain http on the network");
+});
+
+test("a removal whose revocation failed says the access may still work", async () => {
+  answers.set("DELETE /api/v1/accounts/gmail:work?revoke=true", () => [
+    200,
+    {
+      provider: "gmail",
+      alias: "work",
+      removed: true,
+      revoked: false,
+      revoke: { attempted: true, ok: false, error: "the revoke endpoint answered 503" },
+      also_invalidated: [],
+    },
+  ]);
+  await render();
+  await click(button("Remove"));
+  await click(field<HTMLInputElement>("revoke"));
+  await click(button("Remove gmail:work"));
+
+  const text = container.textContent ?? "";
+  expect(text).toContain("the revoke endpoint answered 503");
+  expect(text).toContain("may still work");
+  expect(container.querySelector(".banner-ok")).toBeNull();
+});
+
+test("only the authorization's own result announces a connection", async () => {
+  let status: object = { status: "pending" };
+  answers.set("POST /api/v1/connections", () => [
+    200,
+    { authorization: { authorize_url: "https://accounts.example/auth?state=s1", redirect_uri: "http://127.0.0.1:1/oauth/callback", expires_at: "", state: "s1" } },
+  ]);
+  answers.set("GET /api/v1/connections/s1", () => [200, status]);
+  await render();
+  await fill(field<HTMLInputElement>("alias"), "work");
+  await click(button("Connect"));
+
+  accountRows = [{ ...work, status: "needs-reauth", updated_at: "2026-11-20T09:05:00Z" }];
+  await changed();
+  expect(container.textContent).not.toContain("Connected gmail:work");
+  expect(container.querySelector('a[href="https://accounts.example/auth?state=s1"]')).not.toBeNull();
+
+  status = { status: "connected", account: { provider: "gmail", alias: "work", identity: "me@example.com", method: "oauth2", scopes: [], created: false } };
+  await changed();
+  expect(container.textContent).toContain("Connected gmail:work as me@example.com");
+  expect(container.querySelector('a[href="https://accounts.example/auth?state=s1"]')).toBeNull();
+});
+
+test("a vault the wizard cannot repair is explained, with doctor's fix and nothing to click", async () => {
+  initialized = false;
+  answers.set("GET /api/v1/setup", () => [
+    200,
+    {
+      initialized: false,
+      can_init: false,
+      problem: { summary: "the master key is not available from its recorded source", fix: "restore the master key" },
+      key_file_supported: true,
+      master_key_from_env: false,
+    },
+  ]);
+  window.location.hash = "";
+  await render();
+  expect(container.textContent).toContain("the master key is not available from its recorded source");
+  expect(container.textContent).toContain("restore the master key");
+  expect([...container.querySelectorAll("button")].some((b) => b.textContent === "Create the vault")).toBe(false);
 });

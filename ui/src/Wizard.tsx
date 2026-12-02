@@ -31,7 +31,20 @@ export function Wizard({ setup, onDone }: { setup: Setup; onDone: () => Promise<
         <li>Add your Google OAuth client (a &quot;Desktop app&quot; client_secret.json).</li>
         <li>Connect the apps your agents use: Gmail, Drive, Calendar, or a token for GitHub.</li>
       </ol>
-      {setup.master_key_from_env ? (
+      {setup.problem && (
+        <p className={`banner ${setup.can_init ? "banner-warn" : "banner-fail"}`}>
+          The vault in your data dir does not open: {setup.problem.summary}.
+          {setup.problem.fix && (
+            <>
+              {" "}
+              {setup.can_init ? "Creating it below finishes the setup, as " : "Fix: "}
+              <code>{setup.problem.fix}</code>
+              {setup.can_init ? " does." : ", then reload this page."}
+            </>
+          )}
+        </p>
+      )}
+      {!setup.can_init ? null : setup.master_key_from_env ? (
         <p className="banner banner-warn">ADDITION_MASTER_KEY is set, so the vault is locked with that key and keeps none of its own.</p>
       ) : (
         <>
@@ -45,11 +58,13 @@ export function Wizard({ setup, onDone }: { setup: Setup; onDone: () => Promise<
         </>
       )}
       {error && <p className="banner banner-fail">{error}</p>}
-      <div className="actions">
-        <button type="button" className="primary" disabled={busy} onClick={() => void create()}>
-          Create the vault
-        </button>
-      </div>
+      {setup.can_init && (
+        <div className="actions">
+          <button type="button" className="primary" disabled={busy} onClick={() => void create()}>
+            Create the vault
+          </button>
+        </div>
+      )}
     </section>
   );
 }

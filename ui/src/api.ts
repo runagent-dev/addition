@@ -35,6 +35,8 @@ export interface Account {
 
 export interface Setup {
   initialized: boolean;
+  can_init: boolean;
+  problem: { summary: string; fix?: string } | null;
   key_file_supported: boolean;
   master_key_from_env: boolean;
 }
@@ -66,6 +68,13 @@ export interface Authorization {
   authorize_url: string;
   expires_at: string;
   redirect_uri: string;
+  state: string;
+}
+
+export interface ConnectionStatus {
+  status: "pending" | "connected" | "failed";
+  account?: ConnectedAccount;
+  error?: { code: string; message: string };
 }
 
 export interface Connection {
@@ -85,6 +94,7 @@ export interface Removal {
   alias: string;
   removed: boolean;
   revoked: boolean;
+  revoke?: { attempted: boolean; ok: boolean; error?: string };
   also_invalidated: string[];
 }
 
@@ -137,6 +147,8 @@ export const addClient = (provider: string, fileName: string, content: string) =
 export const connectToken = (app: string, alias: string, token: string) =>
   request<Connection>("POST", "/api/v1/connections", { app, alias, method: "api_key", token });
 export const startOAuth = (app: string, alias: string) => request<Connection>("POST", "/api/v1/connections", { app, alias, method: "oauth2" });
+export const getConnectionStatus = (state: string) =>
+  getJSON<ConnectionStatus>(`/api/v1/connections/${encodeURIComponent(state)}`, true);
 export const completeOAuth = (url: string) => request<Connection>("POST", "/api/v1/connections/complete", { url });
 
 const accountPath = (provider: string, alias: string) =>

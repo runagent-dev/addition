@@ -80,6 +80,9 @@ func (s *Server) routes(path string) (methods map[string]handler, found bool) {
 	case "/api/v1/connections/complete":
 		return map[string]handler{http.MethodPost: s.completeConnect}, true
 	}
+	if state, ok := strings.CutPrefix(path, "/api/v1/connections/"); ok && state != "" && !strings.Contains(state, "/") {
+		return map[string]handler{http.MethodGet: s.connectionStatus(state)}, true
+	}
 	return s.accountRoutes(path)
 }
 

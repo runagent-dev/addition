@@ -74,10 +74,13 @@ npx @addition/cli ─► shim (.mjs) ─► downloads + checks sha256 ─► add
   the server changes.
 - The first-run wizard runs the same steps as `addition init` through the service layer.
 - Connecting with OAuth uses the two-step flow with `redirect_uri` `http://127.0.0.1:<port>/oauth/callback` on the UI
-  server itself (the port the browser reached it on over loopback, else its own). That route needs no session, since
-  the browser comes from the provider's site and a `SameSite=Strict` cookie does not follow; the single-use `state` of
-  the pending authorization in the vault ties it to its start, and the PKCE verifier never leaves the vault. Where the
-  browser cannot reach that address, the person pastes the redirect back into the page.
+  server itself (the port the browser reached it on over loopback, else its own). The callback page completes nothing:
+  its script posts the address, same-origin with the session cookie, to the authenticated
+  `/api/v1/connections/complete`, which completes only an authorization that live session started. The pending
+  authorization's single-use `state` and PKCE verifier stay in the vault. Without that session (another browser or
+  device), the page asks for the address to be pasted into the app, which goes through the same check.
+- Routes that take a secret (a token, a `client_secret.json`) refuse plain http off loopback (`cleartext-refused`);
+  they work over loopback, TLS, or through `--https-proxy`.
 
 ## 5. Human-only access
 

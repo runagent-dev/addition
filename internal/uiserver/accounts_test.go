@@ -126,6 +126,7 @@ type authorization struct {
 		AuthorizeURL string `json:"authorize_url"`
 		RedirectURI  string `json:"redirect_uri"`
 		ExpiresAt    string `json:"expires_at"`
+		State        string `json:"state"`
 	} `json:"authorization"`
 }
 
@@ -237,6 +238,34 @@ func TestListsTheConnectableAppsAndHowEachConnects(t *testing.T) {
 	}
 }
 
+// complete posts the redirect URL as the callback page's script does, from browser b.
+func (a *accountsFixture) complete(b *browser, back string) (int, string) {
+	a.t.Helper()
+	pasted, _ := json.Marshal(map[string]string{"url": back})
+	resp := b.doBody(http.MethodPost, "/api/v1/connections/complete", string(pasted), "Origin", a.srv.URL)
+	text := readBody(a.t, resp)
+	a.bodies = append(a.bodies, text)
+	return resp.StatusCode, text
+}
+
+// connectionStatus reads, as b, what became of the authorization with state.
+func (a *accountsFixture) connectionStatus(b *browser, state string) (int, string) {
+	a.t.Helper()
+	resp := b.get("/api/v1/connections/" + url.PathEscape(state))
+	text := readBody(a.t, resp)
+	a.bodies = append(a.bodies, text)
+	return resp.StatusCode, text
+}
+
+func stateOf(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Query().Get("state") == "" {
+		t.Fatalf("no state in %q", rawURL)
+	}
+	return u.Query().Get("state")
+}
+
 func TestConnectsAnOAuthAppThroughTheUICallback(t *testing.T) {
 	a := newAccountsFixture(t)
 	started, back := a.startOAuth("gmail", "new")
@@ -245,51 +274,139 @@ func TestConnectsAnOAuthAppThroughTheUICallback(t *testing.T) {
 		t.Errorf("redirect_uri = %q, want the UI's own loopback callback %q", started.Authorization.RedirectURI, want)
 	}
 	authorize, _ := url.Parse(started.Authorization.AuthorizeURL)
-	if q := authorize.Query(); q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != started.Authorization.RedirectURI || q.Get("state") == "" {
+	q := authorize.Query()
+	if q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != started.Authorization.RedirectURI || q.Get("state") == "" {
 		t.Errorf("authorize URL = %s, want PKCE S256, the callback and a state", started.Authorization.AuthorizeURL)
+	}
+	if started.Authorization.State != q.Get("state") {
+		t.Errorf("state = %q, want the authorization's", started.Authorization.State)
 	}
 	if !strings.HasPrefix(back, a.srv.URL+"/oauth/callback?") {
 		t.Fatalf("the provider sent the browser to %q", back)
 	}
+	if status, body := a.connectionStatus(a.b, stateOf(t, back)); status != http.StatusOK || !strings.Contains(body, `"status":"pending"`) {
+		t.Errorf("status before the callback: %d %s", status, body)
+	}
 
 	resp, page := a.visit(back)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "gmail:new") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, `<script src="/oauth/callback.js"></script>`) {
 		t.Fatalf("callback: status %d, page %s", resp.StatusCode, page)
 	}
 	if ct, cc := resp.Header.Get("Content-Type"), resp.Header.Get("Cache-Control"); !strings.HasPrefix(ct, "text/html") || cc != "no-store" {
 		t.Errorf("callback Content-Type %q, Cache-Control %q", ct, cc)
 	}
-	if !a.hasAccount("gmail:new") {
-		t.Error("the account was not stored")
+	if a.google.Exchanges() != 0 || a.hasAccount("gmail:new") {
+		t.Fatal("the callback page completed the connection itself, without the session that started it")
+	}
+	script, err := http.Get(a.srv.URL + "/oauth/callback.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := readBody(t, script)
+	if !strings.HasPrefix(script.Header.Get("Content-Type"), "text/javascript") || !strings.Contains(source, "/api/v1/connections/complete") {
+		t.Errorf("callback script: Content-Type %q, source %s", script.Header.Get("Content-Type"), source)
 	}
 
-	again, page := a.visit(back)
-	if again.StatusCode != http.StatusBadRequest || !strings.Contains(page, "unknown-state") {
-		t.Errorf("a second visit: status %d, page %s; want the state refused as used", again.StatusCode, page)
+	status, body := a.complete(a.b, back)
+	if status != http.StatusOK || !strings.Contains(body, `"alias":"new"`) || !a.hasAccount("gmail:new") {
+		t.Fatalf("complete from the session that started it: %d %s", status, body)
+	}
+	if status, body := a.connectionStatus(a.b, stateOf(t, back)); status != http.StatusOK || !strings.Contains(body, `"status":"connected"`) ||
+		!strings.Contains(body, `"alias":"new"`) {
+		t.Errorf("status after completing: %d %s", status, body)
+	}
+	if status, body := a.complete(a.b, back); status != http.StatusBadRequest || !strings.Contains(body, "unknown-state") {
+		t.Errorf("a second completion: %d %s; want the state refused as used", status, body)
 	}
 	if n := a.google.Exchanges(); n != 1 {
 		t.Errorf("code exchanges = %d, want 1", n)
 	}
 }
 
-func TestTheCallbackRefusesAWrongStateAndKeepsTheRightOne(t *testing.T) {
+func TestACompletionIsBoundToTheSessionThatStartedIt(t *testing.T) {
 	a := newAccountsFixture(t)
 	_, back := a.startOAuth("gmail", "new")
+	state := stateOf(t, back)
+
+	other := newBrowser(t, a.srv)
+	other.login(a.code())
+	if status, body := a.complete(other, back); status != http.StatusForbidden || !strings.Contains(body, "authorization-not-yours") {
+		t.Errorf("completion from another session: %d %s", status, body)
+	}
+	if status, _ := a.connectionStatus(other, state); status != http.StatusNotFound {
+		t.Errorf("another session read the authorization's status: %d", status)
+	}
+	if status, body := a.complete(newBrowser(t, a.srv), back); status != http.StatusUnauthorized {
+		t.Errorf("completion without a session: %d %s", status, body)
+	}
+
 	forged, _ := url.Parse(back)
 	q := forged.Query()
 	q.Set("state", "not-the-state-addition-issued-for-this-login")
 	forged.RawQuery = q.Encode()
-
-	resp, page := a.visit(forged.String())
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(page, "unknown-state") {
-		t.Errorf("a forged state: status %d, page %s", resp.StatusCode, page)
+	if status, body := a.complete(a.b, forged.String()); status != http.StatusForbidden || !strings.Contains(body, "authorization-not-yours") {
+		t.Errorf("a forged state: %d %s", status, body)
 	}
 	if a.google.Exchanges() != 0 || a.hasAccount("gmail:new") {
-		t.Fatal("a forged state redeemed the code")
+		t.Fatal("a refused completion redeemed the code")
 	}
-	if resp, page := a.visit(back); resp.StatusCode != http.StatusOK || !a.hasAccount("gmail:new") {
-		t.Errorf("the real callback after a forged one: status %d, page %s", resp.StatusCode, page)
+
+	if resp := a.b.do(http.MethodDelete, "/api/v1/session", "Origin", a.srv.URL); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout: %d", resp.StatusCode)
 	}
+	if status, _ := a.complete(a.b, back); status != http.StatusUnauthorized {
+		t.Errorf("completion after the session ended: %d", status)
+	}
+	a.b.login(a.code())
+	if status, body := a.complete(a.b, back); status != http.StatusForbidden || !strings.Contains(body, "authorization-not-yours") {
+		t.Errorf("completion from a later session: %d %s", status, body)
+	}
+	if a.google.Exchanges() != 0 {
+		t.Error("a refused completion redeemed the code")
+	}
+}
+
+func TestSecretsAreRefusedOverCleartextOffLoopback(t *testing.T) {
+	a := newAccountsFixture(t)
+	served := func(tweak func(*uiserver.Config)) (*httptest.Server, *browser) {
+		srv := a.serve(a.config(a.wire, tweak), false)
+		b := newBrowser(t, srv)
+		b.login(a.code())
+		return srv, b
+	}
+	_, direct := served(func(c *uiserver.Config) { c.AllowHosts = []string{"box.tailnet.ts.net"} })
+	for _, r := range []struct{ path, body string }{
+		{"/api/v1/clients", clientFileJSON("installed")},
+		{"/api/v1/connections", `{"app":"tokenapp","alias":"me","method":"api_key","token":"` + testAPIToken + `"}`},
+	} {
+		wantAPIError(t, direct.doBody(http.MethodPost, r.path, r.body, "Host", "box.tailnet.ts.net", "Origin", "http://box.tailnet.ts.net"),
+			http.StatusForbidden, "cleartext-refused")
+	}
+	if a.api.Requests() != 0 {
+		t.Error("a token sent over cleartext was verified")
+	}
+	if resp := direct.doBody(http.MethodPost, "/api/v1/connections", `{"app":"gmail","alias":"x","method":"oauth2"}`,
+		"Host", "box.tailnet.ts.net", "Origin", "http://box.tailnet.ts.net"); resp.StatusCode != http.StatusOK {
+		t.Errorf("an OAuth start, which carries no secret: status %d", resp.StatusCode)
+	}
+
+	_, proxied := served(func(c *uiserver.Config) {
+		c.AllowHosts = []string{"box.tailnet.ts.net"}
+		c.HTTPSProxy = true
+	})
+	resp := proxied.doBody(http.MethodPost, "/api/v1/connections", `{"app":"tokenapp","alias":"me","method":"api_key","token":"`+testAPIToken+`"}`,
+		"Host", "box.tailnet.ts.net", "Origin", "https://box.tailnet.ts.net")
+	if body := readBody(t, resp); resp.StatusCode != http.StatusOK {
+		t.Errorf("a token through the HTTPS proxy: status %d, body %s", resp.StatusCode, body)
+	}
+}
+
+func TestBodiesAreExactlyOneJSONObject(t *testing.T) {
+	a := newAccountsFixture(t)
+	for _, body := range []string{`{"alias":"work"} x`, `{"alias":"work"}]`, `{"alias":"work"}{"alias":"work"}`, `{"alias":"work"},`, `{"alias":"work","x":1}`, `[]`} {
+		a.wantError(http.MethodPut, "/api/v1/accounts/gmail/default", body, http.StatusBadRequest, "bad-request")
+	}
+	a.mustSend(http.MethodPut, "/api/v1/accounts/gmail/default", "{\"alias\":\"work\"}\n")
 }
 
 func TestCompletesAPastedRedirect(t *testing.T) {
@@ -431,7 +548,10 @@ func TestRemovingWithRevokeFollowsTheCLI(t *testing.T) {
 		t.Errorf("the refusal does not name the sibling: %s", message)
 	}
 	a.wantError(http.MethodDelete, "/api/v1/accounts/gmail:work?and_siblings=true", "", http.StatusBadRequest, "usage")
-	a.wantError(http.MethodDelete, "/api/v1/accounts/gmail:work?revoke=maybe", "", http.StatusBadRequest, "bad-request")
+	for _, query := range []string{"revoke=maybe", "revoke=1", "revoke=TRUE", "revoke", "revoke=true&revoke=true", "revoke=%zz", "revoke=true;and_siblings=true", "other=true",
+		"revoke=true&and_siblings=yes"} {
+		a.wantError(http.MethodDelete, "/api/v1/accounts/gmail:work?"+query, "", http.StatusBadRequest, "bad-request")
+	}
 	if len(a.google.Revoked()) != 0 || !a.hasAccount("gmail:work") {
 		t.Fatal("a refused remove changed something")
 	}
@@ -533,5 +653,57 @@ func TestTheWizardInitialisesAnEmptyDataDir(t *testing.T) {
 	again := b.doBody(http.MethodPost, "/api/v1/init", `{"key_file":true}`, "Origin", srv.URL)
 	if body := readBody(t, again); again.StatusCode != http.StatusOK || !strings.Contains(body, `"created":false`) {
 		t.Errorf("a second init: status %d, body %s; want the vault verified, not replaced", again.StatusCode, body)
+	}
+}
+
+func TestTheWizardRepairsAHalfInitialisedVaultAndExplainsAKeyItCannotUse(t *testing.T) {
+	f := newFixture(t)
+	noKey := f.config()
+	noKey.Service.Env.LookupEnv = func(k string) (string, bool) {
+		if k == "ADDITION_MASTER_KEY" {
+			return "", false
+		}
+		return f.env.LookupEnv(k)
+	}
+	srv := f.serve(noKey, false)
+	b := newBrowser(t, srv)
+	b.login(f.code())
+	body := readBody(t, b.get("/api/v1/setup"))
+	if !strings.Contains(body, `"initialized":false`) || !strings.Contains(body, `"can_init":false`) ||
+		!strings.Contains(body, "the master key is not available from its recorded source") {
+		t.Errorf("setup with the key missing = %s, want it explained as doctor does, with no init offered", body)
+	}
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(dir, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "addition.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	half := &fixture{t: t, home: home, clock: f.clock, tick: make(chan struct{})}
+	half.env = vault.Env{LookupEnv: func(k string) (string, bool) {
+		if k == "ADDITION_HOME" {
+			return home, true
+		}
+		return "", false
+	}, Now: f.clock.Now}
+	srv = half.serve(half.config(), false)
+	b = newBrowser(t, srv)
+	b.login(half.code())
+	body = readBody(t, b.get("/api/v1/setup"))
+	if !strings.Contains(body, `"initialized":false`) || !strings.Contains(body, `"can_init":true`) || !strings.Contains(body, `"problem":{`) {
+		t.Fatalf("setup with a database but no init records = %s", body)
+	}
+	resp := b.doBody(http.MethodPost, "/api/v1/init", `{"key_file":true}`, "Origin", srv.URL)
+	if body := readBody(t, resp); resp.StatusCode != http.StatusOK || !strings.Contains(body, `"created":true`) {
+		t.Fatalf("init over the half-made vault: %d %s", resp.StatusCode, body)
+	}
+	if body := readBody(t, b.get("/api/v1/setup")); !strings.Contains(body, `"initialized":true`) || !strings.Contains(body, `"problem":null`) {
+		t.Errorf("setup after the repair = %s", body)
 	}
 }

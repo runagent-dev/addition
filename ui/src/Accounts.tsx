@@ -7,6 +7,7 @@ import {
   connectToken,
   getApps,
   getClients,
+  getConnectionStatus,
   removeAccount,
   setDefault,
   startOAuth,
@@ -22,7 +23,7 @@ const refOf = (a: { provider: string; alias: string }) => `${a.provider}:${a.ali
 const titleCase = (id: string) => id.charAt(0).toUpperCase() + id.slice(1);
 
 interface Notice {
-  kind: "ok" | "fail";
+  kind: "ok" | "warn" | "fail";
   text: string;
 }
 
@@ -70,7 +71,7 @@ export function AccountsPage({ accounts, error, changed }: { accounts: Account[]
     <>
       {appsError && <p className="banner banner-fail">Could not read the apps: {appsError}</p>}
       <Clients apps={apps} clients={clients} onAdded={reloadClients} />
-      <Connect apps={apps} clients={clients} accounts={accounts} />
+      <Connect apps={apps} clients={clients} changed={changed} />
       <AccountList apps={apps} accounts={accounts} error={error} />
     </>
   );
@@ -155,11 +156,11 @@ function Clients({ apps, clients, onAdded }: { apps: App[]; clients: Client[]; o
 interface Pending {
   ref: string;
   authorization: Authorization;
-  // before is the account's updated_at when the sign-in started, so its arrival can be recognised.
-  before?: string;
 }
 
-function Connect({ apps, clients, accounts }: { apps: App[]; clients: Client[]; accounts: Account[] }) {
+// Connect connects an app with a token or through its sign-in page. A sign-in finished in another tab is
+// learned from its own status, asked again whenever the vault changes (changed).
+function Connect({ apps, clients, changed }: { apps: App[]; clients: Client[]; changed: unknown }) {
   const [appID, setAppID] = useState("");
   const [alias, setAlias] = useState("");
   const [method, setMethod] = useState("");
@@ -173,12 +174,31 @@ function Connect({ apps, clients, accounts }: { apps: App[]; clients: Client[]; 
 
   useEffect(() => {
     if (!pending) return;
-    const arrived = accounts.find((a) => refOf(a) === pending.ref);
-    if (arrived && arrived.updated_at !== pending.before) {
-      setPending(undefined);
-      setNotice({ kind: "ok", text: `Connected ${pending.ref}${arrived.identity ? ` as ${arrived.identity}` : ""}.` });
-    }
-  }, [accounts, pending]);
+    let current = true;
+    getConnectionStatus(pending.authorization.state).then(
+      (result) => {
+        if (!current) return;
+        if (result.status === "connected") {
+          setPending(undefined);
+          setNotice({ kind: "ok", text: connectedText(result) });
+        } else if (result.status === "failed") {
+          setNotice({ kind: "fail", text: result.error?.message ?? "the sign-in failed" });
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [changed, pending]);
+
+  // forget drops what was typed or started for the app or method being left, so a token goes only to its own app.
+  const forget = () => {
+    setToken("");
+    setRedirect("");
+    setPending(undefined);
+    setNotice(undefined);
+  };
 
   if (!app) return null;
   const needsClient = how === "oauth2" && !clients.some((c) => c.provider === app.identity_root);
@@ -195,9 +215,7 @@ function Connect({ apps, clients, accounts }: { apps: App[]; clients: Client[]; 
         setNotice({ kind: "ok", text: connectedText(await connectToken(app.id, alias, sent)) });
       } else {
         const started = await startOAuth(app.id, alias);
-        const ref = `${app.id}:${alias}`;
-        const before = accounts.find((a) => refOf(a) === ref)?.updated_at;
-        if (started.authorization) setPending({ ref, authorization: started.authorization, before });
+        if (started.authorization) setPending({ ref: `${app.id}:${alias}`, authorization: started.authorization });
       }
     } catch (err) {
       setNotice({ kind: "fail", text: message(err) });
@@ -230,6 +248,7 @@ function Connect({ apps, clients, accounts }: { apps: App[]; clients: Client[]; 
             onChange={(e) => {
               setAppID(e.target.value);
               setMethod("");
+              forget();
             }}
           >
             {apps.map((a) => (
@@ -248,7 +267,11 @@ function Connect({ apps, clients, accounts }: { apps: App[]; clients: Client[]; 
             <legend>Sign in with</legend>
             {app.auth_methods.map((m) => (
               <label key={m} className="choice">
-                <input type="radio" name="method" value={m} checked={how === m} onChange={() => setMethod(m)} />
+                <input type="radio" name="method" value={m} checked={how === m} onChange={() => {
+                    setMethod(m);
+                    forget();
+                  }}
+                />
                 {m === "api_key" ? "a token" : "OAuth"}
               </label>
             ))}
@@ -444,7 +467,16 @@ function ConfirmRemove({ account: a, root, onClose, onNotice }: { account: Accou
       const others = invalidated.length
         ? ` ${invalidated.join(", ")} now ${invalidated.length === 1 ? "needs" : "need"} reconnecting.`
         : "";
-      onNotice({ kind: "ok", text: `Removed ${ref}${done.revoked ? " and revoked its access" : ""}.${others}` });
+      if (revoke && !done.revoked) {
+        onNotice({
+          kind: "warn",
+          text:
+            `Removed ${ref} from Addition, but revoking its access failed: ${done.revoke?.error ?? "unknown error"}. ` +
+            `The access may still work; remove it in your ${rootName} account's security settings (third-party access).`,
+        });
+      } else {
+        onNotice({ kind: "ok", text: `Removed ${ref}${done.revoked ? " and revoked its access" : ""}.${others}` });
+      }
       onClose();
     } catch (e) {
       if (e instanceof APIError && e.code === "revoke-affects-other-apps") {
