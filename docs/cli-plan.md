@@ -453,7 +453,7 @@ design, the milestones (M7c, U0–U6) and the rules it changes are in `docs/ui-p
 
 ### Phase 4 — "All my machines" → `v0.4.0`
 
-Export/import, end-to-end encrypted sync through a ciphertext-only mailbox, a broker for machines that should hold
+Export/import, end-to-end encrypted sync through a mailbox that can read nothing, a broker for machines that should hold
 no credentials, then optional hosted pieces. Design, milestones (S0–S2b, H1, H2) and rule changes are in
 `docs/sync-plan.md`. S0 (export/import) ships before the UI track's U0.
 
@@ -515,7 +515,7 @@ plus `effect:` tags on tools (used from Phase 2, cheap to add now).
     readable only by a human at a terminal, in the CLI and the UI. This replaces the "no paths or queries in the
     audit" rule for the call log (invariant 11 changes with milestone U1).
 15. **Sync and hosting (2026-12-01):** `docs/sync-plan.md`. Layers S0 export/import → S1 end-to-end encrypted sync
-    through a mailbox that stores only ciphertext → S2 a broker on the user's own machine → hosted mailbox (H1) and
+    through a mailbox that can read nothing → S2 a broker on the user's own machine → hosted mailbox (H1) and
     hosted broker (H2), opt-in and last. Export, import and pairing are human-only. A rotating refresh token never
     leaves the device that connected it. This replaces "no hosted service ever" with "nothing hosted is required, and anything hosted
     that can read tokens is opt-in".

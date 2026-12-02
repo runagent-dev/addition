@@ -25,7 +25,7 @@ It is a tool, not a platform: no server of ours is required, no account with us,
 
 ## 2. Architecture principles (don't violate these)
 
-1. **Local first.** Everything works with no server of ours. Nothing contacts a server the user did not configure; no telemetry. A server we run stores only ciphertext, except the opt-in hosted broker (`docs/sync-plan.md` H2).
+1. **Local first.** Everything works with no server of ours. Nothing contacts a server the user did not configure; no telemetry. A server we run holds no secret it can read and nothing naming the user's accounts, except the opt-in hosted broker (`docs/sync-plan.md` H2).
 2. **One static binary, one data dir.** Go, pure-Go SQLite, no cgo, no runtime. All state under `$ADDITION_HOME` (default XDG data dir) in one `addition.db`. The only exception is the master key: OS keychain, env, or an opted-in `master.key`.
 3. **Agent-first output.** Tool commands print JSON on stdout. Errors print `{"error":{"code","message"}}` on stderr with a stable exit code. Never prompt unless stdin is a TTY.
 4. **Tokens never leave the vault in plaintext.** Not in stdout, stderr, logs, errors, `--debug`, files written by `-o`, or test snapshots, and not as a provider's echo of a token it was sent (the `addition call` echo guard). There is no command that prints a token; agents reach APIs through `addition call`.
@@ -154,7 +154,7 @@ go build -o addition ./cmd/addition
 - [ ] Encryption roundtrip tested for code touching the vault.
 - [ ] OAuth `state` validated and deleted after use (for code touching OAuth).
 - [ ] Audit row written for each sensitive event the PR touches.
-- [ ] No new network destination other than the provider APIs the user connected.
+- [ ] No new network destination other than the provider APIs the user connected and the sync mailbox or broker the user configured.
 
 ---
 
@@ -162,7 +162,7 @@ go build -o addition ./cmd/addition
 
 - **Phase 1 excludes:** MCP, policies, non-Google providers beyond GitHub's token connection (M6a), sync, language wrappers. API-key (token) auth is included from M6a.
 - **Operation lists come from the vendor's own API description** (`tools/specgen`), never from another aggregator's registry (e.g. withone.ai's OKCL-1.0 data: share-alike and no competing registries).
-- **Hosted pieces** only as `docs/sync-plan.md` plans them (H1 ciphertext-only mailbox, H2 opt-in broker), and last.
+- **Hosted pieces** only as `docs/sync-plan.md` plans them (H1 mailbox that can read nothing, H2 opt-in broker), and last.
 - **Never:** telemetry, a hosted service that is required to use Addition, a shared OAuth client we operate (revisit only by explicit decision).
 
 If a milestone surfaces one of these as "nice to have", note it in the PR description as follow-up — do not implement.
