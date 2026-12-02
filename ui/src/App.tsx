@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { APIError, eventsURL, getAccounts, getDoctor, type Account, type DoctorCheck, type DoctorReport } from "./api";
+import { AccountsPage } from "./Accounts";
+import { APIError, eventsURL, getAccounts, getDoctor, getSetup, type Account, type DoctorCheck, type DoctorReport, type Setup } from "./api";
+import { Wizard } from "./Wizard";
 
 type Session = "loading" | "failed" | "live" | "needed" | "ended";
 
 interface Overview {
+  reload?: () => void;
   session: Session;
   doctor?: DoctorReport;
   accounts?: Account[];
@@ -126,7 +129,36 @@ function useOverview(): Overview {
     return () => source.close();
   }, [live, stream, load, confirmEnded]);
 
-  return state;
+  return { ...state, reload: () => void load(false) };
+}
+
+type Page = "overview" | "accounts";
+
+const pageOf = (hash: string): Page => (hash === "#accounts" ? "accounts" : "overview");
+
+// usePage follows the page named in the URL's hash, so a reload or a link opens the same page.
+function usePage(): [Page, (page: Page) => void] {
+  const [page, setPage] = useState(() => pageOf(window.location.hash));
+  useEffect(() => {
+    const follow = () => setPage(pageOf(window.location.hash));
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, []);
+  const go = useCallback((next: Page) => {
+    window.location.hash = next === "accounts" ? "#accounts" : "";
+    setPage(next);
+  }, []);
+  return [page, go];
+}
+
+// useSetup asks once whether the vault exists; an answer it cannot get leaves the pages as they are.
+function useSetup(): [Setup | null, () => Promise<void>] {
+  const [setup, setSetup] = useState<Setup | null>(null);
+  const load = useCallback(() => getSetup().then(setSetup, () => setSetup(null)), []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return [setup, load];
 }
 
 // Backoff runs one delayed retry at a time, waiting 1 s and doubling to 60 s until reset, so a proxy that
@@ -156,22 +188,39 @@ class Backoff {
 
 export function App() {
   const overview = useOverview();
+  const [page, go] = usePage();
+  const [setup, reloadSetup] = useSetup();
+  const live = overview.session === "live";
+  const wizard = live && setup !== null && !setup.initialized;
+  const finishWizard = async () => {
+    await reloadSetup();
+    overview.reload?.();
+    go("accounts");
+  };
   return (
     <div className="shell">
       <header className="topbar">
         <h1>
           <img src="/icon.svg" alt="" width={28} height={28} /> Addition
         </h1>
-        {overview.session === "live" && (
-          <span className={`pill ${overview.connected ? "pill-live" : "pill-off"}`}>{overview.connected ? "Live" : "Reconnecting"}</span>
+        {live && !wizard && (
+          <nav className="tabs">
+            <a href="#" aria-current={page === "overview" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("overview"))}>
+              Overview
+            </a>
+            <a href="#accounts" aria-current={page === "accounts" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("accounts"))}>
+              Accounts
+            </a>
+          </nav>
         )}
+        {live && <span className={`pill ${overview.connected ? "pill-live" : "pill-off"}`}>{overview.connected ? "Live" : "Reconnecting"}</span>}
       </header>
-      <main>{body(overview)}</main>
+      <main>{wizard && setup ? <Wizard setup={setup} onDone={finishWizard} /> : body(overview, page)}</main>
     </div>
   );
 }
 
-function body(overview: Overview) {
+function body(overview: Overview, page: Page) {
   switch (overview.session) {
     case "loading":
       return <p className="muted">Loading…</p>;
@@ -197,6 +246,14 @@ function body(overview: Overview) {
           It ends after 30 minutes without use or when the UI stops. Run <code>addition ui</code> again for a new link.
         </SignIn>
       );
+  }
+  if (page === "accounts") {
+    return (
+      <>
+        {overview.error && <p className="banner banner-fail">{overview.error}</p>}
+        <AccountsPage accounts={overview.accounts ?? []} error={overview.accountsError} changed={overview.doctor} />
+      </>
+    );
   }
   return (
     <>
@@ -268,7 +325,8 @@ function Accounts({ accounts, error }: { accounts: Account[]; error?: string }) 
         <p className="banner banner-fail">Could not read the accounts: {error}</p>
       ) : accounts.length === 0 ? (
         <p className="muted">
-          No accounts yet. Connect one with <code>addition connect &lt;app&gt; --as &lt;alias&gt;</code>.
+          No accounts yet. Connect one on the <a href="#accounts">Accounts</a> page, or with{" "}
+          <code>addition connect &lt;app&gt; --as &lt;alias&gt;</code>.
         </p>
       ) : (
         <ul className="accounts">

@@ -73,6 +73,11 @@ npx @addition/cli ─► shim (.mjs) ─► downloads + checks sha256 ─► add
   `addition ui` command (§5), so a desktop shell can launch the server later with its own secret and nothing in
   the server changes.
 - The first-run wizard runs the same steps as `addition init` through the service layer.
+- Connecting with OAuth uses the two-step flow with `redirect_uri` `http://127.0.0.1:<port>/oauth/callback` on the UI
+  server itself (the port the browser reached it on over loopback, else its own). That route needs no session, since
+  the browser comes from the provider's site and a `SameSite=Strict` cookie does not follow; the single-use `state` of
+  the pending authorization in the vault ties it to its start, and the PKCE verifier never leaves the vault. Where the
+  browser cannot reach that address, the person pastes the redirect back into the page.
 
 ## 5. Human-only access
 

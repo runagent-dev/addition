@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	// No route takes a body; maxRequestBody bounds what a client may send anyway.
+	// maxRequestBody bounds a request body; the largest a route takes is an uploaded client_secret.json.
 	maxRequestBody     = 64 << 10
 	requestReadTimeout = 10 * time.Second
 	cookiePrefix       = "addition_session_"
@@ -148,6 +148,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]string{"instance": s.instanceID}, nil)
 	case r.URL.Path == "/login":
 		s.login(w, r)
+	case r.URL.Path == callbackPath:
+		s.oauthCallback(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
 		s.api(w, r)
 	case r.Method != http.MethodGet && r.Method != http.MethodHead:

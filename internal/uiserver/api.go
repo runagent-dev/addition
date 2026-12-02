@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/service"
@@ -35,33 +38,59 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	route, allowed := map[string]string{
-		"/api/v1/doctor":   http.MethodGet,
-		"/api/v1/accounts": http.MethodGet,
-		"/api/v1/events":   http.MethodGet,
-		"/api/v1/session":  http.MethodDelete,
-	}[r.URL.Path]
-	if !allowed {
+	methods, found := s.routes(r.URL.Path)
+	if !found {
 		writeAPIError(w, http.StatusNotFound, "not-found", "no such API route")
 		return
 	}
-	if r.Method != route {
-		w.Header().Set("Allow", route)
-		writeAPIError(w, http.StatusMethodNotAllowed, "method-not-allowed", "this route takes "+route)
+	handle, allowed := methods[r.Method]
+	if !allowed {
+		allow := slices.Sorted(maps.Keys(methods))
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+		writeAPIError(w, http.StatusMethodNotAllowed, "method-not-allowed", "this route takes "+strings.Join(allow, " or "))
 		return
 	}
-	switch r.URL.Path {
+	handle(w, r, id)
+}
+
+// handler answers one API route for the session id.
+type handler func(w http.ResponseWriter, r *http.Request, id string)
+
+// routes are the handlers for path by method; found is false for a path that is no route.
+func (s *Server) routes(path string) (methods map[string]handler, found bool) {
+	switch path {
 	case "/api/v1/doctor":
-		s.doctor(w, r)
+		return map[string]handler{http.MethodGet: s.doctor}, true
 	case "/api/v1/accounts":
-		accounts, err := s.svc.ListAccounts(r.Context())
-		s.respondRedacted(w, r, accounts, err)
+		return map[string]handler{http.MethodGet: s.listAccounts}, true
 	case "/api/v1/events":
-		s.events(w, r, id)
+		return map[string]handler{http.MethodGet: s.events}, true
 	case "/api/v1/session":
-		s.sessions.end(id)
-		w.WriteHeader(http.StatusNoContent)
+		return map[string]handler{http.MethodDelete: s.endSession}, true
+	case "/api/v1/setup":
+		return map[string]handler{http.MethodGet: s.setup}, true
+	case "/api/v1/init":
+		return map[string]handler{http.MethodPost: s.initVault}, true
+	case "/api/v1/providers":
+		return map[string]handler{http.MethodGet: s.listApps}, true
+	case "/api/v1/clients":
+		return map[string]handler{http.MethodGet: s.listClients, http.MethodPost: s.addClient}, true
+	case "/api/v1/connections":
+		return map[string]handler{http.MethodPost: s.connect}, true
+	case "/api/v1/connections/complete":
+		return map[string]handler{http.MethodPost: s.completeConnect}, true
 	}
+	return s.accountRoutes(path)
+}
+
+func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request, _ string) {
+	accounts, err := s.svc.ListAccounts(r.Context())
+	s.respondRedacted(w, r, accounts, err)
+}
+
+func (s *Server) endSession(w http.ResponseWriter, _ *http.Request, id string) {
+	s.sessions.end(id)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // authenticate finds the request's live session, or answers 401. Only what a person does in the app renews the
@@ -86,7 +115,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, b
 }
 
 // doctor answers with the report even when it finds problems; that is what the page shows.
-func (s *Server) doctor(w http.ResponseWriter, r *http.Request) {
+func (s *Server) doctor(w http.ResponseWriter, r *http.Request, _ string) {
 	report, err := s.svc.Doctor(r.Context(), service.DoctorOptions{})
 	if report == nil {
 		respond(w, nil, err)
@@ -113,13 +142,14 @@ func ownChecksOnly(report service.DoctorReport) service.DoctorReport {
 }
 
 // respondRedacted answers with v after every string in it has passed the credential scrubber, so text a
-// provider once echoed into a stored field cannot carry a token out.
-func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, err error) {
+// provider once echoed into a stored field cannot carry a token out. The values in also, which the vault may
+// not hold (a token the provider refused), are scrubbed too, and so is an error's message.
+func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, err error, also ...string) {
 	if err != nil {
-		respond(w, nil, err)
+		respond(w, nil, s.scrubError(r, err, also))
 		return
 	}
-	redact, err := s.svc.Redactor(r.Context())
+	stored, err := s.svc.Redactor(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "redaction-unavailable",
 			"the vault's credentials could not be read to check this answer, so it is withheld; run addition doctor in your terminal")
@@ -134,7 +164,22 @@ func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, 
 		respond(w, nil, err)
 		return
 	}
+	redact := func(text string) string { return service.ScrubSecrets(stored(text), also...) }
 	respond(w, redactStrings(tree, redact), nil)
+}
+
+// scrubError is err with every credential the vault holds, and also, replaced in its message.
+func (s *Server) scrubError(r *http.Request, err error, also []string) error {
+	typed, ok := errors.AsType[*service.Error](err)
+	if !ok {
+		return err
+	}
+	scrubbed := *typed
+	scrubbed.Message = service.ScrubSecrets(scrubbed.Message, also...)
+	if stored, err := s.svc.Redactor(r.Context()); err == nil {
+		scrubbed.Message = stored(scrubbed.Message)
+	}
+	return &scrubbed
 }
 
 func redactStrings(v any, redact func(string) string) any {

@@ -196,9 +196,183 @@ footer {
   overflow-wrap: anywhere;
 }
 
+a {
+  color: var(--accent);
+}
+
+.topbar .tabs {
+  display: flex;
+  gap: 4px;
+  margin-right: auto;
+}
+
+.tabs a {
+  padding: 6px 12px;
+  border-radius: 8px;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.tabs a[aria-current="page"] {
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.steps {
+  margin: 0 0 12px;
+  padding-left: 1.4rem;
+  display: grid;
+  gap: 6px;
+}
+
+.rows {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.form {
+  display: grid;
+  gap: 12px;
+}
+
+.form label,
+.form-row label {
+  display: grid;
+  gap: 4px;
+  font-size: 0.9rem;
+}
+
+.form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  margin-bottom: 12px;
+}
+
+.form-row input:not([type="file"]) {
+  flex: 1 1 240px;
+}
+
+.choice-row {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.form .choice,
+.choice {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+input,
+select,
+button,
+.button {
+  font: inherit;
+  color: inherit;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  max-width: 100%;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  min-height: 0;
+}
+
+button,
+.button {
+  cursor: pointer;
+  background: var(--card);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.danger {
+  color: var(--fail);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.token-help,
+.pending,
+.confirm {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+}
+
+.token-help p,
+.pending p,
+.confirm p {
+  margin: 0;
+}
+
+.pending {
+  margin-top: 12px;
+}
+
+.scopes summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.scopes ul {
+  margin: 4px 0 0;
+  padding-left: 1.2rem;
+  font-size: 0.8rem;
+}
+
+.scopes .missing {
+  color: var(--warn);
+}
+
 @media (max-width: 480px) {
   .check {
     grid-template-columns: 1fr;
     gap: 4px;
+  }
+
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .actions button,
+  .form-row button {
+    flex: 1 1 auto;
   }
 }
