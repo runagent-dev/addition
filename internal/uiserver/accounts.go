@@ -20,9 +20,13 @@ import (
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
-// callbackPath is where a provider sends the browser back after consent. Desktop app clients allow any
-// http://127.0.0.1:<port>/<path>, so the UI server itself takes the redirect.
-const callbackPath = "/oauth/callback"
+// callbackPath is where a provider sends the browser back after consent: the path the CLI's loopback flow
+// uses, so a client registered for the CLI works unchanged. The UI server itself takes the redirect, and
+// answers callbackAliasPath the same way.
+const (
+	callbackPath      = "/callback"
+	callbackAliasPath = "/oauth/callback"
+)
 
 // accountRoutes are the routes under /api/v1/accounts/: <app>:<alias>, <app>:<alias>/check and <app>/default.
 func (s *Server) accountRoutes(path string) (map[string]handler, bool) {
@@ -214,20 +218,33 @@ func callbackState(raw string) string {
 // page is same-origin with the session and its cookie. Otherwise it is the loopback address the server
 // listens on, if any; empty means there is none, and the redirect is pasted back.
 func callbackURI(r *http.Request) string {
-	if host, port, err := net.SplitHostPort(r.Host); err == nil && port != "" {
-		switch h := hostname(host); h {
-		case "localhost", "127.0.0.1", "::1":
-			return "http://" + net.JoinHostPort(h, port) + callbackPath
-		}
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host, port = r.Host, ""
+	}
+	switch h := hostname(host); h {
+	case "localhost", "127.0.0.1", "::1":
+		return loopbackCallback(h, port)
 	}
 	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && addr.IP.IsLoopback() {
 		ip := "127.0.0.1"
 		if addr.IP.To4() == nil {
 			ip = "::1"
 		}
-		return "http://" + net.JoinHostPort(ip, strconv.Itoa(addr.Port)) + callbackPath
+		return loopbackCallback(ip, strconv.Itoa(addr.Port))
 	}
 	return ""
+}
+
+// loopbackCallback is the callback URL on host and port, leaving out http's default port 80.
+func loopbackCallback(host, port string) string {
+	if port == "" || port == "80" {
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		return "http://" + host + callbackPath
+	}
+	return "http://" + net.JoinHostPort(host, port) + callbackPath
 }
 
 // completeConnect finishes an authorization from its redirect URL, which the callback page's script posts
@@ -281,7 +298,7 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	writeHTML(w, http.StatusOK, []byte(callbackPage))
 }
 
-const callbackScriptPath = callbackPath + ".js"
+const callbackScriptPath = "/oauth/callback.js"
 
 const callbackPage = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">` +
 	`<title>Addition</title><h1 id="title">Finishing the connection…</h1><p id="text"></p><p><code id="address" hidden></code></p>` +

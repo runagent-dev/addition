@@ -185,8 +185,8 @@ function useSetup(changes: number): [Setup | null, () => Promise<void>] {
   return [setup, () => load()];
 }
 
-// secretsAllowedHere is the browser's own view of the server's rule, for before the server has said: a secret
-// goes only over https or to a loopback name.
+// secretsAllowedHere is the browser's own half of the rule for secrets, which must hold as well as the server's
+// secrets_allowed: a secret goes only over https or to a loopback name.
 function secretsAllowedHere(): boolean {
   const host = window.location.hostname;
   return window.location.protocol === "https:" || host === "localhost" || host === "127.0.0.1" || host === "[::1]";
@@ -246,7 +246,7 @@ export function App() {
         )}
         {live && <span className={`pill ${overview.connected ? "pill-live" : "pill-off"}`}>{overview.connected ? "Live" : "Reconnecting"}</span>}
       </header>
-      <main>{wizard && setup ? <Wizard setup={setup} onDone={finishWizard} /> : body(overview, page, setup?.secrets_allowed ?? secretsAllowedHere())}</main>
+      <main>{wizard && setup ? <Wizard setup={setup} onDone={finishWizard} /> : body(overview, page, secretsAllowedHere() && (setup?.secrets_allowed ?? true))}</main>
     </div>
   );
 }

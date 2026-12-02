@@ -108,7 +108,8 @@ function Clients({ apps, clients, onAdded, secretsAllowed }: ClientsProps) {
   const roots = oauthRoots(apps);
   const [root, setRoot] = useState("");
   const [notice, setNotice] = useState<Notice>();
-  const chosen = root || roots[0] || "google";
+  const chosen = root || (roots.includes("google") || roots.length === 0 ? "google" : roots[0]);
+  const chosenName = chosen === "google" ? "Google" : (apps.find((a) => a.id === chosen)?.name ?? titleCase(chosen));
 
   const upload = async (input: HTMLInputElement) => {
     const file = input.files?.[0];
@@ -133,18 +134,7 @@ function Clients({ apps, clients, onAdded, secretsAllowed }: ClientsProps) {
   return (
     <section className="card">
       <h2>OAuth clients</h2>
-      {clients.length === 0 ? (
-        <ol className="steps">
-          <li>
-            In the{" "}
-            <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">
-              Google Cloud console
-            </a>
-            , create an OAuth client of type &quot;Desktop app&quot; and enable the APIs you want.
-          </li>
-          <li>Download its JSON (client_secret_….json) and choose it below.</li>
-        </ol>
-      ) : (
+      {clients.length > 0 && (
         <ul className="rows">
           {clients.map((c) => (
             <li key={c.provider}>
@@ -153,10 +143,8 @@ function Clients({ apps, clients, onAdded, secretsAllowed }: ClientsProps) {
           ))}
         </ul>
       )}
-      <p className="muted">
-        Use a &quot;Desktop app&quot; client: it allows the loopback redirect Addition signs in with. Its secret stays in the vault and is
-        never shown here.
-      </p>
+      {!clients.some((c) => c.provider === chosen) && <ClientSteps provider={chosen} name={chosenName} />}
+      <p className="muted">The client&apos;s secret stays in the vault and is never shown here.</p>
       <div className="form-row">
         {roots.length > 1 && (
           <label>
@@ -177,6 +165,37 @@ function Clients({ apps, clients, onAdded, secretsAllowed }: ClientsProps) {
       </div>
       <NoticeBanner notice={notice} />
     </section>
+  );
+}
+
+// ClientSteps says how to get the client file for provider.
+function ClientSteps({ provider, name }: { provider: string; name: string }) {
+  if (provider === "google") {
+    return (
+      <ol className="steps">
+        <li>
+          In the{" "}
+          <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">
+            Google Cloud console
+          </a>
+          , create an OAuth client of type &quot;Desktop app&quot; (it allows the loopback redirect Addition signs in with) and
+          enable the APIs you want.
+        </li>
+        <li>Download its JSON (client_secret_….json) and choose it below.</li>
+      </ol>
+    );
+  }
+  return (
+    <ol className="steps">
+      <li>
+        In {name}&apos;s developer settings, register an OAuth app whose callback URL is <code>http://127.0.0.1/callback</code>, the
+        loopback redirect Addition signs in with.
+      </li>
+      <li>
+        Save its client ID and secret as <code>{'{"installed":{"client_id":"…","client_secret":"…"}}'}</code> in a .json file and
+        choose it below.
+      </li>
+    </ol>
   );
 }
 

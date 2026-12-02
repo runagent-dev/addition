@@ -472,3 +472,22 @@ test("setup is read again when the vault changes, so init from elsewhere ends th
   await changed();
   expect(container.textContent).not.toContain("Set up Addition");
 });
+
+test("the client form starts on Google and its instructions follow the provider chosen", async () => {
+  const github = { ...apps[1], id: "github", name: "GitHub", auth_methods: ["api_key", "oauth2"], default_method: "api_key", identity_root: "github" };
+  answers.set("GET /api/v1/providers", () => [200, [github, ...apps]]);
+  answers.set("POST /api/v1/clients", () => [200, { provider: "google", client_id: "1", replaced: false }]);
+  await render();
+
+  expect(field<HTMLSelectElement>("client-provider").value).toBe("google");
+  expect(container.textContent).toContain("Google Cloud console");
+  await fill(field<HTMLSelectElement>("client-provider"), "github");
+  expect(container.textContent).not.toContain("Google Cloud console");
+  expect(container.textContent).toContain("GitHub");
+  await fill(field<HTMLSelectElement>("client-provider"), "google");
+  const input = field<HTMLInputElement>("client-file");
+  Object.defineProperty(input, "files", { value: [new File(["{}"], "client_secret.json")] });
+  await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+  await settle();
+  expect((writes()[0].body as { provider: string }).provider).toBe("google");
+});

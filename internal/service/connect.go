@@ -259,7 +259,7 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 			return nil, &Error{Code: "loopback", Message: "could not pick a port on 127.0.0.1", Exit: ExitInternal}
 		}
 		redirectURI = fmt.Sprintf("http://127.0.0.1:%d/callback", port)
-	} else if !loopbackRedirect(redirectURI) {
+	} else if redirectURI = oauth.NormalizeRedirectURI(redirectURI); !loopbackRedirect(redirectURI) {
 		return nil, usageError("the redirect URI must be http://127.0.0.1:<port>/<path> (or [::1], localhost), the loopback redirect a Desktop app client allows")
 	}
 	auth, err := oauth.NewAuthorization(t.provider.OAuth2, redirectURI, t.scopes)
@@ -282,8 +282,8 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 	}, nil
 }
 
-// loopbackRedirect accepts only http://<loopback>:<port>/<path>, the loopback being 127.0.0.1, [::1] or
-// localhost, with nothing else in the URL.
+// loopbackRedirect accepts only http://<loopback>[:<port>]/<path>, the loopback being 127.0.0.1, [::1] or
+// localhost, with nothing else in the URL; no port is http's 80.
 func loopbackRedirect(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -293,6 +293,9 @@ func loopbackRedirect(raw string) bool {
 	if u.Scheme != "http" || (host != "127.0.0.1" && host != "::1" && host != "localhost") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		!strings.HasPrefix(u.Path, "/") || u.String() != raw {
 		return false
+	}
+	if u.Port() == "" {
+		return !strings.HasSuffix(u.Host, ":")
 	}
 	port, err := strconv.Atoi(u.Port())
 	return err == nil && port > 0 && port <= 65535
@@ -319,7 +322,7 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 	if err != nil {
 		return nil, pendingError(err)
 	}
-	if cb.RedirectURI != pending.RedirectURI {
+	if cb.RedirectURI != oauth.NormalizeRedirectURI(pending.RedirectURI) {
 		return nil, &Error{Code: "redirect-mismatch", Exit: ExitUsage,
 			Message: fmt.Sprintf("the URL is not the redirect this authorization expects (%s)", pending.RedirectURI)}
 	}

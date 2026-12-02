@@ -150,7 +150,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]string{"instance": s.instanceID}, nil)
 	case r.URL.Path == "/login":
 		s.login(w, r)
-	case r.URL.Path == callbackPath || r.URL.Path == callbackScriptPath:
+	case r.URL.Path == callbackPath || r.URL.Path == callbackAliasPath || r.URL.Path == callbackScriptPath:
 		s.oauthCallback(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
 		s.api(w, r)

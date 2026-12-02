@@ -270,7 +270,7 @@ func TestConnectsAnOAuthAppThroughTheUICallback(t *testing.T) {
 	a := newAccountsFixture(t)
 	started, back := a.startOAuth("gmail", "new")
 
-	if want := a.srv.URL + "/oauth/callback"; started.Authorization.RedirectURI != want {
+	if want := a.srv.URL + "/callback"; started.Authorization.RedirectURI != want {
 		t.Errorf("redirect_uri = %q, want the UI's own loopback callback %q", started.Authorization.RedirectURI, want)
 	}
 	authorize, _ := url.Parse(started.Authorization.AuthorizeURL)
@@ -281,7 +281,7 @@ func TestConnectsAnOAuthAppThroughTheUICallback(t *testing.T) {
 	if started.Authorization.State != q.Get("state") {
 		t.Errorf("state = %q, want the authorization's", started.Authorization.State)
 	}
-	if !strings.HasPrefix(back, a.srv.URL+"/oauth/callback?") {
+	if !strings.HasPrefix(back, a.srv.URL+"/callback?") {
 		t.Fatalf("the provider sent the browser to %q", back)
 	}
 	if status, body := a.connectionStatus(a.b, stateOf(t, back)); status != http.StatusOK || !strings.Contains(body, `"status":"pending"`) {
@@ -297,6 +297,10 @@ func TestConnectsAnOAuthAppThroughTheUICallback(t *testing.T) {
 	}
 	if a.google.Exchanges() != 0 || a.hasAccount("gmail:new") {
 		t.Fatal("the callback page completed the connection itself, without the session that started it")
+	}
+	if alias, page := a.visit(a.srv.URL + "/oauth/callback?" + strings.SplitN(back, "?", 2)[1]); alias.StatusCode != http.StatusOK ||
+		!strings.Contains(page, `<script src="/oauth/callback.js"></script>`) {
+		t.Errorf("the /oauth/callback alias: status %d, page %s", alias.StatusCode, page)
 	}
 	script, err := http.Get(a.srv.URL + "/oauth/callback.js")
 	if err != nil {
@@ -718,9 +722,9 @@ func TestTheRedirectFollowsTheLoopbackNameTheBrowserUses(t *testing.T) {
 	a := newAccountsFixture(t)
 	port := a.srv.URL[strings.LastIndex(a.srv.URL, ":"):]
 	for host, want := range map[string]string{
-		"localhost" + port: "http://localhost" + port + "/oauth/callback",
-		"127.0.0.1" + port: "http://127.0.0.1" + port + "/oauth/callback",
-		"[::1]" + port:     "http://[::1]" + port + "/oauth/callback",
+		"localhost" + port: "http://localhost" + port + "/callback",
+		"127.0.0.1" + port: "http://127.0.0.1" + port + "/callback",
+		"[::1]" + port:     "http://[::1]" + port + "/callback",
 	} {
 		resp := a.b.doBody(http.MethodPost, "/api/v1/connections", `{"app":"gmail","alias":"x"}`, "Host", host, "Origin", "http://"+host)
 		body := readBody(t, resp)
@@ -736,6 +740,27 @@ func TestTheRedirectFollowsTheLoopbackNameTheBrowserUses(t *testing.T) {
 		}
 		if status, body := a.complete(a.b, back); status != http.StatusOK {
 			t.Errorf("Host %s: completing: %d %s", host, status, body)
+		}
+	}
+}
+
+func TestTheRedirectLeavesOutTheDefaultPort(t *testing.T) {
+	a := newAccountsFixture(t)
+	for i, host := range []string{"localhost:80", "localhost"} {
+		alias := []string{"eighty", "bare"}[i]
+		resp := a.b.doBody(http.MethodPost, "/api/v1/connections", `{"app":"gmail","alias":"`+alias+`"}`, "Host", host, "Origin", "http://"+host)
+		body := readBody(t, resp)
+		a.bodies = append(a.bodies, body)
+		var started authorization
+		if err := json.Unmarshal([]byte(body), &started); err != nil || started.Authorization.RedirectURI != "http://localhost/callback" {
+			t.Fatalf("Host %s: redirect_uri %q, want http://localhost/callback (%s)", host, started.Authorization.RedirectURI, body)
+		}
+		back := a.google.Consent(t, started.Authorization.AuthorizeURL)
+		if i == 0 {
+			back = strings.Replace(back, "http://localhost/", "http://localhost:80/", 1)
+		}
+		if status, body := a.complete(a.b, back); status != http.StatusOK {
+			t.Errorf("completing %s: %d %s", back, status, body)
 		}
 	}
 }
