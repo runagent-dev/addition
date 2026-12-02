@@ -121,7 +121,7 @@ func beginInterruptibleWriterTx(ctx context.Context, db *sql.DB) (*sql.Tx, error
 	}
 	acquired := make(chan acquisition, 1)
 	go func() {
-		tx, err := db.BeginTx(context.WithoutCancel(ctx), nil)
+		tx, err := beginRetryingBusy(context.WithoutCancel(ctx), db)
 		acquired <- acquisition{tx, err}
 	}()
 	select {
@@ -134,6 +134,19 @@ func beginInterruptibleWriterTx(ctx context.Context, db *sql.DB) (*sql.Tx, error
 			}
 		}()
 		return nil, ctx.Err()
+	}
+}
+
+// beginRetryingBusy begins a writer transaction, retrying the SQLITE_BUSY that SQLite returns at once, without
+// its busy handler, while another connection is still switching a new database to WAL; it gives up after busyTimeout.
+func beginRetryingBusy(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	deadline := time.Now().Add(busyTimeout)
+	for wait := time.Millisecond; ; wait = min(2*wait, 50*time.Millisecond) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err == nil || !errors.Is(writerLockError(err), ErrBusy) || time.Now().Add(wait).After(deadline) {
+			return tx, err
+		}
+		time.Sleep(wait)
 	}
 }
 
