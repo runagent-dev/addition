@@ -4,6 +4,8 @@
 to your accounts — several Gmail inboxes, Drives and calendars, several ClickUp users,
 GitHub with a token, and later Slack and Discord — from any harness, on any machine.
 
+**New here? Start with the [quick start](docs/quickstart.md).**
+
 ## Install
 
 ```bash
