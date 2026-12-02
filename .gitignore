@@ -1,3 +1,4 @@
 /addition
 /dist/
 .DS_Store
+/internal/uiserver/dist/app/

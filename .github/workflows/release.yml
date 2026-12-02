@@ -60,6 +60,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The same pinned Node as CI, which satisfies ui/package.json's engines.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.22.2
+      # The web app that `addition ui` embeds; goreleaser picks it up from internal/uiserver/dist/app.
+      - name: build the web app
+        shell: bash
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          grep -q 'name="addition-ui" content="spa"' ../internal/uiserver/dist/app/index.html
       # No token reaches goreleaser; it only builds, and builds the tag that triggered this run.
       # dist/ comes back as a tar on stdout.
       - name: goreleaser build

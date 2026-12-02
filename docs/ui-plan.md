@@ -82,8 +82,8 @@ npx @addition/cli ─► shim (.mjs) ─► downloads + checks sha256 ─► add
 - Shells that agent harnesses give their tools usually have no terminal on stdin, so an agent that runs
   `addition log` or `addition ui` is refused. A person at a real terminal (including a phone SSH app, which
   allocates a pty) is not, and `addition log | jq` works because stdin is still the terminal.
-- `addition ui` prints its link to the terminal itself (`/dev/tty`), never to stdout, with a QR code when the
-  terminal can show one. There is no `--no-open` mode that prints a URL for a script to read.
+- `addition ui` prints its link to the terminal itself (`/dev/tty`), never to stdout. A QR code of the link is a
+  later addition (U2 adds no dependency for it). There is no `--no-open` mode that prints a URL for a script to read.
 - Changing retention, `purge` and `export` sit behind the same gate.
 
 **Limit.** This is a guard against mistakes and prompt injection, not against an agent that is willing to defeat
@@ -166,7 +166,11 @@ The UI is for your own machine, reached by your own route. Addition runs no rela
 - **SSH forwarding:** `ssh -L 8787:127.0.0.1:8787 host`, then `http://localhost:8787` in a browser on the other
   device. A phone SSH app that supports port forwarding works. The UI never listens on the network.
 - **Tailscale:** preferred is `tailscale serve`, which keeps the UI on loopback and adds HTTPS and tailnet-only
-  access. `--host <tailscale-ip>` works too and needs `--allow-host <name>` for the `Host` check.
+  access: `tailscale serve --bg <port>` with `addition ui --port <port> --allow-host <name> --https-proxy`, which
+  expects https origins on that name, sets a Secure cookie there and opens the browser on `https://<name>`;
+  loopback beside it stays plain http, and forwarded headers are never trusted. A plain-http address on the
+  network (`--host`) is printed, never opened in a browser.
+  `--host <tailscale-ip>` works too and needs `--allow-host <name>` for the `Host` check.
 - **Login** is the single-use link of §4, printed to the terminal where the vault lives. A phone SSH session has a
   pty, so `addition ui` runs there.
 - **Phone:** the layout is responsive from the first page. Over HTTPS or `localhost` the UI installs as a PWA.

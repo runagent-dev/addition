@@ -26,7 +26,7 @@ It is a tool, not a platform: no server of ours is required, no account with us 
 ## 2. Architecture principles (don't violate these)
 
 1. **Local first.** Everything works with no server of ours. Nothing contacts a server the user did not configure; no telemetry. A server we run holds no secret it can read and nothing naming the user's accounts, except the opt-in hosted broker (`docs/sync-plan.md` H2).
-2. **One static binary, one data dir.** Go, pure-Go SQLite, no cgo, no runtime. All state under `$ADDITION_HOME` (default XDG data dir) in one `addition.db`. The only exception is the master key: OS keychain, env, or an opted-in `master.key`. A sync mailbox (`docs/sync-plan.md`) is an external destination the user chose, not state.
+2. **One static binary, one data dir.** Go, pure-Go SQLite, no cgo, no runtime. All state under `$ADDITION_HOME` (default XDG data dir) in one `addition.db`. The only exception is the master key: OS keychain, env, or an opted-in `master.key`. The data dir also holds transient UI runtime files (`ui.lock`, `ui.json`, short-lived login pages), never a secret of the vault. A sync mailbox (`docs/sync-plan.md`) is an external destination the user chose, not state.
 3. **Agent-first output.** Tool commands print JSON on stdout. Errors print `{"error":{"code","message"}}` on stderr with a stable exit code. Never prompt unless stdin is a TTY.
 4. **Tokens never leave the vault in plaintext.** Not in stdout, stderr, logs, errors, `--debug`, files written by `-o`, or test snapshots, and not as a provider's echo of a token it was sent (the `addition call` echo guard). There is no command that prints a token; agents reach APIs through `addition call`. The one way out is sealed: `addition vault export` writes credentials only inside a passphrase-sealed bundle (invariant 15), and only for a person at a terminal.
 5. **Provider config is data (YAML), provider quirks are code (adapters).** Keep `if provider == "slack"` out of the core engine.
@@ -46,6 +46,8 @@ addition/
 ├── cmd/addition/           # main package; thin
 ├── npm/cli/                # @addition/cli: dependency-free Node shim that fetches the released binary
 ├── internal/               # all implementation packages (cli, catalog, vault, oauth, proxy, …)
+│   └── uiserver/           # `addition ui`: loopback server, sessions, /api/v1, embedded build of ui/
+├── ui/                     # the web UI (React + Vite + TypeScript, pinned lockfile); build lands in internal/uiserver/dist/app
 └── shared/                 # language-agnostic data, embedded into the binary
     ├── providers/          # provider config YAML
     ├── toolkits/           # tool definitions YAML (curated)
@@ -145,6 +147,8 @@ go vet ./...
 "$(go env GOROOT)/bin/gofmt" -l .   # must print nothing
 go run ./cmd/addition version
 go build -o addition ./cmd/addition
+go generate ./internal/uiserver   # build ui/ into the binary (npm ci + vite build); without it `addition ui` serves a stub page
+cd ui && npm ci --ignore-scripts && npm test && npm run build
 ```
 
 ---
@@ -155,7 +159,10 @@ go build -o addition ./cmd/addition
 - [ ] Encryption roundtrip tested for code touching the vault.
 - [ ] OAuth `state` validated and deleted after use (for code touching OAuth).
 - [ ] Audit row written for each sensitive event the PR touches.
-- [ ] No new network destination other than the provider APIs the user connected and the sync mailbox or broker the user configured.
+- [ ] No new network destination other than the provider APIs the user connected, the sync mailbox or broker the user configured, the loopback (or recorded `--host`) probe of a running `addition ui` instance, and the HTTPS proxy name the user gave `addition ui` (`--https-proxy` with `--allow-host`).
+- [ ] UI server (`internal/uiserver`): listens on loopback unless `--host` with `--allow-host`; every request checks `Host` against the allow-list; state-changing requests check `Origin`; no CORS headers.
+- [ ] UI sessions: single-use, short-lived login codes from the launcher's secret; a per-launch `HttpOnly`, `SameSite=Strict` cookie (`Secure` over TLS); an idle timeout that background refreshes do not renew; the login link goes only to the terminal, and the browser launcher gets a 0600 page file, never the code.
+- [ ] No `/api/v1` route or SSE event returns a token or client secret (no-leak test); the server's service writes no local file.
 
 ---
 

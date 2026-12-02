@@ -60,6 +60,7 @@ func executeContext(ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func newRoot(d deps) *cobra.Command {
+	s := d.service()
 	root := &cobra.Command{
 		Use:           "addition",
 		Short:         "Give coding agents authenticated access to your accounts",
@@ -67,6 +68,9 @@ func newRoot(d deps) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if agent, _ := d.lookupEnv("ADDITION_AGENT"); agent == "" && s.RequireHuman("addition") == nil {
+				return runUI(cmd.Context(), s, d, uiOptions{host: "127.0.0.1"})
+			}
 			return cmd.Help()
 		},
 		PersistentPreRunE: rejectHiddenCompletion,
@@ -74,12 +78,11 @@ func newRoot(d deps) *cobra.Command {
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetFlagErrorFunc(safeFlagError)
 	root.SetHelpCommand(newHelpCmd(root))
-	s := d.service()
 	root.AddCommand(
 		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
 		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
 	)
-	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s))
+	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s), newUICmd(s, d))
 	return root
 }
 

@@ -137,3 +137,14 @@ func userHome(env Env) (string, error) {
 	}
 	return home, nil
 }
+
+// PrepareHome creates the data dir if needed and runs the checks the vault makes on it (private to this user,
+// inside the profile on Windows), returning its resolved path, for files that live beside the vault.
+func PrepareHome(env Env) (string, error) {
+	home, err := openHome(env.withDefaults(), true)
+	if err != nil {
+		return "", err
+	}
+	defer home.Close()
+	return home.path, nil
+}

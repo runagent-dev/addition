@@ -49,3 +49,12 @@ func vaultError(err error) *Error {
 	}
 	return &Error{Code: "vault", Message: err.Error(), Exit: ExitInternal}
 }
+
+// PrepareDataDir creates the data dir if needed and checks it as the vault does, returning its path.
+func (s *Service) PrepareDataDir() (string, error) {
+	home, err := vault.PrepareHome(s.d.Env)
+	if err != nil {
+		return "", vaultError(err)
+	}
+	return home, nil
+}

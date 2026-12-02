@@ -229,6 +229,7 @@ func readIdentity(ctx context.Context, resp *proxy.Response, identity *catalog.A
 // storeTokenAccount creates the account, or rebinds the alias to the same subject, and replaces
 // its credential with the token, in one transaction with the connect audit row.
 func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias, token string, who oauth.Identity) (ConnectResult, error) {
+	who.Display = scrub(who.Display, secretForms([]string{token}))
 	result := ConnectResult{Provider: provider.ID, Alias: alias, Identity: who.Display, Scopes: []string{}, Method: catalog.MethodAPIKey}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		acct, created, err := bindTokenAccount(ctx, tx, provider, alias, who)

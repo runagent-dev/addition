@@ -38,6 +38,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `network`, `credential-echo` | 5 | Retry later |
 | `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
 | `log-unavailable` | 1 | Nothing was sent; retry |
+| `ui-unavailable` | 1 | `addition ui` could not start or reach its server (port in use, another one starting); the user retries it |
 | `vault-busy` | 1 | Another process holds the vault. A request may already have gone out (a renewal after a 401 can hit this): ask the user to check `addition log` before retrying a write |
 | `log-tampered` | 1 | The call log was changed outside addition: tell the user |
 | `not-initialized` | 2 | `addition init` |

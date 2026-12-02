@@ -29,6 +29,10 @@ jobs:
             go test -race ./...
             CGO_ENABLED=0 go build ./cmd/addition
           '
+      # One pinned Node for the shim's tests and the web app; it satisfies ui/package.json's engines.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.22.2
       # The runner's own Node: the shim has no dependencies and is tested with node:test.
       - name: npm shim
         shell: bash
@@ -36,7 +40,17 @@ jobs:
         run: |
           node --test
           npm pack --dry-run
+      # The web app that `addition ui` embeds: its tests and its production build, from the pinned lockfile.
+      - name: ui
+        shell: bash
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+          grep -q 'name="addition-ui" content="spa"' ../internal/uiserver/dist/app/index.html
       # A broken release config, installer or non-reproducible build must fail here, not on the first tag.
+      # The snapshot embeds the web app the ui step just built, as a release does.
       - name: release config and installer
         shell: bash
         run: |
@@ -48,6 +62,7 @@ jobs:
             goreleaser release --snapshot --clean --skip=publish
             mkdir /smoke && tar -xzf dist/addition_linux_amd64.tar.gz -C /smoke
             /smoke/addition version | grep -q "\"commit\":\"[0-9a-f]\{40\}\""
+            grep -q "name=\"addition-ui\" content=\"spa\"" /smoke/addition || { echo "the release binary lacks the web app"; exit 1; }
             sha256sum dist/*.tar.gz dist/*.zip dist/checksums.txt > /tmp/first.sums
             goreleaser release --snapshot --clean --skip=publish
             sha256sum dist/*.tar.gz dist/*.zip dist/checksums.txt | diff /tmp/first.sums - ||
