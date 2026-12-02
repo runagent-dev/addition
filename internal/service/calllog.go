@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -67,24 +68,32 @@ type RecordedBody struct {
 
 // callLog records one `addition call`: started before anything is sent, then one closing event.
 type callLog struct {
-	s       *Service
-	store   *vault.Store
-	notices io.Writer
-	row     vault.CallRecord
-	caller  Caller
-	req     callRequest
-	startAt time.Time
+	s        *Service
+	store    *vault.Store
+	notices  io.Writer
+	row      vault.CallRecord
+	provider *catalog.Provider
+	caller   Caller
+	req      callRequest
+	startAt  time.Time
+	// sent are the access tokens handed to the request; grant marks a target that is an OAuth endpoint.
+	sent  []string
+	grant bool
 }
 
+// newCallLog starts the record of a call; provider and acct may be unknown (nil, zero) for a refusal.
 func (s *Service) newCallLog(a *accountSession, provider *catalog.Provider, acct vault.Account, req callRequest, notices io.Writer) *callLog {
 	caller := Caller{}
 	if s.d.Caller != nil {
 		caller = s.d.Caller()
 	}
-	return &callLog{s: s, store: a.store, notices: notices, caller: caller, req: req, row: vault.CallRecord{
-		CallID: newCallID(), AccountID: acct.ID, Provider: provider.ID, Method: req.method,
-		ClaimedAgent: claimedAgent(caller.ClaimedAgent),
+	l := &callLog{s: s, store: a.store, notices: notices, caller: caller, req: req, provider: provider, row: vault.CallRecord{
+		CallID: newCallID(), AccountID: acct.ID, Method: req.method, ClaimedAgent: claimedAgent(caller.ClaimedAgent),
 	}}
+	if provider != nil {
+		l.row.Provider = provider.ID
+	}
+	return l
 }
 
 func newCallID() string {
@@ -109,31 +118,87 @@ func claimedAgent(name string) string {
 
 func (l *callLog) aimAt(c *catalog.Catalog, target *url.URL) {
 	l.row.Host = target.Host
-	l.row.OperationID = operationFor(c, l.row.Provider, l.row.Method, target.Path)
+	if l.provider == nil {
+		return
+	}
+	l.row.OperationID = operationFor(c, l.provider.ID, l.row.Method, target.Path)
+	l.grant = isGrantEndpoint(l.provider, target)
+}
+
+// isGrantEndpoint reports a target that is one of the provider's own OAuth endpoints, by host and path.
+func isGrantEndpoint(p *catalog.Provider, target *url.URL) bool {
+	if p.OAuth2 == nil {
+		return false
+	}
+	for _, endpoint := range []string{p.OAuth2.TokenURL, p.OAuth2.RevokeURL, p.OAuth2.AuthorizeURL} {
+		u, err := url.Parse(endpoint)
+		if err == nil && endpoint != "" && strings.EqualFold(u.Host, target.Host) && strings.TrimSuffix(u.Path, "/") == strings.TrimSuffix(target.Path, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+// secrets are every credential the vault holds for the call's account, read now so a refreshed or
+// rotated token is included, and the tokens the request carried.
+func (l *callLog) secrets(ctx context.Context) []string {
+	out := slices.Clone(l.sent)
+	if l.row.AccountID != 0 {
+		if cred, err := l.store.GetCredential(ctx, l.row.AccountID); err == nil {
+			out = append(out, cred.AccessToken, cred.RefreshToken)
+		}
+	}
+	if l.provider != nil && l.provider.IdentityRoot != "" {
+		if client, err := l.store.GetOAuthClient(ctx, l.provider.IdentityRoot); err == nil {
+			out = append(out, client.ClientSecret)
+		}
+	}
+	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
 }
 
 // request is what the caller asked to send, before addition attaches a token.
-func (l *callLog) request(target *url.URL, rawPath string, tokens []string) CallDetails {
+func (l *callLog) request(target *url.URL, rawPath string, secrets []string) CallDetails {
 	d := CallDetails{Cwd: l.caller.Cwd, ParentProcess: l.caller.ParentProcess, ParentPID: l.caller.ParentPID,
-		RequestHeaders: scrubHeader(l.req.header, tokens), RequestBody: recordBytes(l.req.body, tokens)}
+		RequestHeaders: scrubHeader(l.req.header, secrets)}
 	if target != nil {
-		d.Path, d.Query = scrub(target.EscapedPath(), tokens), scrub(target.RawQuery, tokens)
+		d.Path = scrub(target.EscapedPath(), secrets)
+		if !l.grant {
+			d.Query = scrub(target.RawQuery, secrets)
+		}
 	} else {
-		d.Path = rawPath
+		d.Path = scrub(withoutUserinfo(rawPath), secrets)
+	}
+	if !l.grant {
+		d.RequestBody = recordBytes(l.req.body, secrets)
 	}
 	l.row.RequestBytes = int64(len(l.req.body))
 	l.row.RequestTruncated = d.RequestBody != nil && d.RequestBody.Truncated
 	return d
 }
 
+var userinfo = regexp.MustCompile(`//[^/?#]*@`)
+
+func withoutUserinfo(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		u.User = nil
+		return u.String()
+	}
+	return userinfo.ReplaceAllString(raw, "//")
+}
+
 // refuse records a call addition would not send.
-func (l *callLog) refuse(ctx context.Context, target *url.URL, rawPath string, failure *Error) {
-	if target == nil {
-		if parsed, err := url.Parse(rawPath); err == nil {
-			l.row.Host = parsed.Host
+func (l *callLog) refuse(ctx context.Context, c *catalog.Catalog, target *url.URL, rawPath string, failure *Error) {
+	if target == nil && l.provider != nil {
+		if resolved, err := proxy.ResolveURL(l.provider.API, rawPath, nil); err == nil {
+			target = resolved
 		}
 	}
-	d := l.request(target, rawPath, nil)
+	if target != nil {
+		l.aimAt(c, target)
+	} else if parsed, err := url.Parse(withoutUserinfo(rawPath)); err == nil {
+		l.row.Host = parsed.Host
+	}
+	d := l.request(target, rawPath, l.secrets(ctx))
 	d.Reason, d.Error = failure.Code, failure.Message
 	l.settle(ctx, vault.CallRefused, d)
 }
@@ -143,7 +208,8 @@ func (l *callLog) start(ctx context.Context, target *url.URL, token string) erro
 	if l.s.d.BeforeCallLog != nil {
 		l.s.d.BeforeCallLog()
 	}
-	details, err := json.Marshal(l.request(target, "", []string{token}))
+	l.sent = append(l.sent, token)
+	details, err := json.Marshal(l.request(target, "", l.secrets(ctx)))
 	if err != nil {
 		return logUnavailable()
 	}
@@ -166,18 +232,28 @@ func logUnavailable() *Error {
 		Message: "the call could not be recorded in the call log, so it was not sent; `addition doctor` checks the vault"}
 }
 
-// fail records a call that got no response, or whose response could not be used.
-func (l *callLog) fail(ctx context.Context, failure *Error) {
+// fail records a call that got no usable response; status is the last one the API answered with, 0 if none.
+func (l *callLog) fail(ctx context.Context, failure *Error, status int) {
+	l.row.Status = status
 	l.settle(ctx, vault.CallFailed, CallDetails{Reason: failure.Code, Error: failure.Message})
 }
 
-// finish records the response: its status, headers and what addition read of its body.
-func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCapture) {
+// finish records the response: its status, headers and what addition read of its body, and why delivering
+// it failed, if it did.
+func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCapture, failure *Error) {
+	l.sent = append(l.sent, resp.Tokens...)
+	secrets := l.secrets(ctx)
 	l.row.Status = resp.Status
 	l.row.ResponseBytes = body.read
-	recorded := body.recorded(resp.Tokens)
-	l.row.ResponseTruncated = recorded != nil && recorded.Truncated
-	l.settle(ctx, vault.CallFinished, CallDetails{ResponseHeaders: scrubHeader(resp.Header, resp.Tokens), ResponseBody: recorded})
+	d := CallDetails{ResponseHeaders: scrubHeader(resp.Header, secrets)}
+	if !l.grant {
+		d.ResponseBody = body.recorded(secrets)
+	}
+	l.row.ResponseTruncated = d.ResponseBody != nil && d.ResponseBody.Truncated
+	if failure != nil {
+		d.Reason, d.Error = failure.Code, failure.Message
+	}
+	l.settle(ctx, vault.CallFinished, d)
 }
 
 // settle writes a closing event whatever ctx says, within AuditTimeout, then prunes past the retention.
@@ -210,50 +286,65 @@ func (l *callLog) settle(ctx context.Context, event string, d CallDetails) {
 	_, _ = l.store.PruneCalls(ctx)
 }
 
-func scrub(s string, tokens []string) string {
-	for _, token := range tokens {
-		if token != "" {
-			s = strings.ReplaceAll(s, token, redacted)
-		}
+func scrub(s string, secrets []string) string {
+	for _, secret := range secrets {
+		s = strings.ReplaceAll(s, secret, redacted)
 	}
 	return s
 }
 
-func scrubHeader(h http.Header, tokens []string) http.Header {
+// scrubName removes a secret from a header name, whatever case the name was given in.
+func scrubName(name string, secrets []string) string {
+	for _, secret := range secrets {
+		name = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(secret)).ReplaceAllLiteralString(name, redacted)
+	}
+	return name
+}
+
+// credentialHeaders carry credentials by definition; the log keeps their names only.
+var credentialHeaders = map[string]bool{
+	"Authorization": true, "Proxy-Authorization": true, "Cookie": true, "Set-Cookie": true,
+	"Proxy-Authenticate": true, "Www-Authenticate": true,
+}
+
+func scrubHeader(h http.Header, secrets []string) http.Header {
 	if len(h) == 0 {
 		return nil
 	}
 	out := make(http.Header, len(h))
 	for name, values := range h {
+		key := scrubName(name, secrets)
 		for _, v := range values {
-			out[name] = append(out[name], scrub(v, tokens))
+			if credentialHeaders[http.CanonicalHeaderKey(name)] {
+				v = redacted
+			}
+			out[key] = append(out[key], scrub(v, secrets))
 		}
 	}
 	return out
 }
 
 // recordBytes logs a body held whole in memory.
-func recordBytes(data []byte, tokens []string) *RecordedBody {
+func recordBytes(data []byte, secrets []string) *RecordedBody {
 	if len(data) == 0 {
 		return nil
 	}
 	sum := sha256.Sum256(data)
-	return textOrDigest(data, int64(len(data)), true, hex.EncodeToString(sum[:]), tokens)
+	return textOrDigest(data, int64(len(data)), true, hex.EncodeToString(sum[:]), secrets)
 }
 
-// textOrDigest keeps data as scrubbed text up to MaxLoggedBody, or only its size and digest when it is not text.
-func textOrDigest(data []byte, size int64, complete bool, digest string, tokens []string) *RecordedBody {
-	for _, token := range tokens {
-		if token != "" {
-			data = bytes.ReplaceAll(data, []byte(token), []byte(redacted))
-		}
+// textOrDigest keeps data as scrubbed text up to MaxLoggedBody beside the body's size and digest, or only
+// those when it is not text. complete is false when data is less than the whole body.
+func textOrDigest(data []byte, size int64, complete bool, digest string, secrets []string) *RecordedBody {
+	for _, secret := range secrets {
+		data = bytes.ReplaceAll(data, []byte(secret), []byte(redacted))
 	}
 	truncated := !complete || len(data) > MaxLoggedBody
 	data = trimPartialRune(data[:min(len(data), MaxLoggedBody)], truncated)
 	if !utf8.Valid(data) {
-		return &RecordedBody{Bytes: size, SHA256: digest, Binary: true}
+		return &RecordedBody{Bytes: size, SHA256: digest, Binary: true, Truncated: truncated}
 	}
-	return &RecordedBody{Text: string(data), Bytes: size, Truncated: truncated}
+	return &RecordedBody{Text: string(data), Bytes: size, SHA256: digest, Truncated: truncated}
 }
 
 // trimPartialRune drops a rune the cap cut in half, so a truncated text body stays valid UTF-8.
@@ -264,14 +355,15 @@ func trimPartialRune(data []byte, truncated bool) []byte {
 	return data
 }
 
-// bodyCapture passes a response body through while keeping what the call log needs of it:
-// the first bytes, or, for a body written to a file, a running sha256.
+// bodyCapture passes a response body through while hashing all of it and keeping its first bytes;
+// for a body written to a file it keeps none.
 type bodyCapture struct {
 	src    io.ReadCloser
 	keep   int
 	kept   []byte
 	read   int64
 	eof    bool
+	toFile bool
 	digest hash.Hash
 }
 
@@ -280,19 +372,14 @@ func captureBody(resp *proxy.Response, toFile bool) *bodyCapture {
 	for _, token := range resp.Tokens {
 		longest = max(longest, len(token))
 	}
-	c := &bodyCapture{src: resp.Body, keep: MaxLoggedBody + longest}
-	if toFile {
-		c.digest = sha256.New()
-	}
-	return c
+	return &bodyCapture{src: resp.Body, keep: MaxLoggedBody + longest, toFile: toFile, digest: sha256.New()}
 }
 
 func (c *bodyCapture) Read(p []byte) (int, error) {
 	n, err := c.src.Read(p)
 	c.read += int64(n)
-	if c.digest != nil {
-		c.digest.Write(p[:n])
-	} else if room := c.keep - len(c.kept); room > 0 {
+	c.digest.Write(p[:n])
+	if room := c.keep - len(c.kept); !c.toFile && room > 0 {
 		c.kept = append(c.kept, p[:min(n, room)]...)
 	}
 	if errors.Is(err, io.EOF) {
@@ -303,20 +390,19 @@ func (c *bodyCapture) Read(p []byte) (int, error) {
 
 func (c *bodyCapture) Close() error { return c.src.Close() }
 
-func (c *bodyCapture) recorded(tokens []string) *RecordedBody {
+func (c *bodyCapture) recorded(secrets []string) *RecordedBody {
+	if c.read == 0 && c.eof {
+		return nil
+	}
+	digest := hex.EncodeToString(c.digest.Sum(nil))
+	if c.toFile {
+		return &RecordedBody{Bytes: c.read, SHA256: digest, ToFile: true, Truncated: !c.eof}
+	}
 	if c.read == 0 {
 		return nil
 	}
-	if c.digest != nil {
-		return &RecordedBody{Bytes: c.read, SHA256: hex.EncodeToString(c.digest.Sum(nil)), ToFile: true}
-	}
 	complete := c.eof && int64(len(c.kept)) == c.read
-	digest := ""
-	if complete {
-		sum := sha256.Sum256(c.kept)
-		digest = hex.EncodeToString(sum[:])
-	}
-	return textOrDigest(c.kept, c.read, complete, digest, tokens)
+	return textOrDigest(c.kept, c.read, complete, digest, secrets)
 }
 
 var pathParam = regexp.MustCompile(`\{[^}]*\}`)

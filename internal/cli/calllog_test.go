@@ -96,6 +96,7 @@ type loggedCall struct {
 	Host          string `json:"host"`
 	Path          string `json:"path"`
 	Status        int    `json:"status"`
+	Reason        string `json:"reason"`
 	ResponseBytes int64  `json:"response_bytes"`
 	ClaimedAgent  string `json:"claimed_agent"`
 }

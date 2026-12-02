@@ -1,11 +1,13 @@
 package service
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -106,6 +108,10 @@ func (s *Service) openCallLog(ctx context.Context) (*callLogSession, error) {
 		_ = st.Close()
 		return nil, vaultError(err)
 	}
+	return s.callLogSession(ctx, st)
+}
+
+func (s *Service) callLogSession(ctx context.Context, st *vault.Store) (*callLogSession, error) {
 	accts, err := st.ListAccounts(ctx, "")
 	if err != nil {
 		_ = st.Close()
@@ -308,13 +314,14 @@ type LogVerification struct {
 	Rows int  `json:"rows"`
 }
 
+// VerifyCallLog walks the hash chain; it never prunes or writes anything.
 func (s *Service) VerifyCallLog(ctx context.Context) (LogVerification, error) {
-	l, err := s.openCallLog(ctx)
+	st, err := s.openVault(ctx)
 	if err != nil {
 		return LogVerification{}, err
 	}
-	defer l.store.Close()
-	rows, err := l.store.VerifyCallLog(ctx)
+	defer st.Close()
+	rows, err := st.VerifyCallLog(ctx)
 	if errors.Is(err, vault.ErrCallLogTampered) {
 		return LogVerification{}, &Error{Code: "log-tampered", Exit: ExitInternal, Message: err.Error()}
 	}
@@ -353,10 +360,7 @@ func (s *Service) SetCallLogRetention(ctx context.Context, days int) (LogRetenti
 		return LogRetention{}, err
 	}
 	defer st.Close()
-	if err := st.SetCallLogRetention(ctx, days); err != nil {
-		return LogRetention{}, vaultError(err)
-	}
-	removed, err := st.PruneCalls(ctx)
+	removed, err := st.SetCallLogRetention(ctx, days)
 	if err != nil {
 		return LogRetention{}, vaultError(err)
 	}
@@ -407,23 +411,30 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 	if err := outsideDataDir(s.d.Env, o.Output); err != nil {
 		return LogExport{}, err
 	}
+	if !o.Force {
+		if _, err := os.Lstat(o.Output); err == nil {
+			return LogExport{}, &Error{Code: "file-exists", Exit: ExitUsage, Message: o.Output + " exists; pass --force to replace it"}
+		}
+	}
 	l, err := s.openCallLog(ctx)
 	if err != nil {
 		return LogExport{}, err
 	}
 	defer l.store.Close()
-	var out bytes.Buffer
 	events := 0
-	var encodeErr error
-	err = l.store.CallEvents(ctx, vault.CallQuery{Ascending: true, WithDetails: true}, func(r vault.CallRecord) bool {
-		events++
-		encodeErr = writeJSON(&out, LoggedEventDetail{LoggedEvent: l.event(r), Details: r.Details})
-		return encodeErr == nil
+	err = streamPrivateFile(o.Output, o.Force, func(w io.Writer) error {
+		var encodeErr error
+		err := l.store.CallEvents(ctx, vault.CallQuery{Ascending: true, WithDetails: true}, func(r vault.CallRecord) bool {
+			events++
+			encodeErr = writeJSON(w, LoggedEventDetail{LoggedEvent: l.event(r), Details: r.Details})
+			return encodeErr == nil
+		})
+		if err != nil {
+			return vaultError(err)
+		}
+		return encodeErr
 	})
-	if err = errors.Join(err, encodeErr); err != nil {
-		return LogExport{}, vaultError(err)
-	}
-	if err := writePrivateFile(o.Output, o.Force, out.Bytes()); err != nil {
+	if err != nil {
 		return LogExport{}, err
 	}
 	file := o.Output
@@ -432,6 +443,53 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 	}
 	return LogExport{File: file, Events: events, Plaintext: true, Notice: fmt.Sprintf(
 		"%s holds the request and response of every call in plaintext, but never a token; keep it private", file)}, nil
+}
+
+// streamPrivateFile has write fill a 0600 temp file beside path, then publishes it: without force by a hard
+// link that never replaces a file, with force by a rename over it. Nothing is left behind on failure.
+func streamPrivateFile(path string, force bool, write func(io.Writer) error) error {
+	fail := func(err error) error {
+		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "writing " + path + ": " + err.Error()}
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".addition-*")
+	if err != nil {
+		return fail(err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fail(err)
+	}
+	buffered := bufio.NewWriter(tmp)
+	err = write(buffered)
+	if err == nil {
+		err = buffered.Flush()
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		if typed, ok := errors.AsType[*Error](err); ok {
+			return typed
+		}
+		return fail(err)
+	}
+	if force {
+		if err := os.Rename(tmp.Name(), path); err != nil {
+			return fail(err)
+		}
+		return nil
+	}
+	if err := os.Link(tmp.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return &Error{Code: "file-exists", Exit: ExitUsage, Message: path + " exists; pass --force to replace it"}
+		}
+		return fail(err)
+	}
+	return nil
 }
 
 // ParseLogTime reads a --since, --until or --before value: RFC 3339, or a date meaning its midnight UTC.

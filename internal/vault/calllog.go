@@ -80,7 +80,7 @@ func (s *Store) AppendCall(ctx context.Context, r CallRecord) (int64, error) {
 
 type storedCall struct {
 	CallRecord
-	sealed, prevHash, rowHash string
+	createdAt, sealed, prevHash, rowHash string
 }
 
 func (o ops) appendCall(ctx context.Context, r CallRecord) (int64, error) {
@@ -88,10 +88,9 @@ func (o ops) appendCall(ctx context.Context, r CallRecord) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	row := storedCall{CallRecord: r, prevHash: prev}
-	row.CreatedAt = o.now()
+	row := storedCall{CallRecord: r, prevHash: prev, createdAt: formatSortable(o.now())}
 	res, err := o.q.ExecContext(ctx, `INSERT INTO call_log (call_id, event, created_at) VALUES (?, ?, ?)`,
-		r.CallID, r.Event, formatSortable(row.CreatedAt))
+		r.CallID, r.Event, row.createdAt)
 	if err != nil {
 		return 0, err
 	}
@@ -114,7 +113,13 @@ func (o ops) appendCall(ctx context.Context, r CallRecord) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return row.ID, setMeta(ctx, o.q, metaCallLogHead, strconv.FormatInt(row.ID, 10)+":"+row.rowHash)
+	return row.ID, setMeta(ctx, o.q, metaCallLogHead, o.callLogHeadValue(row.ID, row.rowHash))
+}
+
+// callLogHeadValue names the newest row and authenticates that naming, so the head cannot be moved back without the key.
+func (o ops) callLogHeadValue(id int64, rowHash string) string {
+	ref := strconv.FormatInt(id, 10) + ":" + rowHash
+	return ref + ":" + o.chainMAC("head", ref)
 }
 
 // callLogHead is the row_hash of the newest row ever appended, "" for an empty log.
@@ -123,20 +128,27 @@ func (o ops) callLogHead(ctx context.Context) (string, error) {
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
-	_, hash, _ := strings.Cut(head, ":")
-	return hash, err
+	parts := strings.Split(head, ":")
+	if len(parts) != 3 {
+		return "", err
+	}
+	return parts[1], err
 }
 
 // callRowHash is an HMAC keyed from the master key, so only a holder of the key can forge a row.
 func (o ops) callRowHash(r storedCall) string {
-	mac := hmac.New(sha256.New, o.callChainKey())
-	for _, part := range []string{
+	return o.chainMAC(
 		r.prevHash, strconv.FormatInt(r.ID, 10), r.CallID, r.Event, strconv.FormatInt(r.AccountID, 10), r.Provider,
 		r.OperationID, r.Method, r.Host, strconv.Itoa(r.Status), strconv.FormatInt(r.DurationMS, 10),
 		strconv.FormatInt(r.RequestBytes, 10), strconv.FormatInt(r.ResponseBytes, 10),
 		strconv.FormatBool(r.RequestTruncated), strconv.FormatBool(r.ResponseTruncated), r.ClaimedAgent,
-		formatSortable(r.CreatedAt), r.PurgedThrough, strconv.FormatInt(r.PurgedRows, 10), r.sealed,
-	} {
+		r.createdAt, r.PurgedThrough, strconv.FormatInt(r.PurgedRows, 10), r.sealed)
+}
+
+// chainMAC is an HMAC over length-prefixed parts, keyed by the chain key.
+func (o ops) chainMAC(parts ...string) string {
+	mac := hmac.New(sha256.New, o.callChainKey())
+	for _, part := range parts {
 		mac.Write(binary.AppendUvarint(nil, uint64(len(part))))
 		mac.Write([]byte(part))
 	}
@@ -238,14 +250,13 @@ func (q CallQuery) filter() (string, []any) {
 
 func scanCall(row scanner) (storedCall, error) {
 	var r storedCall
-	var created string
 	err := row.Scan(&r.ID, &r.CallID, &r.Event, &r.AccountID, &r.Provider, &r.OperationID, &r.Method, &r.Host, &r.Status,
 		&r.DurationMS, &r.RequestBytes, &r.ResponseBytes, &r.RequestTruncated, &r.ResponseTruncated, &r.ClaimedAgent,
-		&created, &r.PurgedThrough, &r.PurgedRows, &r.sealed, &r.prevHash, &r.rowHash)
+		&r.createdAt, &r.PurgedThrough, &r.PurgedRows, &r.sealed, &r.prevHash, &r.rowHash)
 	if err != nil {
 		return r, err
 	}
-	if r.CreatedAt, err = parseTime(created); err != nil {
+	if r.CreatedAt, err = parseTime(r.createdAt); err != nil {
 		return r, fmt.Errorf("%w: call log row %d has a bad time", ErrCorrupt, r.ID)
 	}
 	return r, nil
@@ -283,10 +294,11 @@ func (s *Store) VerifyCallLog(ctx context.Context) (int, error) {
 		if err != nil {
 			return count, err
 		}
-		if r.prevHash != prev || o.callRowHash(r) != r.rowHash {
+		canonical := formatSortable(r.CreatedAt) == r.createdAt
+		if !canonical || r.prevHash != prev || o.callRowHash(r) != r.rowHash {
 			return count, fmt.Errorf("%w (row %d)", ErrCallLogTampered, r.ID)
 		}
-		prev, last = r.rowHash, strconv.FormatInt(r.ID, 10)+":"+r.rowHash
+		prev, last = r.rowHash, o.callLogHeadValue(r.ID, r.rowHash)
 		count++
 	}
 	if err := rows.Err(); err != nil {
@@ -325,13 +337,21 @@ func callLogRetention(ctx context.Context, q querier) (int, error) {
 	return days, nil
 }
 
-func (s *Store) SetCallLogRetention(ctx context.Context, days int) error {
+// SetCallLogRetention keeps calls for days and, in the same transaction, purges the ones already older.
+func (s *Store) SetCallLogRetention(ctx context.Context, days int) (int64, error) {
 	if days < 1 || days > MaxCallLogRetentionDays {
-		return ErrInvalidRetention
+		return 0, ErrInvalidRetention
 	}
-	return s.WithImmediateTx(ctx, func(tx *Tx) error {
-		return setMeta(ctx, tx.q, metaCallLogRetention, strconv.Itoa(days))
+	var removed int64
+	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
+		if err := setMeta(ctx, tx.q, metaCallLogRetention, strconv.Itoa(days)); err != nil {
+			return err
+		}
+		var err error
+		removed, err = tx.purgeCalls(ctx, tx.now().AddDate(0, 0, -days))
+		return err
 	})
+	return removed, err
 }
 
 // PurgeCalls removes every row up to the newest one written before the cut-off, and records that in a purged row.
@@ -359,18 +379,37 @@ func (s *Store) PruneCalls(ctx context.Context) (int64, error) {
 	return removed, err
 }
 
+// purgeCalls removes the oldest rows up to the first one written at or after the cut-off, so a clock that
+// went backwards never removes a newer row, and shrinks that prefix so no call loses only some of its events.
 func (o ops) purgeCalls(ctx context.Context, before time.Time) (int64, error) {
-	var lastID int64
+	var end sql.NullInt64
+	err := o.q.QueryRowContext(ctx, `SELECT coalesce((SELECT min(id) FROM call_log WHERE created_at >= ?) - 1, (SELECT max(id) FROM call_log))`,
+		formatSortable(before)).Scan(&end)
+	if err != nil || !end.Valid {
+		return 0, err
+	}
+	last := end.Int64
+	for {
+		var split sql.NullInt64
+		err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log WHERE call_id != '' AND id <= ?
+			AND call_id IN (SELECT call_id FROM call_log WHERE id > ?)`, last, last).Scan(&split)
+		if err != nil {
+			return 0, err
+		}
+		if !split.Valid {
+			break
+		}
+		last = split.Int64 - 1
+	}
 	var lastHash string
-	err := o.q.QueryRowContext(ctx, `SELECT id, row_hash FROM call_log WHERE id = (SELECT max(id) FROM call_log WHERE created_at < ?)`,
-		formatSortable(before)).Scan(&lastID, &lastHash)
+	err = o.q.QueryRowContext(ctx, `SELECT row_hash FROM call_log WHERE id <= ? ORDER BY id DESC LIMIT 1`, last).Scan(&lastHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	res, err := o.q.ExecContext(ctx, `DELETE FROM call_log WHERE id <= ?`, lastID)
+	res, err := o.q.ExecContext(ctx, `DELETE FROM call_log WHERE id <= ?`, last)
 	if err != nil {
 		return 0, err
 	}

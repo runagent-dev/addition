@@ -140,10 +140,10 @@ func TestRetentionDefaultsTo90DaysAndPrunesThroughAPurge(t *testing.T) {
 	if days, err := s.CallLogRetention(ctx); err != nil || days != vault.DefaultCallLogRetentionDays {
 		t.Fatalf("retention = %d, %v; want 90", days, err)
 	}
-	if err := s.SetCallLogRetention(ctx, 0); err == nil {
+	if _, err := s.SetCallLogRetention(ctx, 0); err == nil {
 		t.Error("a retention of 0 days was accepted")
 	}
-	if err := s.SetCallLogRetention(ctx, 30); err != nil {
+	if _, err := s.SetCallLogRetention(ctx, 30); err != nil {
 		t.Fatal(err)
 	}
 	appendCall(t, s, "old", vault.CallStarted, `{}`)
