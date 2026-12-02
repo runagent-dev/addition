@@ -91,6 +91,28 @@ func (e RevokeEvent) auditEntry() (auditEntry, error) {
 	return accountEntry("revoke", e.AccountID, nil)
 }
 
+// VaultExportEvent and VaultImportEvent record how many clients and accounts a bundle carried, nothing else.
+type VaultExportEvent struct{ Clients, Accounts int }
+
+func (e VaultExportEvent) auditEntry() (auditEntry, error) {
+	return countEntry("vault-export", e.Clients, e.Accounts)
+}
+
+type VaultImportEvent struct{ Clients, Accounts int }
+
+func (e VaultImportEvent) auditEntry() (auditEntry, error) {
+	return countEntry("vault-import", e.Clients, e.Accounts)
+}
+
+func countEntry(event string, clients, accounts int) (auditEntry, error) {
+	if clients < 0 || accounts < 0 {
+		return auditEntry{}, fmt.Errorf("%w: negative count", ErrInvalidAuditEvent)
+	}
+	return auditEntry{event: event, details: map[string]string{
+		"clients": strconv.Itoa(clients), "accounts": strconv.Itoa(accounts),
+	}}, nil
+}
+
 func accountEntry(event string, accountID int64, details map[string]string) (auditEntry, error) {
 	if accountID <= 0 {
 		return auditEntry{}, fmt.Errorf("%w: %s needs an account", ErrInvalidAuditEvent, event)

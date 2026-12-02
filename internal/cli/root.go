@@ -78,7 +78,7 @@ func newRoot(d deps) *cobra.Command {
 		newVersionCmd(), newProvidersCmd(d), newToolsCmd(d), newInitCmd(d),
 		newClientCmd(d), newConnectCmd(d), newAccountsCmd(d), newAuthCmd(d), newCallCmd(d), newDoctorCmd(d),
 	)
-	root.AddCommand(newGuideCmd(d), newSearchCmd(d), newDescribeCmd(d))
+	root.AddCommand(newGuideCmd(d), newSearchCmd(d), newDescribeCmd(d), newVaultCmd(d))
 	return root
 }
 

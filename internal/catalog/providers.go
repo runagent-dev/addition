@@ -77,6 +77,7 @@ type OAuth2 struct {
 	RevokeURL            string                `yaml:"revoke_url"`
 	RevokeScope          string                `yaml:"revoke_scope"`
 	RefreshSupported     bool                  `yaml:"refresh_supported"`
+	RefreshTokenRotates  *bool                 `yaml:"refresh_token_rotates"`
 	PKCESupported        bool                  `yaml:"pkce_supported"`
 	PKCERequired         bool                  `yaml:"pkce_required"`
 	DefaultScopes        []string              `yaml:"default_scopes"`
@@ -92,6 +93,12 @@ type OAuth2 struct {
 // RevokesGrant reports whether revoking a token also invalidates every token the same user got through
 // the same OAuth client, as at Google, rather than only that token.
 func (o *OAuth2) RevokesGrant() bool { return o.RevokeScope == revokeScopeGrant }
+
+// RotatesRefreshTokens reports whether a refresh returns a new refresh token that invalidates the old one.
+// An unclassified provider counts as rotating, so its refresh token never leaves the device that holds it.
+func (o *OAuth2) RotatesRefreshTokens() bool {
+	return o.RefreshTokenRotates == nil || *o.RefreshTokenRotates
+}
 
 const (
 	revokeScopeToken = "token"

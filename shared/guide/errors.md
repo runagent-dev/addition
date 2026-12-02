@@ -6,7 +6,7 @@ A failure prints one JSON line on stderr and exits non-zero:
 
 Example: `{"error":{"code":"needs-reauth","message":"gmail:work must be reconnected; …"}}`.
 
-Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re)connect, 4 upstream 4xx, 5 upstream 5xx or network; "4 or 5" follows the HTTP status.
+Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re)connect, 4 upstream 4xx, 5 upstream 5xx or network, 6 policy denied; "4 or 5" follows the HTTP status.
 
 | Code | Exit | Fix |
 |---|---|---|
@@ -35,8 +35,12 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `token-exchange-rejected`, `identity-rejected`, `revoke-rejected`, `refresh-rejected` | 4 or 5 | Provider refused; check the OAuth client, reconnect |
 | `upstream-error`, `unsupported-encoding` | 4 or 5 | Read the body on stdout; a compressed response is withheld |
 | `network`, `credential-echo` | 5 | Retry later |
-| `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
+| `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
 | `vault-busy` | 1 | Retry |
 | `not-initialized` | 2 | `addition init` |
+| `human-only`, `no-terminal` | 6 | Only a person at a terminal may run this: give the user the command |
+| `wrong-passphrase`, `bad-bundle`, `weak-passphrase`, `passphrase-mismatch`, `no-passphrase` | 2 | `addition guide vault` |
+| `import-conflict` | 2 | `--skip-existing` or `--replace` (`addition guide vault`) |
+| `unknown-account` | 2 | No such account: `addition accounts list` |
 | `keychain-unavailable`, `no-master-key`, `wrong-master-key`, `invalid-master-key`, `key-file-unsupported` | 2 | Key problems: `addition guide troubleshooting` |
 | `insecure-key-file`, `insecure-home`, `relative-path`, `schema-too-new`, `invalid-account` | 2 | Fix permissions; absolute `ADDITION_HOME`; upgrade; `<app>:<alias>` |

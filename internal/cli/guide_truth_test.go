@@ -242,7 +242,7 @@ func emittedErrorCodes(t *testing.T) []string {
 }
 
 var (
-	errorsTableRow = regexp.MustCompile("(?m)^\\| ((?:`[a-z0-9-]+`(?:, )?)+) \\| [1-5]")
+	errorsTableRow = regexp.MustCompile("(?m)^\\| ((?:`[a-z0-9-]+`(?:, )?)+) \\| [1-6]")
 	backticked     = regexp.MustCompile("`([a-z0-9-]+)`")
 )
 

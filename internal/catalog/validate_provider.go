@@ -170,6 +170,9 @@ func validateOAuth2(o fieldChecker) {
 		o.oneOf("revoke_scope", revokeScopeToken, revokeScopeGrant)
 	}
 	o.boolean("refresh_supported")
+	if _, present := o.fields["refresh_token_rotates"]; present {
+		o.boolean("refresh_token_rotates")
+	}
 	o.boolean("pkce_supported")
 	o.boolean("pkce_required")
 	if o.fields["pkce_required"] == true && o.fields["pkce_supported"] == false {

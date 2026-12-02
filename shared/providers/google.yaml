@@ -8,6 +8,7 @@ oauth2:
   revoke_url: "https://oauth2.googleapis.com/revoke"
   revoke_scope: "grant"
   refresh_supported: true
+  refresh_token_rotates: false   # Google returns the same refresh token on refresh
   pkce_supported: true
   pkce_required: false
   default_scopes:

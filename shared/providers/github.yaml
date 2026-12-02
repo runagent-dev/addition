@@ -19,6 +19,7 @@ oauth2:
   token_url: "https://github.com/login/oauth/access_token"
   revoke_url: null
   refresh_supported: false
+  refresh_token_rotates: false   # no refresh at all
   pkce_supported: false
   pkce_required: false
   default_scopes:
