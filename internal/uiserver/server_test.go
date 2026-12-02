@@ -424,7 +424,11 @@ func TestTheAPIReportsAVaultProblemAsAnError(t *testing.T) {
 		t.Fatalf("accounts with the wrong key: status %d, want an error", resp.StatusCode)
 	}
 	wantAPIError(t, resp, resp.StatusCode, "wrong-master-key")
-	wantAPIError(t, b.get("/api/v1/doctor"), http.StatusServiceUnavailable, "redaction-unavailable")
+	doctor := b.get("/api/v1/doctor")
+	body := readBody(t, doctor)
+	if doctor.StatusCode != http.StatusOK || !strings.Contains(body, `"master-key"`) || strings.Contains(body, `"account:`) {
+		t.Errorf("doctor with the wrong key: status %d, body %s; want only the vault and key checks", doctor.StatusCode, body)
+	}
 }
 
 func TestEventsPushAChangeCommittedByAnotherProcess(t *testing.T) {

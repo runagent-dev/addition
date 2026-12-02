@@ -88,11 +88,28 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, b
 // doctor answers with the report even when it finds problems; that is what the page shows.
 func (s *Server) doctor(w http.ResponseWriter, r *http.Request) {
 	report, err := s.svc.Doctor(r.Context(), service.DoctorOptions{})
-	if report != nil {
-		s.respondRedacted(w, r, report, nil)
+	if report == nil {
+		respond(w, nil, err)
 		return
 	}
-	respond(w, nil, err)
+	if _, err := s.svc.Redactor(r.Context()); err != nil {
+		respond(w, ownChecksOnly(*report), nil)
+		return
+	}
+	s.respondRedacted(w, r, report, nil)
+}
+
+// ownChecksOnly keeps the vault and master-key checks, whose text is addition's own, for when the credentials
+// cannot be read to scrub the rest; that is exactly when the key diagnosis matters.
+func ownChecksOnly(report service.DoctorReport) service.DoctorReport {
+	var kept []service.DoctorCheck
+	for _, c := range report.Checks {
+		if c.ID == "vault" || c.ID == "master-key" {
+			kept = append(kept, c)
+		}
+	}
+	report.Checks = kept
+	return report
 }
 
 // respondRedacted answers with v after every string in it has passed the credential scrubber, so text a
