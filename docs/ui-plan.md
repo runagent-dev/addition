@@ -1,7 +1,7 @@
 # Addition UI — Direction & Build Plan
 
 > Status: **accepted 2026-11-25.** Extends `docs/cli-plan.md`; where the two differ on the UI, the call log or
-> `addition log`, this file wins. Remote access beyond what §7 lists is not decided yet.
+> `addition log`, this file wins. Multi-machine use is planned in `docs/sync-plan.md`.
 
 ---
 
@@ -17,8 +17,8 @@ every tool; everyone gets a page showing what their agents did.
   checksum (§9). With no arguments, at a terminal, `addition` opens the UI (from U2). `npm i -g @addition/cli` puts `addition` on `PATH` for agents.
 - **Everything agents did is visible to the user and hidden from the agents** (§5, §6).
 
-Still true, and unchanged: no hosted component, no telemetry, no account with us, tokens never leave the vault in
-plaintext.
+Still true, and unchanged: no hosted component is required and no account with us is needed (the optional hosted
+pieces are in `docs/sync-plan.md`), no telemetry, tokens never leave the vault in plaintext.
 
 ## 2. Decisions
 
@@ -171,9 +171,8 @@ The UI is for your own machine, reached by your own route. Addition runs no rela
   pty, so `addition ui` runs there.
 - **Phone:** the layout is responsive from the first page. Over HTTPS or `localhost` the UI installs as a PWA.
 
-Not planned in this phase: a public endpoint, a third-party tunnel, a relay, a native phone app, or syncing the vault
-between machines (Phase 4). A relay or any hosted component conflicts with `CLAUDE.md` §2 and §9 and would need an
-explicit decision to change them.
+Not planned in this phase: a public endpoint, a third-party tunnel, a relay or a native phone app. Using accounts
+from several machines is `docs/sync-plan.md` (export/import, encrypted sync, a broker, optional hosted pieces).
 
 ## 8. Pages
 
@@ -243,6 +242,6 @@ These land with the milestone that makes them true, not before:
 
 ## 13. Open questions
 
-- Remote access beyond §7 (the user has a different plan to share).
+- Remote access beyond §7: answered by `docs/sync-plan.md`.
 - Stricter log reading (vault passphrase), and OS-level separation guidance for agents.
 - Whether level 3 is built at all, decided after the browser UI is in use.
