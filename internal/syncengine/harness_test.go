@@ -200,7 +200,7 @@ func (n *node) init() syncrypto.RecoveryKey {
 	n.w.t.Helper()
 	rk, err := syncrypto.NewRecoveryKey(rand.Reader)
 	n.must(err)
-	_, err = n.eng.Init(context.Background(), n.w.folder, rk)
+	_, err = n.eng.Init(context.Background(), n.w.folder, rk, func(string) error { return nil })
 	n.must(err)
 	return rk
 }
@@ -219,8 +219,8 @@ func (w *world) pair(primary, joiner *node) {
 	if !ok || strings.Join(mine.Words, " ") != strings.Join(enrolled.Words, " ") || len(mine.Words) != 6 {
 		w.t.Fatalf("words differ: %v vs %v", mine.Words, enrolled.Words)
 	}
-	joiner.must(joiner.eng.Accept(ctx))
-	primary.must(primary.eng.Confirm(ctx, joiner.id()))
+	joiner.must(joiner.eng.Accept(ctx, mine.Enroll))
+	primary.must(primary.eng.Confirm(ctx, joiner.id(), enrolled.Enroll))
 	joiner.sync()
 	primary.sync()
 }
@@ -342,4 +342,22 @@ func (n *node) forgeOp(seq int64, prev string, st membership.State, gk syncrypto
 	blob, err := sealOp(rand.Reader, header, nil, data, gk, id.keys.Ed25519)
 	n.must(err)
 	return encode(blob)
+}
+
+// accept accepts, on a joining device, the enrollment the chain holds for it.
+func (n *node) accept() error {
+	p, _, err := n.eng.MyPairing(context.Background())
+	if err != nil {
+		return err
+	}
+	return n.eng.Accept(context.Background(), p.Enroll)
+}
+
+// confirm confirms, on the primary, the enrollment the chain holds for device.
+func (n *node) confirm(device string) error {
+	p, err := n.eng.PendingPairing(context.Background(), device)
+	if err != nil {
+		return err
+	}
+	return n.eng.Confirm(context.Background(), device, p.Enroll)
 }

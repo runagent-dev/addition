@@ -31,7 +31,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `bad-output`, `file-exists`, `target-is-symlink`, `binary-response` | 2 | Fix the `-o` target; `--force` replaces; binary needs `-o` |
 | `not-connected`, `needs-reauth`, `legacy-account`, `scopes-not-granted` | 3 | `addition connect <app> --as <alias>`, ticking every permission; for a token account the same with `--token-stdin` and a new token |
 | `invalid-token` | 3 | The app refused the token and nothing was stored: create a new one where the message says, then `connect` again |
-| `client-changed`, `refresh-owned-elsewhere` | 3 | Run the command in the message |
+| `client-changed`, `refresh-owned-elsewhere`, `no-refresh-token` | 3 | Run the command in the message |
 | `needs-action` | 3 | `addition doctor` found something for you to do; run its `next` command |
 | `access-denied`, `authorization-error` | 4 | Cancelled or refused; ask, then retry `connect` |
 | `token-exchange-rejected`, `identity-rejected`, `revoke-rejected`, `refresh-rejected` | 4 or 5 | Provider refused; check the OAuth client, reconnect |
@@ -45,7 +45,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `not-initialized` | 2 | `addition init` |
 | `sync-not-configured`, `sync-configured`, `no-mailbox`, `no-chain`, `invalid-invite`, `invalid-recovery-key`, `not-pending`, `not-accepted`, `unknown-device`, `unknown-record`, `already-home` | 2 | `addition sync status` |
 | `mailbox-timeout`, `sync` | 5, 1 | Retry `addition sync` |
-| `human-only`, `no-terminal`, `not-primary`, `membership-halted`, `not-a-member`, `wrong-recovery-key`, `words-mismatch` | 6 | Only a person at a terminal may run this: give the user the command |
+| `human-only`, `no-terminal`, `pairing-changed`, `not-primary`, `membership-halted`, `not-a-member`, `wrong-recovery-key`, `words-mismatch` | 6 | Only a person at a terminal may run this: give the user the command |
 | `wrong-passphrase`, `bad-bundle`, `weak-passphrase`, `passphrase-mismatch`, `no-passphrase`, `bundle-too-large` | 2 | `addition guide vault` |
 | `import-conflict` | 2 | `--skip-existing` or `--replace` (`addition guide vault`) |
 | `unknown-account`, `unknown-call` | 2 | No such account or logged call |

@@ -418,3 +418,32 @@ func TestAnEnvelopeThatDoesNotMatchItsCommitmentIsRefused(t *testing.T) {
 		t.Errorf("keys = %d, err = %v", len(keys), err)
 	}
 }
+
+func TestAnEpochWhoseRecoveryEnvelopeIsMalformedIsRefused(t *testing.T) {
+	a, b := newDevice(t, 1), newDevice(t, 2)
+	g := newGroup(t, a)
+	g.add(b)
+	st := g.head()
+	for name, spoil := range map[string]func(c *membership.Change){
+		"truncated recovery envelope": func(c *membership.Change) {
+			for i, env := range c.Keys.Envelopes {
+				if env.To == membership.RecoveryID {
+					c.Keys.Envelopes[i].Sealed = env.Sealed[:len(env.Sealed)-1]
+				}
+			}
+		},
+		"padded member envelope": func(c *membership.Change) { c.Keys.Envelopes[0].Sealed = append(c.Keys.Envelopes[0].Sealed, 0) },
+		"short previous key":     func(c *membership.Change) { c.Keys.Previous = c.Keys.Previous[:len(c.Keys.Previous)-4] },
+	} {
+		c, _, err := st.NewRemove(rand.Reader, membership.Position{Device: b.ID}, nil, g.keys[st.Epoch])
+		if err != nil {
+			t.Fatal(err)
+		}
+		spoil(&c)
+		c.Sign(a.ID, a.signer)
+		r := g.resolve("", append(append([]membership.Change{}, g.changes...), c)...)
+		if r.Head().Head == c.Hash() {
+			t.Errorf("%s: the epoch change was accepted", name)
+		}
+	}
+}

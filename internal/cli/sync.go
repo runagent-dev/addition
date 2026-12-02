@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"fmt"
-
 	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/service"
@@ -241,13 +239,14 @@ func newSyncHomeCmd(s *service.Service) *cobra.Command {
 	return cmd
 }
 
-// pushAfterWrite uploads what a writing command queued, and says so on stderr when it could not.
-func pushAfterWrite(cmd *cobra.Command, s *service.Service) {
+// syncNotice says on stderr, as one JSON line, when a command's changes stayed on this device or the mailbox
+// could not be reached; the command itself still succeeds.
+func syncNotice(cmd *cobra.Command, s *service.Service) {
 	if !annotated(cmd, syncWrites) {
 		return
 	}
-	if left := s.PushAfterWrite(cmd.Context()); left > 0 {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sync: %d changes exist only on this device until a push succeeds; run `addition sync`\n", left)
+	if code, message := s.SyncNotice(cmd.Context()); code != "" {
+		_ = writeJSON(cmd.ErrOrStderr(), map[string]map[string]string{"notice": {"code": code, "message": message}})
 	}
 }
 

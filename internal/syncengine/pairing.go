@@ -145,7 +145,9 @@ func (e *Engine) Invite(ctx context.Context) (Invite, error) {
 
 // Pairing is what both screens show: the device being added and the words to compare.
 type Pairing struct {
-	Device    string   `json:"device"`
+	Device string `json:"device"`
+	// Enroll is the hash of the enroll change the words come from; accept and confirm must name it.
+	Enroll    string   `json:"-"`
 	Replaces  string   `json:"replaces,omitempty"`
 	Words     []string `json:"-"`
 	Confirmed bool     `json:"confirmed"`
@@ -192,12 +194,18 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	}
 	req := JoinRequest{Group: invite.group, Invite: inviteID(invite.secret)}
 	var formerKey ed25519.PrivateKey
-	if _, removed := head.Removal(id.device.ID); removed {
+	fresh, err := e.needsNewID(ctx, res, id.device.ID)
+	if err != nil {
+		return err
+	}
+	if fresh {
 		old, oldKeys, err := e.store.RotateDevice(ctx)
 		if err != nil {
 			return err
 		}
-		req.Replaces, formerKey = old.ID, oldKeys.Ed25519
+		if _, removed := head.Removal(old.ID); removed {
+			req.Replaces, formerKey = old.ID, oldKeys.Ed25519 // the line knows the old id: carry its cutoff and homes over
+		}
 		if id, err = e.identity(ctx); err != nil {
 			return err
 		}
@@ -214,7 +222,7 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 		return err
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		cfg := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name}}
+		cfg := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC()}}
 		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
 			return err
 		}
@@ -349,7 +357,8 @@ func (e *Engine) pairingFor(cfg Config, res membership.Resolution, device string
 	if m.Status == membership.Confirmed {
 		return Pairing{Device: device, Replaces: m.Replaces, Confirmed: true}, nil
 	}
-	return Pairing{Device: device, Replaces: m.Replaces, Words: pairingWords(cfg.Group, head.EnrolledBy(device), m)}, nil
+	enroll := head.EnrolledBy(device)
+	return Pairing{Device: device, Replaces: m.Replaces, Enroll: enroll, Words: pairingWords(cfg.Group, enroll, m)}, nil
 }
 
 func (e *Engine) joinRequest(ctx context.Context, cfg Config, name string) (JoinRequest, error) {
@@ -407,9 +416,9 @@ func (e *Engine) MyPairing(ctx context.Context) (Pairing, bool, error) {
 	return p, err == nil, err
 }
 
-// Accept posts this device's signed acceptance of the change that enrolled it, once the person
-// confirmed the words here.
-func (e *Engine) Accept(ctx context.Context) error {
+// Accept posts this device's signed acceptance of the enrollment whose words the person confirmed here;
+// if the chain now holds another enrollment, nothing is signed.
+func (e *Engine) Accept(ctx context.Context, enroll string) error {
 	cfg, res, id, err := e.current(ctx)
 	if err != nil {
 		return err
@@ -419,7 +428,10 @@ func (e *Engine) Accept(ctx context.Context) error {
 	if !ok || m.Status != membership.Pending {
 		return ErrNotPending
 	}
-	a := membership.Accept{Group: cfg.Group, Device: id.device.ID, Enroll: head.EnrolledBy(id.device.ID)}
+	if head.EnrolledBy(id.device.ID) != enroll {
+		return ErrPairingChanged
+	}
+	a := membership.Accept{Group: cfg.Group, Device: id.device.ID, Enroll: enroll}
 	a.Sign(id.keys.Ed25519)
 	name, err := e.box.Put(ctx, cfg.Group, encode(acceptBlob{T: blobAccept, Accept: a}))
 	if err != nil {
@@ -468,15 +480,19 @@ func (e *Engine) findAccept(ctx context.Context, cfg Config, res membership.Reso
 	return membership.Accept{}, false, nil
 }
 
-// Confirm publishes the confirm change and the new device's envelope. It requires the device's acceptance,
-// so no key is sealed to a device before both sides confirmed.
-func (e *Engine) Confirm(ctx context.Context, device string) error {
+// Confirm publishes the confirm change and the new device's envelope for the enrollment whose words the
+// person confirmed. It requires the device's acceptance, so no key is sealed to a device before both sides
+// confirmed, and refuses if the chain now holds another enrollment of the device.
+func (e *Engine) Confirm(ctx context.Context, device, enroll string) error {
 	cfg, res, id, err := e.asPrimary(ctx)
 	if err != nil {
 		return err
 	}
 	if m, ok := res.Head().Member(device); !ok || m.Status != membership.Pending {
 		return ErrNotPending
+	}
+	if res.Head().EnrolledBy(device) != enroll {
+		return ErrPairingChanged
 	}
 	accept, found, err := e.findAccept(ctx, cfg, res, device)
 	if err != nil {
@@ -487,6 +503,9 @@ func (e *Engine) Confirm(ctx context.Context, device string) error {
 	}
 	_, err = e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
 		head := res.Head()
+		if head.EnrolledBy(device) != enroll {
+			return membership.Change{}, ErrPairingChanged
+		}
 		gk, ok := e.groupKeys(res, id)[head.Epoch]
 		if !ok {
 			return membership.Change{}, ErrNotMember
@@ -503,4 +522,28 @@ func (e *Engine) Confirm(ctx context.Context, device string) error {
 	}
 	_, _, _, err = e.current(ctx)
 	return err
+}
+
+// StaleJoin reports whether this device's join request can no longer be enrolled: its invite expired, or
+// the primary removed the pending device. The device was never enrolled with keys, so a new request is safe.
+func (e *Engine) StaleJoin(ctx context.Context) (bool, error) {
+	cfg, err := e.config(ctx)
+	if err != nil || cfg.Joining == nil {
+		return false, err
+	}
+	pairing, enrolled, err := e.MyPairing(ctx)
+	if err != nil || enrolled && !pairing.Confirmed {
+		return false, err
+	}
+	st, err := e.Status(ctx)
+	if err != nil {
+		return false, err
+	}
+	expired := !enrolled && e.now().After(cfg.Joining.RequestedAt.Add(InviteLifetime))
+	return st.Role == RoleRemoved || expired, nil
+}
+
+// AbandonJoin forgets this device's join request, keeping the chain it read, so a new invite code can be used.
+func (e *Engine) AbandonJoin(ctx context.Context) error {
+	return e.store.DeleteSyncValue(ctx, keyConfig)
 }

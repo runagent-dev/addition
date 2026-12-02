@@ -283,7 +283,7 @@ func TestAPendingMembersSignatureIsRefusedExceptItsAccept(t *testing.T) {
 	if st := a.status(); st.Membership != res.Head().Seq {
 		t.Errorf("a pending device's change was accepted")
 	}
-	p.must(p.eng.Accept(ctx))
+	p.must(p.accept())
 	if pairing, err := a.eng.PendingPairing(ctx, p.id()); err != nil || !pairing.Accepted {
 		t.Errorf("the accept was not found: %+v %v", pairing, err)
 	}
@@ -300,10 +300,10 @@ func TestNoEnvelopeBeforeBothSidesConfirm(t *testing.T) {
 	b.must(b.eng.RequestJoin(ctx, inv.Code, w.folder))
 	_, err = a.eng.Enroll(ctx, b.id())
 	a.must(err)
-	if err := a.eng.Confirm(ctx, b.id()); !errors.Is(err, ErrNotAccepted) {
+	if err := a.confirm(b.id()); !errors.Is(err, ErrNotAccepted) {
 		t.Fatalf("confirm before the device accepted: %v", err)
 	}
-	b.must(b.eng.Accept(ctx))
+	b.must(b.accept())
 	r := b.sync()
 	if r.Pulled != 0 || r.Waiting == 0 {
 		t.Errorf("a pending device read ops: %+v", r)
@@ -324,7 +324,7 @@ func TestNoEnvelopeBeforeBothSidesConfirm(t *testing.T) {
 			}
 		}
 	}
-	a.must(a.eng.Confirm(ctx, b.id()))
+	a.must(a.confirm(b.id()))
 	b.sync()
 	if _, _, found := b.account("github", "me"); !found {
 		t.Error("b cannot read after it was confirmed")

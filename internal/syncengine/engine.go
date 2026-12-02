@@ -38,6 +38,8 @@ var (
 	ErrNoChain          = errors.New("the mailbox does not hold this group's membership chain yet; wait for your folder tool to deliver it, then retry")
 	ErrNotPending       = errors.New("no pending join for that device")
 	ErrNotAccepted      = errors.New("the new device has not accepted yet; confirm the words there first")
+	// ErrPairingChanged is an accept or confirm whose enrollment is no longer the one the words came from.
+	ErrPairingChanged = errors.New("the enrollment changed since its words were shown; compare the new words")
 	// ErrSelf is a membership command naming this device where it cannot.
 	ErrSelf = errors.New("that is this device; hand the primary role to another device first")
 )
@@ -80,8 +82,9 @@ type Config struct {
 }
 
 type Joining struct {
-	Request  string `json:"request"`
-	Accepted string `json:"accepted,omitempty"`
+	Request     string    `json:"request"`
+	RequestedAt time.Time `json:"requested_at"`
+	Accepted    string    `json:"accepted,omitempty"`
 }
 
 const (

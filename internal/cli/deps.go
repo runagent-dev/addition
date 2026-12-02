@@ -86,7 +86,7 @@ func (d deps) serviceDeps() service.Deps {
 		AfterRemoveSelection: d.afterRemoveSelection,
 		BeforeCallLog:        d.beforeCallLog, Caller: d.observeCaller,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
-		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, SyncWait: d.syncWait,
+		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
 	}
 }
 

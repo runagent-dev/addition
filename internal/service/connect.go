@@ -465,6 +465,9 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 				cred.RefreshToken, cred.IssuerClientID = old.RefreshToken, old.IssuerClientID
 			}
 		}
+		if old, err := tx.GetCredential(ctx, acct.ID); err == nil && old.RefreshHome != "" && cred.RefreshToken == "" {
+			return noRefreshToken(t.provider.ID, t.alias) // moving the home here needs a token of its own
+		}
 		if g.tokens.ExpiresIn > 0 {
 			cred.ExpiresAt = s.now().Add(g.tokens.ExpiresIn)
 		}
@@ -599,4 +602,9 @@ var providerErrorCodes = map[string]string{
 func identityEcho() *Error {
 	return &Error{Code: "credential-echo", Exit: ExitUpstreamServer,
 		Message: "the provider's identity response repeated a token or the client secret, so nothing was stored; connect again"}
+}
+
+func noRefreshToken(app, alias string) *Error {
+	return &Error{Code: "no-refresh-token", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
+		"the provider granted no refresh token, so the refresh token of %s:%s stays where it is; revoke the app's access at the provider and run the command again to get a fresh grant", app, alias)}
 }

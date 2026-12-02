@@ -149,3 +149,40 @@ func (o ops) secretsInLog(ctx context.Context) ([]string, error) {
 	}
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" }), rows.Err()
 }
+
+// dropParkedFor forgets every refresh token this device parked for an account whose home moved elsewhere.
+func (o ops) dropParkedFor(ctx context.Context, record string) error {
+	ids, err := o.parkedConnections(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		p, found, err := o.parked(ctx, id)
+		if err != nil {
+			return err
+		}
+		if found && p.Record == record {
+			if _, err := o.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (o ops) parkedConnections(ctx context.Context) ([]string, error) {
+	rows, err := o.q.QueryContext(ctx, `SELECT connection_id FROM home_refresh_tokens`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

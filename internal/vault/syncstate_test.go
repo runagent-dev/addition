@@ -2,6 +2,7 @@ package vault_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,5 +250,41 @@ func TestPickingAClientSettlesItEverywhere(t *testing.T) {
 				t.Errorf("keepLater=%v device %s: client %s, conflicts %+v", keepLater, name, client.ClientID, conflicts)
 			}
 		}
+	}
+}
+
+func TestAHomeMoveDropsTheOldHomesParkedTokenAndHistoryKeepsEveryHome(t *testing.T) {
+	ctx := context.Background()
+	home, fh := newStore(t)
+	other, _ := newStore(t)
+	slack, _ := home.CreateAccount(ctx, vault.Account{Provider: "slack", Alias: "team"})
+	_ = home.PutCredential(ctx, slack.ID, vault.Credential{AccessToken: "xoxp-a", RefreshToken: "xoxe-1-old-home"})
+	_ = other.MergeOps(ctx, opsOf(t, home), rotation)
+	acct, _ := other.GetAccount(ctx, "slack", "team")
+	if err := other.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: "xoxp-b", RefreshToken: "xoxe-1-new-home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.MergeOps(ctx, opsOf(t, other), rotation); err != nil {
+		t.Fatal(err)
+	}
+	var parked int
+	if err := rawDB(t, fh.home).QueryRow(`SELECT count(*) FROM home_refresh_tokens`).Scan(&parked); err != nil {
+		t.Fatal(err)
+	}
+	if parked != 0 {
+		t.Errorf("the old home still parks %d refresh tokens after the home moved", parked)
+	}
+	homeDevice, _ := home.Device(ctx)
+	otherDevice, _ := other.Device(ctx)
+	history, err := home.CredentialHistory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var homes []string
+	for _, h := range history {
+		homes = append(homes, h.RefreshHomes...)
+	}
+	if !slices.Contains(homes, homeDevice.ID) || !slices.Contains(homes, otherDevice.ID) {
+		t.Errorf("history homes = %v, want both devices", homes)
 	}
 }

@@ -19,8 +19,9 @@ type Created struct {
 }
 
 // Init creates a sync group with this device as its only member and primary and rk as its recovery key,
-// publishes the create to the mailbox at location, and uploads this device's ops.
-func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.RecoveryKey) (Created, error) {
+// publishes the create to the mailbox at location, and uploads this device's ops. show runs first, with the
+// group id, and nothing is written if it fails: the recovery kit is shown before the group exists.
+func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.RecoveryKey, show func(group string) error) (Created, error) {
 	if _, found, err := LoadConfig(ctx, e.store); err != nil || found {
 		if err == nil {
 			err = ErrConfigured
@@ -36,6 +37,9 @@ func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.Recover
 		return Created{}, err
 	}
 	group := create.Hash()
+	if err := show(group); err != nil {
+		return Created{}, err
+	}
 	if _, err := e.box.Put(ctx, group, encode(changeBlob{T: blobChange, Change: create.Marshal()})); err != nil {
 		return Created{}, err
 	}
@@ -207,7 +211,11 @@ func (e *Engine) take(ctx context.Context, cfg Config, rk syncrypto.RecoveryKey)
 	if err != nil {
 		return err
 	}
-	if _, removed := res.Head().Removal(id.device.ID); removed {
+	fresh, err := e.needsNewID(ctx, res, id.device.ID)
+	if err != nil {
+		return err
+	}
+	if fresh {
 		if _, _, err := e.store.RotateDevice(ctx); err != nil {
 			return err
 		}

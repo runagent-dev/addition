@@ -17,11 +17,15 @@ type Proof struct {
 	B      SignedHeader `json:"b"`
 }
 
-// observe checks signed headers, gossiped or an op's own, against what this device accepted or saw before.
-// A header whose signature fails is ignored, so a member cannot frame another with one it made up.
+// observedPerDevice bounds how many signed headers of one device this device keeps to compare against.
+const observedPerDevice = 256
+
+// observe checks signed headers, gossiped or an op's own, against what this device accepted and every other
+// header of that device it has seen at the same seq. A header whose signature fails is ignored, so a member
+// cannot frame another with one it made up.
 func (e *Engine) observe(ctx context.Context, headers []SignedHeader, signers map[string]ed25519.PublicKey) error {
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		observed := map[string]SignedHeader{}
+		observed := map[string][]SignedHeader{}
 		if _, err := getJSON(ctx, tx, keyObserved, &observed); err != nil {
 			return err
 		}
@@ -36,26 +40,28 @@ func (e *Engine) observe(ctx context.Context, headers []SignedHeader, signers ma
 			if !known || !s.verify(key) {
 				continue
 			}
+			hash := h.Hash()
+			others := slices.Clone(observed[h.Device])
 			accepted, found, err := tx.SyncHeaderAt(ctx, h.Device, h.Seq)
 			if err != nil {
 				return err
 			}
-			var other *SignedHeader
-			if found && accepted.Hash != h.Hash() {
+			if found {
 				prior, err := parseStoredHeader(accepted)
 				if err != nil {
 					return err
 				}
-				other = &prior
-			} else if o, ok := observed[h.Device]; ok && o.Header.Seq == h.Seq && o.Header.Hash() != h.Hash() {
-				other = &o
+				others = append(others, prior)
 			}
-			if other != nil && !slices.ContainsFunc(proofs, func(p Proof) bool { return p.Device == h.Device && p.Seq == h.Seq }) {
-				proofs = append(proofs, Proof{Device: h.Device, Seq: h.Seq, A: *other, B: s})
+			if i := slices.IndexFunc(others, func(o SignedHeader) bool { return o.Header.Seq == h.Seq && o.Header.Hash() != hash }); i >= 0 &&
+				!slices.ContainsFunc(proofs, func(p Proof) bool { return p.Device == h.Device && p.Seq == h.Seq }) {
+				proofs = append(proofs, Proof{Device: h.Device, Seq: h.Seq, A: others[i], B: s})
 				changed = true
 			}
-			if o, ok := observed[h.Device]; !ok || h.Seq > o.Header.Seq {
-				observed[h.Device] = s
+			if !slices.ContainsFunc(observed[h.Device], func(o SignedHeader) bool { return o.Header.Hash() == hash }) {
+				kept := append(observed[h.Device], s)
+				slices.SortFunc(kept, func(a, b SignedHeader) int { return int(b.Header.Seq - a.Header.Seq) })
+				observed[h.Device] = kept[:min(len(kept), observedPerDevice)]
 				changed = true
 			}
 		}
@@ -101,17 +107,18 @@ func (e *Engine) divergence(ctx context.Context, head membership.State, device s
 	return from, nil
 }
 
-// enforce drops every accepted op the chain or a proof now refuses (past a cutoff, off the pinned chain,
-// past a divergence) and rebuilds the state without them. This device's own ops are never dropped.
-func (e *Engine) enforce(ctx context.Context, res membership.Resolution) error {
-	head := res.Head()
+// enforce drops every accepted op the chain or a proof now refuses (sealed under a membership off the line,
+// past a cutoff, off or not yet proven on the pinned chain, past a divergence), rebuilds the state without
+// them and makes every blob unseen again, so the next judging may take the right ops. This device's own ops
+// are never dropped. It reports whether it dropped anything.
+func (e *Engine) enforce(ctx context.Context, res membership.Resolution, incoming []incomingOp) (bool, error) {
 	own, err := e.ownIDs(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	latest, err := e.store.LatestSyncHeaders(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	drops := map[string]int64{}
 	for _, l := range latest {
@@ -119,27 +126,18 @@ func (e *Engine) enforce(ctx context.Context, res membership.Resolution) error {
 		if own[d] {
 			continue
 		}
-		from, err := e.divergence(ctx, head, d)
+		from, err := e.firstRefused(ctx, res, d, incoming)
 		if err != nil {
-			return err
-		}
-		if cut, removed := head.Removal(d); removed {
-			keep, err := e.keptUpTo(ctx, d, cut)
-			if err != nil {
-				return err
-			}
-			if from == 0 || keep+1 < from {
-				from = keep + 1
-			}
+			return false, err
 		}
 		if from > 0 && from <= l.Seq {
 			drops[d] = from
 		}
 	}
 	if len(drops) == 0 {
-		return nil
+		return false, nil
 	}
-	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		for d, from := range drops {
 			if _, err := tx.DropOps(ctx, d, func(seq int64) bool { return seq >= from }); err != nil {
 				return err
@@ -148,52 +146,53 @@ func (e *Engine) enforce(ctx context.Context, res membership.Resolution) error {
 				return err
 			}
 		}
+		if err := tx.ForgetSeenBlobs(ctx); err != nil {
+			return err
+		}
 		return tx.Rebuild(ctx)
 	})
+	return err == nil, err
 }
 
-// keptUpTo is the last seq of device's accepted ops that lies on the chain its cutoff pins.
-func (e *Engine) keptUpTo(ctx context.Context, device string, cut membership.Position) (int64, error) {
-	if cut.Seq == 0 {
-		return 0, nil
+// firstRefused is the first seq of device's accepted ops that no longer counts, 0 when all do.
+func (e *Engine) firstRefused(ctx context.Context, res membership.Resolution, device string, incoming []incomingOp) (int64, error) {
+	head := res.Head()
+	from, err := e.divergence(ctx, head, device)
+	if err != nil {
+		return 0, err
+	}
+	earlier := func(seq int64) {
+		if from == 0 || seq < from {
+			from = seq
+		}
 	}
 	stored, err := e.store.SyncHeadersOf(ctx, device)
 	if err != nil {
 		return 0, err
 	}
-	byHash := map[string]vault.SyncHeader{}
-	var last int64
 	for _, s := range stored {
-		byHash[s.Hash] = s
-		last = max(last, s.Seq)
-	}
-	pinned := map[int64]string{}
-	for hash := cut.Hash; ; {
-		s, ok := byHash[hash]
-		if !ok {
-			break
-		}
-		pinned[s.Seq] = hash
 		h, err := parseStoredHeader(s)
 		if err != nil {
 			return 0, err
 		}
-		hash = h.Header.Prev
-	}
-	if len(pinned) == 0 {
-		if last < cut.Seq {
-			return last, nil // the pinned op has not arrived; what came so far may still lead to it
-		}
-		return 0, nil
-	}
-	var kept int64
-	for _, s := range stored {
-		if pinned[s.Seq] != s.Hash {
+		if _, onLine := res.At(h.Header.MHash); !onLine {
+			earlier(s.Seq)
 			break
 		}
-		kept = s.Seq
 	}
-	return kept, nil
+	if _, removed := head.Removal(device); removed {
+		pinned, err := e.pinnedOf(ctx, head, device, incoming)
+		if err != nil {
+			return 0, err
+		}
+		for _, s := range stored {
+			if pinned.judge(s.Seq, s.Hash) != accept {
+				earlier(s.Seq)
+				break
+			}
+		}
+	}
+	return from, nil
 }
 
 func (e *Engine) ownIDs(ctx context.Context) (map[string]bool, error) {
@@ -235,8 +234,8 @@ func (e *Engine) republishFormer(ctx context.Context, res membership.Resolution)
 		changed := false
 		for _, f := range former {
 			cut, removed := head.Removal(f)
-			if !removed {
-				continue
+			if !removed && listed(res, f) {
+				continue // a former id the line still lists keeps its own ops
 			}
 			ops, err := tx.OpsBy(ctx, f, max(cut.Seq, done[f]))
 			if err != nil {
@@ -260,6 +259,35 @@ func (e *Engine) republishFormer(ctx context.Context, res membership.Resolution)
 		}
 		return putJSON(ctx, tx, keyRepublish, done)
 	})
+}
+
+// listed reports whether any change on the line names device as a member.
+func listed(res membership.Resolution, device string) bool {
+	for _, c := range res.Line {
+		if slices.ContainsFunc(c.Members, func(m membership.Member) bool { return m.ID == device }) {
+			return true
+		}
+	}
+	return false
+}
+
+// needsNewID reports whether this device must join under a fresh id: the line removed it, or its id is
+// known elsewhere (a branch the line voided, or ops it sealed) while the line does not list it as a member.
+func (e *Engine) needsNewID(ctx context.Context, res membership.Resolution, me string) (bool, error) {
+	head := res.Head()
+	if _, removed := head.Removal(me); removed {
+		return true, nil
+	}
+	if _, member := head.Member(me); member {
+		return false, nil
+	}
+	for _, c := range res.Valid() {
+		if slices.ContainsFunc(c.Members, func(m membership.Member) bool { return m.ID == me }) {
+			return true, nil
+		}
+	}
+	sealed, err := e.store.SyncHeadersOf(ctx, me)
+	return len(sealed) > 0, err
 }
 
 // Exposure is a record a removed device may have read without the remover knowing: sealed under an epoch

@@ -28,6 +28,9 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err := e.publishChanges(ctx, cfg, res, names); err != nil {
 		return 0, err
 	}
+	if _, err := e.enforce(ctx, res, nil); err != nil {
+		return 0, err
+	}
 	id, err := e.identity(ctx)
 	if err != nil {
 		return 0, err

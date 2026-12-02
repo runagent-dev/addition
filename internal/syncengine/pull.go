@@ -51,21 +51,76 @@ func (e *Engine) Pull(ctx context.Context) (Report, error) {
 }
 
 func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.Resolution) map[int64]syncrypto.GroupKey) (Report, error) {
-	names, _, err := e.box.List(ctx, cfg.Group, "")
+	names, changes, ops, err := e.scan(ctx, cfg)
 	if err != nil {
 		return Report{}, err
+	}
+	res, _, err := e.refreshChain(ctx, cfg, changes)
+	if err != nil {
+		return Report{}, err
+	}
+	if err := e.markStoredChanges(ctx, res, names); err != nil {
+		return Report{}, err
+	}
+	var report Report
+	for round := 0; round < maxEnforceRounds; round++ {
+		if round > 0 {
+			if _, _, ops, err = e.scan(ctx, cfg); err != nil {
+				return report, err
+			}
+		}
+		dropped, err := e.enforce(ctx, res, ops)
+		if err != nil {
+			return report, err
+		}
+		if dropped {
+			continue // what was dropped is unseen again: judge every blob anew
+		}
+		r, err := e.applyIncoming(ctx, cfg, res, keysFor(res), ops)
+		report.Pulled += r.Pulled
+		report.Waiting, report.Refused = r.Waiting, r.Refused
+		if err != nil {
+			return report, err
+		}
+		if dropped, err = e.enforce(ctx, res, ops); err != nil || !dropped {
+			if err != nil {
+				return report, err
+			}
+			break
+		}
+	}
+	if err := e.republishFormer(ctx, res); err != nil {
+		return report, err
+	}
+	if err := e.noteExposure(ctx, res); err != nil {
+		return report, err
+	}
+	return report, e.finishPull(ctx, res)
+}
+
+// maxEnforceRounds bounds how often one pull re-judges the mailbox after dropping ops a cutoff or proof refuses.
+const maxEnforceRounds = 4
+
+// scan reads every blob this device has not handled for good: membership changes and ops.
+func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.Change, []incomingOp, error) {
+	names, _, err := e.box.List(ctx, cfg.Group, "")
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	var changes []membership.Change
 	var ops []incomingOp
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
-				return Report{}, err
+				return nil, nil, nil, err
 			}
 			continue
 		}
 		data, err := e.box.Get(ctx, cfg.Group, name)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, nil, ctx.Err()
+			}
 			continue
 		}
 		switch blobKind(data) {
@@ -81,36 +136,16 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 			if decodeStrict(data, &b) == nil && b.T == blobOp {
 				ops = append(ops, incomingOp{name: name, blob: b})
 			} else if err := e.store.MarkBlobSeen(ctx, name); err != nil {
-				return Report{}, err
+				return nil, nil, nil, err
 			}
 		case blobJoin, blobAccept:
 		default:
 			if err := e.store.MarkBlobSeen(ctx, name); err != nil {
-				return Report{}, err
+				return nil, nil, nil, err
 			}
 		}
 	}
-	res, _, err := e.refreshChain(ctx, cfg, changes)
-	if err != nil {
-		return Report{}, err
-	}
-	if err := e.markStoredChanges(ctx, res, names); err != nil {
-		return Report{}, err
-	}
-	report, err := e.applyIncoming(ctx, cfg, res, keysFor(res), ops)
-	if err != nil {
-		return report, err
-	}
-	if err := e.enforce(ctx, res); err != nil {
-		return report, err
-	}
-	if err := e.republishFormer(ctx, res); err != nil {
-		return report, err
-	}
-	if err := e.noteExposure(ctx, res); err != nil {
-		return report, err
-	}
-	return report, e.finishPull(ctx, res)
+	return names, changes, ops, nil
 }
 
 func (e *Engine) markStoredChanges(ctx context.Context, res membership.Resolution, names []string) error {
@@ -200,7 +235,7 @@ func (e *Engine) applyIncoming(ctx context.Context, cfg Config, res membership.R
 	for _, d := range devices {
 		ops := byDevice[d]
 		sort.Slice(ops, func(i, j int) bool { return ops[i].blob.Header.Header.Seq < ops[j].blob.Header.Header.Seq })
-		pinned, err := e.pinnedChain(ctx, res, d, ops)
+		pinned, err := e.pinnedOf(ctx, res.Head(), d, ops)
 		if err != nil {
 			return report, err
 		}
@@ -239,7 +274,7 @@ func (e *Engine) applyIncoming(ctx context.Context, cfg Config, res membership.R
 
 // judge decides one op and, when it fits, applies it with its header in one transaction.
 func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolution, keys map[int64]syncrypto.GroupKey,
-	valid map[string]bool, pinned map[string]bool, in incomingOp) (verdict, error) {
+	valid map[string]bool, pinned pinnedChain, in incomingOp) (verdict, error) {
 	h := in.blob.Header.Header
 	head := res.Head()
 	_, found, err := e.store.SyncHeaderAt(ctx, h.Device, h.Seq)
@@ -256,11 +291,8 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 		if h.Seq > cut.Seq {
 			return refuse, nil
 		}
-		if pinned == nil {
-			return wait, nil
-		}
-		if !pinned[h.Hash()] {
-			return refuse, nil
+		if v := pinned.judge(h.Seq, h.Hash()); v != accept {
+			return v, nil
 		}
 	}
 	if h.Seq > 1 {
@@ -318,17 +350,57 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 	return accept, nil
 }
 
-// pinnedChain is, for a removed device with a cutoff, the hashes of its ops on the chain ending at the
-// pinned hash; nil while that op has not arrived.
-func (e *Engine) pinnedChain(ctx context.Context, res membership.Resolution, device string, incoming []incomingOp) (map[string]bool, error) {
-	cut, removed := res.Head().Removal(device)
-	if !removed || cut.Seq == 0 {
-		return map[string]bool{}, nil
+// pinnedChain is the chain a removed device's cutoff pins, as far down from its tip as the headers at hand
+// reach. Nothing is judged off the chain from what is missing: an op below a hole, or any op while the tip
+// is withheld, waits.
+type pinnedChain struct {
+	tip    bool
+	low    int64
+	hashes map[int64]string
+}
+
+func (p pinnedChain) judge(seq int64, hash string) verdict {
+	switch {
+	case !p.tip || seq < p.low:
+		return wait
+	case p.hashes[seq] == hash:
+		return accept
+	}
+	return refuse
+}
+
+func walkPinned(cut membership.Position, byHash map[string]CoreHeader) pinnedChain {
+	p := pinnedChain{hashes: map[int64]string{}}
+	if cut.Seq == 0 {
+		p.tip, p.low = true, 1
+		return p
+	}
+	want := cut.Seq
+	for hash := cut.Hash; ; {
+		h, ok := byHash[hash]
+		if !ok || h.Seq != want {
+			break
+		}
+		p.hashes[h.Seq], p.low, p.tip = hash, h.Seq, true
+		if h.Seq == 1 || h.Prev == "" {
+			break
+		}
+		hash, want = h.Prev, want-1
+	}
+	return p
+}
+
+// pinnedOf walks device's pinned chain over its accepted headers and the incoming ops; a device that is not
+// removed has no pin.
+func (e *Engine) pinnedOf(ctx context.Context, head membership.State, device string, incoming []incomingOp) (pinnedChain, error) {
+	cut, removed := head.Removal(device)
+	if !removed {
+		return pinnedChain{}, nil
 	}
 	byHash := map[string]CoreHeader{}
 	stored, err := e.store.SyncHeadersOf(ctx, device)
 	if err != nil {
-		return nil, err
+		return pinnedChain{}, err
 	}
 	for _, s := range stored {
 		if h, err := parseStoredHeader(s); err == nil {
@@ -336,21 +408,11 @@ func (e *Engine) pinnedChain(ctx context.Context, res membership.Resolution, dev
 		}
 	}
 	for _, in := range incoming {
-		byHash[in.blob.Header.Header.Hash()] = in.blob.Header.Header
-	}
-	pinned := map[string]bool{}
-	for hash := cut.Hash; hash != ""; {
-		h, ok := byHash[hash]
-		if !ok {
-			if len(pinned) == 0 {
-				return nil, nil
-			}
-			break
+		if in.blob.Header.Header.Device == device {
+			byHash[in.blob.Header.Header.Hash()] = in.blob.Header.Header
 		}
-		pinned[hash] = true
-		hash = h.Prev
 	}
-	return pinned, nil
+	return walkPinned(cut, byHash), nil
 }
 
 type heardState struct {

@@ -232,10 +232,10 @@ func TestTheAcceptAndAPrimaryChangeAtTheSameTimeDoNotFork(t *testing.T) {
 	a.must(err)
 	_, _, err = d.eng.MyPairing(ctx)
 	d.must(err)
-	d.must(d.eng.Accept(ctx))
+	d.must(d.accept())
 	_, err = a.eng.Remove(ctx, b.id()) // meanwhile, before the confirm
 	a.must(err)
-	a.must(a.eng.Confirm(ctx, d.id()))
+	a.must(a.confirm(d.id()))
 	d.sync()
 	if st := d.status(); st.Halted || st.Role != RoleMember || st.Epoch != 2 {
 		t.Errorf("d status = %+v", st)
@@ -258,7 +258,7 @@ func TestAnEnvelopeThatDoesNotMatchItsCommitmentGivesNoKey(t *testing.T) {
 	a.must(err)
 	_, _, err = b.eng.MyPairing(ctx)
 	b.must(err)
-	b.must(b.eng.Accept(ctx))
+	b.must(b.accept())
 	// A primary that seals a key of its own to b instead of the group's.
 	cfg, err := a.eng.config(ctx)
 	a.must(err)

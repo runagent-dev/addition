@@ -3,6 +3,7 @@ package membership
 import (
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -151,7 +152,20 @@ func checkEpochKeys(k *EpochKeys, members []string, previous bool) bool {
 	if !slices.Equal(envelopeTargets(k.Envelopes), want) {
 		return false
 	}
-	return !slices.ContainsFunc(k.Envelopes, func(e Envelope) bool { return len(e.Sealed) == 0 })
+	if previous && !wellFormedPrevious(k.Previous) {
+		return false
+	}
+	return !slices.ContainsFunc(k.Envelopes, func(e Envelope) bool { return len(e.Sealed) != EnvelopeSize })
+}
+
+// EnvelopeSize is a sealed group key's exact size: ephemeral public key, the key, the GCM tag. Every device
+// checks it, the recovery key's envelope included, though only its recipient can open one.
+const EnvelopeSize = 32 + 32 + 16
+
+// wellFormedPrevious checks the previous key's shape: the vault wire format around a 32-byte key.
+func wellFormedPrevious(sealed string) bool {
+	raw, err := base64.StdEncoding.DecodeString(sealed)
+	return err == nil && len(raw) == 12+16+32
 }
 
 // check validates c as the next change on s: signer, stated membership and keys.
@@ -187,7 +201,7 @@ func (s State) check(c Change) error {
 		if accept.Enroll == "" || !accept.Verify(m.Signing) || accept.Hash() != c.Accept.Hash {
 			return invalid("the acceptance is not the device's")
 		}
-		if len(c.Envelopes) != 1 || c.Envelopes[0].To != m.ID || len(c.Envelopes[0].Sealed) == 0 {
+		if len(c.Envelopes) != 1 || c.Envelopes[0].To != m.ID || len(c.Envelopes[0].Sealed) != EnvelopeSize {
 			return invalid("a confirm seals the current key to the device")
 		}
 		for i := range want.Members {

@@ -517,7 +517,10 @@ independently of the Go code.
   The previous epoch's key is sealed under the new one in the vault wire format with AAD `"addition-sync-previous/v1"
   NUL binding`. Envelopes live inside the signed change: an epoch start (create, remove, takeover) carries one per
   confirmed member and the recovery key; a confirm carries the new member's for the current epoch. A key that opens but
-  misses its commitment is refused, and the device reads nothing under it.
+  misses its commitment is refused, and the device reads nothing under it. Every device checks every envelope's exact size
+  (80 bytes) and the previous key's (60 bytes) before it accepts an epoch, the recovery key's included. **Residual:** no
+  device but the recovery key's holder can open the recovery envelope, so a primary can still seal garbage of the right
+  size to the recovery key; it can only sabotage its own group's recovery, never read or steal anything.
 - **Recovery key:** 32 bytes, written as unpadded base32 in groups of four (13 groups); its X25519 key and Ed25519 seed
   are `HKDF-SHA256(ikm = key, no salt, info = "addition-sync-recovery-x25519/v1" / "…-ed25519/v1")`. The kit shown once
   is the key, the group id and the mailbox path. It is never stored.
@@ -546,8 +549,13 @@ independently of the Go code.
   on the line (an unknown one waits; one a takeover voided is refused) with the same `mseq` and `epoch`, where the device
   is confirmed; then the vault validates and merges it with its header in one transaction. A removed device's ops count
   only up to its cutoff and only on the chain ending at the pinned hash; a proof of equivocation refuses its device's ops
-  from the divergence on, except at or below a cutoff, where the pinned chain decides. Ops applied before a cutoff or
-  proof arrived are dropped from the log and the state rebuilt; a device never drops its own.
+  from the divergence on, except at or below a cutoff, where the pinned chain decides. The pinned chain is walked down from
+  its tip over the headers at hand: while the tip is withheld every op of that device waits, an op below a hole in the
+  walk waits, and only an op at a seq the walk reached with another hash is refused, so nothing is judged off the chain
+  from missing data. Every accepted op of another device whose membership hash is off the line (a branch a takeover
+  voided), past a cutoff, not yet proven on the pinned chain, or past a divergence is dropped from the log, the state is
+  rebuilt, and every blob is judged again, so devices that saw the branches in any order converge. A push applies the
+  same rule before the command reads anything. A device never drops its own ops.
 - **Exposure:** an op (any device's, this one's included) sealed under an epoch a removed device held, past the removing
   change's `seen` for its author, puts its record on `sync status`'s exposed list.
 - **Queue:** an own op is sealed once, at the first push after it is written, under the newest epoch the push reads,
@@ -559,18 +567,29 @@ independently of the Go code.
   invite of its own not yet used by another device; enrolling marks the invite used. The words are six words from a
   256-word list, from `sha256("addition-sync-words/v1" NUL length-prefixed group id, enroll hash, the device's X25519
   and Ed25519 keys)`. `join` and `approve` wait up to the invite's 15 minutes and can be run again to continue.
-- **Rejoining:** a device the group removed rotates to a new id and keys before its join request; the vault keeps its
-  former ids as its own (their home refresh tokens stay its), and once confirmed it re-publishes, unchanged, every op of a
-  former id past that id's cutoff.
+- **Rejoining:** a device rotates to a new id and keys before its join request when the line removed it, or when its id is
+  known elsewhere (a voided branch listed it, or it sealed ops) but the line does not list it; the request names the
+  former id only when the line removed it. The vault keeps former ids as its own (their home refresh tokens stay its),
+  and once confirmed it re-publishes, unchanged, every op of a former id past that id's cutoff, or all of them when the
+  line never listed that id. A join request that expired or whose pending device was removed is dropped by the next
+  `sync join`, which asks for a new code.
+- **Words bind the change:** the accept and the confirm name the enroll change whose words were shown; if the chain now
+  holds another, nothing is signed and the person compares the new words.
 - **Homes:** a credential whose rotating refresh token another device keeps stores that device in
   `credentials.refresh_home`; a call that would need to refresh it fails with `refresh-owned-elsewhere` (exit 3).
-  `sync home <app>:<alias>` is a fresh consent on this device. Revoking the old home's token where the provider revokes
-  per token is left to S1c's walk-through.
+  `sync home <app>:<alias>` is a fresh consent on this device; a grant without a refresh token is refused
+  (`no-refresh-token`) and the home stays. The old home drops its parked token when it sees the move; revoking it where
+  the provider revokes per token is left to S1c's walk-through. The credential history records every device that ever
+  kept a connection's refresh token, and `sync remove` lists every account whose home ever was the removed device.
 - **Conflicts:** `sync pick <app>:<alias> <record>` tombstones every other claimant; `sync pick <root> <record>` makes
   every other client line adopt the kept client's exact id and secret. Both are human-only.
 - **When:** reads (`call`, tools, `accounts`, `connect`) push queued ops and pull when the last pull is over
-  5 minutes old, and pull once on an unknown alias; `doctor` stays read-only and reports the local copy; commands that may write push after they finish and say on stderr
-  when changes stay unpushed. Every mailbox wait is bounded by 2 seconds. `sync status` warns about a device unheard
+  5 minutes old, and pull once on an unknown alias (a token connect included); `doctor` stays read-only and reports
+  the local copy; only the CLI syncs around commands (the UI server's service never touches the mailbox, so a change
+  made in the UI reaches it on the next CLI command); commands that may write push after they finish and, when changes stay
+  local or the mailbox could not be reached, print one JSON line on stderr, `{"notice":{"code":"sync-pending" or
+  "sync-unavailable",…}}`, and still succeed. Every mailbox call, a stalled folder read included, is bounded by 2 seconds.
+- **`sync init`** shows the recovery kit before anything is written; if the terminal cannot show it, no group exists. `sync status` warns about a device unheard
   from for 7 days.
 
 ## 6. S2 — the broker

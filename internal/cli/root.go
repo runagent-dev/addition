@@ -52,7 +52,7 @@ func executeContext(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	ran, err := root.ExecuteContextC(ctx)
 	if ran != nil {
-		pushAfterWrite(ran, s)
+		syncNotice(ran, s)
 	}
 	if out.err != nil {
 		err = &Error{Code: "output", Message: "writing output: " + out.err.Error(), Exit: ExitInternal}

@@ -53,6 +53,9 @@ type Deps struct {
 	// SyncTimeout bounds how long a command waits on the mailbox; SyncPullInterval is how stale the last
 	// pull may be before a read pulls again. SyncWait is how long join and approve wait for the other
 	// device (nil means the invite's lifetime), checking every SyncPoll. Zero means the default.
+	// Sync lets commands push to and pull from the sync mailbox around their reads and writes. The CLI sets
+	// it; the UI server leaves it off, so its changes reach the mailbox on the next CLI command.
+	Sync             bool
 	SyncTimeout      time.Duration
 	SyncPullInterval time.Duration
 	SyncWait         *time.Duration
@@ -81,6 +84,8 @@ type Service struct {
 	d Deps
 	// syncOn records that a vault this service opened is in a sync group, so a command pushes after it.
 	syncOn atomic.Bool
+	// syncFailed records that a sync step around this command could not reach the mailbox.
+	syncFailed atomic.Bool
 }
 
 // New returns a Service over d, filling unset limits with their defaults.

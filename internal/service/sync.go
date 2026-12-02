@@ -62,6 +62,7 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrNotPending, "not-pending", ExitUsage},
 	{syncengine.ErrNotAccepted, "not-accepted", ExitUsage},
 	{syncengine.ErrSelf, "usage", ExitUsage},
+	{syncengine.ErrPairingChanged, "pairing-changed", ExitPolicyDenied},
 	{mailbox.ErrNoFolder, "no-mailbox", ExitUsage},
 }
 
@@ -136,18 +137,24 @@ func (s *Service) syncTimeout() time.Duration {
 // syncBeforeRead pushes queued ops and pulls when the last pull is stale, never for longer than the sync
 // timeout; a slow or missing mailbox leaves the local copy in use. It does nothing without sync.
 func (s *Service) syncBeforeRead(ctx context.Context, c *catalog.Catalog, st *vault.Store, force bool) bool {
+	if !s.d.Sync {
+		return false
+	}
 	cfg, found, err := syncengine.LoadConfig(ctx, st)
 	if err != nil || !found {
 		return false
 	}
 	eng, err := s.newEngine(c, st, cfg.Location)
 	if err != nil {
+		s.syncFailed.Store(true)
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.syncTimeout())
 	defer cancel()
 	if n, err := eng.Unpushed(ctx); err == nil && n > 0 {
-		_, _ = eng.Push(ctx)
+		if _, err := eng.Push(ctx); err != nil {
+			s.syncFailed.Store(true)
+		}
 	}
 	interval := s.d.SyncPullInterval
 	if interval == 0 {
@@ -156,16 +163,31 @@ func (s *Service) syncBeforeRead(ctx context.Context, c *catalog.Catalog, st *va
 	if !force && s.now().Sub(cfg.LastPull) < interval {
 		return false
 	}
-	_, err = eng.Pull(ctx)
+	if _, err = eng.Pull(ctx); err != nil {
+		s.syncFailed.Store(true)
+	}
 	return err == nil
 }
 
-// PushAfterWrite uploads this device's queued ops after a command that may have written, bounded by the
-// sync timeout. It returns how many remain only on this device; 0 without sync.
-func (s *Service) PushAfterWrite(ctx context.Context) int {
-	if !s.syncOn.Load() {
-		return 0
+// SyncNotice is what a command that ran sync around its reads and writes must say on stderr: which of
+// its changes exist only on this device, or that the mailbox could not be reached. Empty when all is well.
+func (s *Service) SyncNotice(ctx context.Context) (code, message string) {
+	if !s.d.Sync || !s.syncOn.Load() {
+		return "", ""
 	}
+	left := s.pushAfterWrite(ctx)
+	switch {
+	case left > 0:
+		return "sync-pending", fmt.Sprintf("%d changes exist only on this device until a push to the sync mailbox succeeds; run `addition sync` later", left)
+	case s.syncFailed.Load():
+		return "sync-unavailable", "the sync mailbox could not be reached in time, so this command used the copy on this device"
+	}
+	return "", ""
+}
+
+// pushAfterWrite uploads this device's queued ops, bounded by the sync timeout, and returns how many remain
+// only on this device, counted even when the mailbox cannot be reached.
+func (s *Service) pushAfterWrite(ctx context.Context) int {
 	c, err := s.loadCatalog()
 	if err != nil {
 		return 0
@@ -181,15 +203,14 @@ func (s *Service) PushAfterWrite(ctx context.Context) int {
 	if err != nil || !found {
 		return 0
 	}
-	eng, err := s.newEngine(c, st, cfg.Location)
-	if err != nil {
+	counter := syncengine.New(syncengine.Options{Store: st, Rotates: rotationPolicy(c), Now: s.now})
+	if n, err := counter.Unpushed(ctx); err != nil || n == 0 {
 		return 0
 	}
-	if n, err := eng.Unpushed(ctx); err != nil || n == 0 {
-		return 0
+	if eng, err := s.newEngine(c, st, cfg.Location); err == nil {
+		_, _ = eng.Push(ctx)
 	}
-	_, _ = eng.Push(ctx)
-	n, _ := eng.Unpushed(ctx)
+	n, _ := counter.Unpushed(ctx)
 	return n
 }
 
@@ -239,15 +260,21 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 	if err != nil {
 		return nil, syncError(err)
 	}
-	created, err := eng.Init(ctx, location, rk)
+	showKit := func(group string) error {
+		if _, err := fmt.Fprintf(tty, "Sync is on. Your recovery kit, shown once; keep it apart from your machines:\n\n"+
+			"    Recovery key:  %s\n    Group id:      %s\n    Mailbox:       folder %s\n\n"+
+			"With it, `addition sync primary --take` (or `addition sync join --recovery` on a new machine) brings the group back.\n",
+			rk.Text(), group, location); err != nil {
+			return &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the recovery kit on the terminal; sync was not turned on"}
+		}
+		return nil
+	}
+	created, err := eng.Init(ctx, location, rk, showKit)
+	if failure, ok := errors.AsType[*Error](err); ok {
+		return nil, failure
+	}
 	if err != nil {
 		return nil, syncError(err)
-	}
-	if _, err := fmt.Fprintf(tty, "Sync is on. Your recovery kit, shown once; keep it apart from your machines:\n\n"+
-		"    Recovery key:  %s\n    Group id:      %s\n    Mailbox:       folder %s\n\n"+
-		"With it, `addition sync primary --take` (or `addition sync join --recovery` on a new machine) brings the group back.\n",
-		rk.Text(), created.Group, location); err != nil {
-		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the recovery kit on the terminal"}
 	}
 	return &SyncInitResult{Group: created.Group, Device: created.Device, Mailbox: location, Pushed: created.Pushed}, nil
 }
@@ -360,6 +387,19 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 	if err != nil {
 		return nil, syncError(err)
 	}
+	if found && cfg.Joining != nil {
+		stale, err := eng.StaleJoin(ctx)
+		if err != nil {
+			return nil, syncError(err)
+		}
+		if stale {
+			_, _ = fmt.Fprintln(tty, "The earlier join request expired or was cancelled; type a new invite code.")
+			if err := eng.AbandonJoin(ctx); err != nil {
+				return nil, syncError(err)
+			}
+			found = false
+		}
+	}
 	if !found || cfg.Joining == nil {
 		if found {
 			if role, err := roleOf(ctx, eng); err != nil || role != syncengine.RoleRemoved {
@@ -397,7 +437,10 @@ func (s *Service) continueJoin(ctx context.Context, tty io.Writer, eng *syncengi
 	if !enrolled {
 		return &PairingState{State: stateWaitingApproval, Next: "run `addition sync approve` on the primary, then `addition sync join` here again"}, nil
 	}
-	if !pairing.Accepted && !pairing.Confirmed {
+	for attempt := 0; !pairing.Accepted && !pairing.Confirmed; attempt++ {
+		if attempt == maxWordAttempts {
+			return nil, syncError(syncengine.ErrPairingChanged)
+		}
 		ok, err := s.confirmWords(tty, pairing.Words, "the primary")
 		if err != nil {
 			return nil, err
@@ -406,9 +449,18 @@ func (s *Service) continueJoin(ctx context.Context, tty io.Writer, eng *syncengi
 			return nil, &Error{Code: "words-mismatch", Exit: ExitPolicyDenied,
 				Message: "the words did not match, so nothing was accepted; on the primary, `addition sync remove` the pending device and invite again"}
 		}
-		if err := eng.Accept(ctx); err != nil {
+		err = eng.Accept(ctx, pairing.Enroll)
+		if errors.Is(err, syncengine.ErrPairingChanged) {
+			_, _ = fmt.Fprintln(tty, "The enrollment changed while you were comparing; compare the new words.")
+			if pairing, _, err = eng.MyPairing(ctx); err != nil {
+				return nil, syncError(err)
+			}
+			continue
+		}
+		if err != nil {
 			return nil, syncError(err)
 		}
+		pairing.Accepted = true
 		_, _ = fmt.Fprintln(tty, "Accepted. Now confirm the same words on the primary (`addition sync approve`).")
 	}
 	err = s.waitFor(ctx, func() (bool, error) {
@@ -571,19 +623,33 @@ func (s *Service) SyncApprove(ctx context.Context, device string) (*PairingState
 				Next: "confirm the words on the new device with `addition sync join`, then run `addition sync approve` here again"}, nil
 		}
 	}
-	ok, err := s.confirmWords(tty, pairing.Words, "the new device")
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		if _, err := eng.Remove(ctx, target); err != nil {
+	for attempt := 0; ; attempt++ {
+		if attempt == maxWordAttempts {
+			return nil, syncError(syncengine.ErrPairingChanged)
+		}
+		ok, err := s.confirmWords(tty, pairing.Words, "the new device")
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			if _, err := eng.Remove(ctx, target); err != nil {
+				return nil, syncError(err)
+			}
+			return nil, &Error{Code: "words-mismatch", Exit: ExitPolicyDenied,
+				Message: "the words did not match, so the pending device was removed and holds no key; invite again"}
+		}
+		err = eng.Confirm(ctx, target, pairing.Enroll)
+		if errors.Is(err, syncengine.ErrPairingChanged) {
+			_, _ = fmt.Fprintln(tty, "The enrollment changed while you were comparing; compare the new words.")
+			if pairing, err = eng.PendingPairing(ctx, target); err != nil {
+				return nil, syncError(err)
+			}
+			continue
+		}
+		if err != nil {
 			return nil, syncError(err)
 		}
-		return nil, &Error{Code: "words-mismatch", Exit: ExitPolicyDenied,
-			Message: "the words did not match, so the pending device was removed and holds no key; invite again"}
-	}
-	if err := eng.Confirm(ctx, target); err != nil {
-		return nil, syncError(err)
+		break
 	}
 	return &PairingState{State: stateApproved, Device: target, Group: ss.config.Group}, nil
 }
@@ -609,6 +675,9 @@ func pickJoin(ctx context.Context, eng *syncengine.Engine, pending []syncengine.
 	}
 	return "", syncError(syncengine.ErrNotPending)
 }
+
+// maxWordAttempts is how often a person is asked to compare words when the enrollment keeps changing.
+const maxWordAttempts = 3
 
 func short(id string) string { return id[:min(8, len(id))] }
 
@@ -679,7 +748,7 @@ func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, remo
 		p, _ := c.Provider(h.Provider)
 		cred := snap.Credentials[acct.ID]
 		switch {
-		case stored && cred.RefreshHome == removed:
+		case slices.Contains(h.RefreshHomes, removed) || stored && cred.RefreshHome == removed:
 			step.Step = "its refresh token lived on the removed device: revoke the app's access on the provider's account page, then `addition connect " + h.Provider + " --as " + h.Alias + "`"
 		case h.Kind == vault.KindAPIKey && stored:
 			step.Step = "rotate the token on the provider's token page, then `addition connect " + h.Provider + " --as " + h.Alias + "` with the new one"
@@ -894,7 +963,7 @@ func (s *Service) SyncPick(ctx context.Context, ref, record string) (*PickResult
 		}
 	}
 	if len(match) != 1 {
-		return nil, &Error{Code: "unknown-record", Exit: ExitUsage, Message: "name one record of `addition sync conflicts` for " + ref}
+		return nil, &Error{Code: "unknown-record", Exit: ExitUsage, Message: "name an alias or identity root and one of its records as `addition sync conflicts` lists them"}
 	}
 	err = st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		if isAlias {

@@ -297,6 +297,9 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, w Accou
 		next.RefreshToken, next.RefreshPortable = f.RefreshToken, true
 	case !home[f.RefreshHome]:
 		next.RefreshHome = f.RefreshHome
+		if err := o.dropParkedFor(ctx, w.RecordID); err != nil {
+			return err
+		}
 	default:
 		token, found, err := o.homeRefreshToken(ctx, w.RecordID, w.Provider, w.ConnectionID, f.IssuerClientID)
 		if err != nil {
