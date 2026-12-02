@@ -114,8 +114,9 @@ import.
   signed by a member of the previous version, or by the recovery key (§5.3). A device remembers the highest version
   it has seen and refuses anything older. Two valid changes with the same parent are a fork: sync stops and
   `sync status` shows both; a human runs `addition sync resolve <version>` on a member of the branch to keep, which
-  publishes a merge change naming both heads. It must be signed by a device that is a member at **both** heads, so a
-  device removed on either branch cannot sign one. Devices accept it and continue from it, and a device removed on
+  publishes a merge change naming both heads. It must be signed by a device that is a member at **both** heads, or by
+  the recovery key (always a member, so a merge is possible even when concurrent removals leave no device in common).
+  A device removed on either branch cannot sign one. Devices accept it and continue from it, and a device removed on
   the discarded branch is removed again if the human chooses. Every op names the manifest version and hash its sender was on, so
   a fork a mailbox shows only to some devices surfaces as soon as one op crosses between them. The chain needs only
   put, list and get, so a folder can carry it (§5.6).
@@ -157,8 +158,9 @@ addition sync join <url> --recovery        # no device at hand: type the recover
 - The **words** shown on both screens are derived from the whole exchange: the new device's keys, the group id and
   the hash of the enrollment change itself. The approver shows them after signing the enrollment, the new device after
   receiving it. The approver publishes the new device's GK envelope only after the human confirms the match on the
-  approver, and the new device activates only after the human confirms it there too; until then the enrollment
-  grants membership but no key. A mailbox that swaps
+  approver, and the new device activates only after the human confirms it there too. Until the approver's signed
+  confirmation, the enrollment makes the device a **pending** member: it gets no GK envelope from anyone, including
+  when another device starts a new epoch. A mailbox that swaps
   keys, shows another group, or substitutes a competing enrollment (for example one signed by a device removed after
   the invite) is caught. A mismatch cancels on both sides; the approver removes the half-enrolled device.
 - The **recovery key** (256 bits, shown once at `sync init`) derives both a key that unwraps GK and a signing key
@@ -173,7 +175,8 @@ hash. Because each op names the hash of the one before it, that hash pins the de
 below that seq is accepted only if it lies on the chain ending at the pinned hash, and every op past it is refused, including a delayed op it really wrote before removal (that one is lost, which is the safe side).
 
 The removed device keeps what it already decrypted. Nobody can know exactly what it read, so the command lists every
-credential it could have read (everything in the group during the epochs it held) and the right step for each, taken
+credential it could have read (since every epoch's GK unlocks the earlier ones, that is every credential the group
+held up to the removal) and the right step for each, taken
 from the provider data:
 
 - revoke by API and reconnect where the provider has a per-token revoke;
@@ -264,7 +267,8 @@ addition gmail search-messages -a work …     # runs on the broker
   browser session. Every request is signed by the client's device key, and only HTTPS (or loopback) is accepted.
   Device-key clients reach only the call, tools, search and describe endpoints, and only for accounts they were
   granted. Activity, the call log, settings and account management stay behind the human browser session, which
-  only the single-use link `addition serve` prints to its own terminal can start, as
+  only the single-use link `addition serve` prints to its own terminal can start (on H2, the hosted account login
+  with a fresh passkey check plays that role), as
   `docs/ui-plan.md` §5 requires.
 - **Calls:** `addition call` and curated tools send the request to the broker. The broker runs the normal proxy
   engine, so host lists, path rules, the echo guard and the call log apply there, attributed to the client device.
@@ -287,7 +291,7 @@ Because every mode uses the same vault and protocol, a move is always "enroll, s
 | Local → H1 | `sync move <hosted-url>`. Data stays end-to-end sealed. |
 | H1 → self-hosted | `sync move <your-url>` |
 | Local → broker (yours or H2) | the broker joins your group (or you `vault import` into it), then `remote login` the clients |
-| H2 → local | if the hosted broker is in your sync group: enroll a laptop, let it sync, reconnect on the laptop any rotating account whose home is the broker, then `sync remove` the broker and rotate what it saw. If it is not, pick one. **Keep the tokens** (you trust what H2 held): export from the H2 account page (same bundle format and rules, after re-authenticating), `vault import` it, reconnect the rotating accounts the export skipped, then delete the H2 vault, which destroys its tenant keys and every client grant. **Rotate everything** (you do not): on H2, revoke what it holds following the §5.4 list, then delete the H2 vault and its grants, then connect each account fresh locally and rotate API tokens at their providers; export only the OAuth clients |
+| H2 → local | if the hosted broker is in your sync group: enroll a laptop, let it sync, reconnect on the laptop any rotating account whose home is the broker, then `sync remove` the broker and rotate what it saw. If it is not, pick one. **Keep the tokens** (you trust what H2 held): export from the H2 account page (same bundle format and rules, after re-authenticating), `vault import` it, reconnect the rotating accounts the export skipped, then delete the H2 vault, which destroys its tenant keys and every client grant. **Rotate everything** (you do not): export only the OAuth clients and `vault import` them, then on H2 revoke what it holds following the §5.4 list, then delete the H2 vault and its grants, then connect each account fresh locally and rotate API tokens (and, if you want, the OAuth client secrets) at their providers |
 | Any → nothing | `vault export`; every S1 device already has a full copy |
 
 You can always leave. No mode is the only copy of your data unless you made it so.
