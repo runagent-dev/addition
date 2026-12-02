@@ -88,6 +88,11 @@ func runExport(cmd *cobra.Command, d deps, o exportOptions) error {
 	}
 	defer closeTTY()
 	toStdout := o.output == "-"
+	if !toStdout {
+		if err := outsideDataDir(d.env, o.output); err != nil {
+			return err
+		}
+	}
 	if !toStdout && !o.force {
 		if _, err := os.Lstat(o.output); err == nil {
 			return &Error{Code: "file-exists", Exit: ExitUsage, Message: o.output + " exists; pass --force to replace it"}
@@ -145,6 +150,28 @@ func runExport(cmd *cobra.Command, d deps, o exportOptions) error {
 		return writeJSON(tty, summary)
 	}
 	return writeJSON(cmd.OutOrStdout(), summary)
+}
+
+// outsideDataDir refuses an output path in addition's data dir, where --force could replace the vault or its key.
+func outsideDataDir(env vault.Env, output string) error {
+	home, err := vault.ResolveHome(env)
+	if err != nil {
+		return nil
+	}
+	dir, err := filepath.Abs(filepath.Dir(output))
+	if err != nil {
+		return nil
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		home = resolved
+	}
+	if rel, err := filepath.Rel(home, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return &Error{Code: "bad-output", Exit: ExitUsage, Message: "the bundle cannot go in addition's data dir; write it somewhere else"}
+	}
+	return nil
 }
 
 func exportPassphrase(d deps, choose bool) (passphrase string, generated bool, err error) {
@@ -452,6 +479,12 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 		}
 		return root
 	}
+	tokenAccounts, err := apiKeyAccounts(ctx, tx, existingAccounts)
+	if err != nil {
+		return importPlan{}, err
+	}
+	// usesClient reports whether a's credentials came from the OAuth client of root; a token account's never did.
+	usesClient := func(a vault.Account, root string) bool { return rootOf(a.Provider) == root && !tokenAccounts[a.ID] }
 	inBundle := map[string]bool{}
 	for _, a := range p.Accounts {
 		inBundle[a.Provider+":"+a.Alias] = true
@@ -468,7 +501,7 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 		}
 		var stranded []string
 		for _, a := range existingAccounts {
-			if rootOf(a.Provider) == cl.Provider && !inBundle[a.Provider+":"+a.Alias] {
+			if usesClient(a, cl.Provider) && !inBundle[a.Provider+":"+a.Alias] {
 				stranded = append(stranded, a.Provider+":"+a.Alias)
 			}
 		}
@@ -479,7 +512,7 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 		case o.replace && p.ClientsOnly:
 			plan.clients = append(plan.clients, cl)
 			for _, a := range existingAccounts {
-				if rootOf(a.Provider) == cl.Provider {
+				if usesClient(a, cl.Provider) {
 					plan.needsReauth = append(plan.needsReauth, a)
 				}
 			}
@@ -522,6 +555,21 @@ func planImport(ctx context.Context, tx *vault.Tx, c *catalog.Catalog, p bundle.
 			"; nothing was imported. Pass --skip-existing to keep them, or --replace to take the bundle's"}
 	}
 	return plan, nil
+}
+
+func apiKeyAccounts(ctx context.Context, tx *vault.Tx, accounts []vault.Account) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	for _, a := range accounts {
+		cred, err := tx.GetCredential(ctx, a.ID)
+		if errors.Is(err, vault.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[a.ID] = cred.Kind == vault.KindAPIKey
+	}
+	return out, nil
 }
 
 func (plan importPlan) apply(ctx context.Context, tx *vault.Tx) (importSummary, error) {

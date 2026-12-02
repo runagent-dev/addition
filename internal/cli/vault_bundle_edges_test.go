@@ -187,3 +187,56 @@ func TestReplaceKeepsTheBundlesDefault(t *testing.T) {
 		t.Errorf("gmail default = %q, %v; want the bundle's gmail:work", d, err)
 	}
 }
+
+func TestExportNeverWritesIntoTheDataDir(t *testing.T) {
+	b := newBundleHarness(t)
+	home, err := vault.ResolveHome(b.deps.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b.wantError(b.run("vault", "export", "-o", filepath.Join(home, "addition.db"), "--force"), ExitUsage, "bad-output")
+	b.mustRun("accounts", "list")
+}
+
+// A token account under an identity root never used that root's OAuth client.
+func TestAClientReplaceLeavesTokenAccountsAlone(t *testing.T) {
+	b := newBundleHarness(t)
+	ctx := context.Background()
+	source, err := vault.Open(ctx, b.deps.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = source.PutOAuthClient(ctx, vault.OAuthClient{Provider: "github", ClientID: "Iv1.source", ClientSecret: "github-source-secret"})
+	source.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.secrets = append(b.secrets, "github-source-secret", "github-target-secret")
+	clients, passphrase, _ := b.export("--clients-only")
+
+	target := b.elsewhere()
+	b.runAt(target, "init", "--key-file")
+	s := openVaultAt(t, b.deps.env, target)
+	if err := s.PutOAuthClient(ctx, vault.OAuthClient{Provider: "github", ClientID: "Iv1.target", ClientSecret: "github-target-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	pat, err := s.CreateAccount(ctx, vault.Account{Provider: "github", Alias: "me", Subject: "7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutCredential(ctx, pat.ID, vault.Credential{Kind: vault.KindAPIKey, AccessToken: "ghp_targetpat000000000000000000000000"}); err != nil {
+		t.Fatal(err)
+	}
+	b.secrets = append(b.secrets, "ghp_targetpat000000000000000000000000")
+
+	if r := b.importAt(target, clients, passphrase, "--replace"); r.code != ExitOK {
+		t.Fatalf("clients-only --replace: exit %d, stderr %s", r.code, r.stderr)
+	}
+	if a, _ := s.GetAccount(ctx, "github", "me"); a.Status == vault.AccountNeedsReauth {
+		t.Error("a token account was marked needs-reauth by a client replace")
+	}
+	if cred, _ := s.GetCredential(ctx, pat.ID); cred.AccessToken == "" {
+		t.Error("the token account lost its token")
+	}
+}
