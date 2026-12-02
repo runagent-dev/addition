@@ -17,8 +17,8 @@ every tool; everyone gets a page showing what their agents did.
   checksum (§9). With no arguments, at a terminal, `addition` opens the UI (from U2). `npm i -g @addition/cli` puts `addition` on `PATH` for agents.
 - **Everything agents did is visible to the user and hidden from the agents** (§5, §6).
 
-Still true, and unchanged: no hosted component, no telemetry, no account with us, tokens never leave the vault in
-plaintext.
+Still true, and unchanged: no hosted component is required and no account with us is needed (the optional hosted
+pieces are in `docs/sync-plan.md`), no telemetry, tokens never leave the vault in plaintext.
 
 ## 2. Decisions
 
