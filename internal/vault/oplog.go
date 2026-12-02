@@ -285,6 +285,8 @@ func (o ops) journalOp(ctx context.Context, author string, e *journalEntry) (str
 func syncedCredential(c Credential, home string) *CredentialFields {
 	f := &CredentialFields{Kind: c.Kind, TokenType: c.TokenType, IssuerClientID: c.IssuerClientID}
 	switch {
+	case c.RefreshHome != "" && c.RefreshToken == "":
+		f.RefreshHome = c.RefreshHome
 	case c.Kind == KindAPIKey || c.RefreshToken == "":
 		f.AccessToken, f.ExpiresAt = c.AccessToken, c.ExpiresAt.UTC()
 	case c.RefreshPortable:

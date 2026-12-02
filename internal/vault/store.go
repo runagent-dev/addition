@@ -75,6 +75,9 @@ type Credential struct {
 	// RefreshPortable says the refresh token may leave this device: its provider does not rotate it.
 	// When false, the token stays on this device and no op carries it.
 	RefreshPortable bool
+	// RefreshHome is the device that keeps this credential's rotating refresh token when it is another
+	// one; this device then holds no refresh token and cannot refresh.
+	RefreshHome string
 }
 
 // ops holds the store operations shared by Store and Tx.
@@ -528,6 +531,8 @@ func normalizeCredential(c Credential) (Credential, error) {
 	c.TokenType = canonicalTokenType(c.TokenType)
 	if c.RefreshToken == "" {
 		c.RefreshPortable = false
+	} else {
+		c.RefreshHome = ""
 	}
 	return c, nil
 }
@@ -551,8 +556,8 @@ func (o ops) writeCredentialRow(ctx context.Context, accountID int64, c Credenti
 	}
 	_, err = o.q.ExecContext(ctx, `
 		INSERT INTO credentials (account_id, access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, kind,
-			issuer_client_id, refresh_portable)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			issuer_client_id, refresh_portable, refresh_home)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (account_id) DO UPDATE SET
 			access_token_encrypted = excluded.access_token_encrypted,
 			refresh_token_encrypted = excluded.refresh_token_encrypted,
@@ -562,8 +567,9 @@ func (o ops) writeCredentialRow(ctx context.Context, accountID int64, c Credenti
 			kind = excluded.kind,
 			issuer_client_id = excluded.issuer_client_id,
 			refresh_portable = excluded.refresh_portable,
+			refresh_home = excluded.refresh_home,
 			revision = credentials.revision + 1`,
-		accountID, access, refresh, c.TokenType, expires, o.timestamp(), c.Kind, c.IssuerClientID, c.RefreshPortable)
+		accountID, access, refresh, c.TokenType, expires, o.timestamp(), c.Kind, c.IssuerClientID, c.RefreshPortable, c.RefreshHome)
 	if isForeignKeyViolation(err) {
 		return fmt.Errorf("account %d: %w", accountID, ErrNotFound)
 	}
@@ -576,9 +582,9 @@ func (o ops) GetCredential(ctx context.Context, accountID int64) (Credential, er
 	var refresh, expires sql.NullString
 	err := o.q.QueryRowContext(ctx, `
 		SELECT access_token_encrypted, refresh_token_encrypted, token_type, expires_at, updated_at, revision, kind,
-			issuer_client_id, refresh_portable
+			issuer_client_id, refresh_portable, refresh_home
 		FROM credentials WHERE account_id = ?`, accountID).
-		Scan(&access, &refresh, &c.TokenType, &expires, &updated, &c.Revision, &c.Kind, &c.IssuerClientID, &c.RefreshPortable)
+		Scan(&access, &refresh, &c.TokenType, &expires, &updated, &c.Revision, &c.Kind, &c.IssuerClientID, &c.RefreshPortable, &c.RefreshHome)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, fmt.Errorf("credential for account %d: %w", accountID, ErrNotFound)
 	}

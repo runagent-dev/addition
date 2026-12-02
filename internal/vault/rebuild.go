@@ -30,10 +30,15 @@ const maxClockSkew = 24 * time.Hour
 // records they touch. One op that is malformed, dated too far ahead, or carries a refresh token of a
 // provider that rotates refuses the whole batch before anything is stored.
 func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPolicy) error {
+	return s.WithImmediateTx(ctx, func(tx *Tx) error { return tx.MergeOps(ctx, incoming, rotates) })
+}
+
+// MergeOps is Store.MergeOps inside a transaction the caller holds, so other sync state commits with it.
+func (t *Tx) MergeOps(ctx context.Context, incoming []Op, rotates RotationPolicy) error {
 	if rotates == nil {
 		return fmt.Errorf("%w: merging needs the providers' rotation policy", ErrInvalidOp)
 	}
-	limit := s.now().Add(maxClockSkew).UnixMilli()
+	limit := t.now().Add(maxClockSkew).UnixMilli()
 	canonical := make([]Op, len(incoming))
 	for i, op := range incoming {
 		var err error
@@ -42,41 +47,41 @@ func (s *Store) MergeOps(ctx context.Context, incoming []Op, rotates RotationPol
 		}
 	}
 	incoming = canonical
-	return s.WithImmediateTx(ctx, func(tx *Tx) error {
-		clients, err := tx.ListOAuthClients(ctx)
-		if err != nil {
+	clients, err := t.ListOAuthClients(ctx)
+	if err != nil {
+		return err
+	}
+	for _, op := range incoming {
+		if err := refuseEchoedClientSecret(op, clients); err != nil {
 			return err
 		}
-		var fresh []Op
-		for _, op := range incoming {
-			if err := refuseEchoedClientSecret(op, clients); err != nil {
-				return err
-			}
-			var held int
-			if err := tx.q.QueryRowContext(ctx, `SELECT count(*) FROM sync_ops WHERE author = ? AND seq = ?`, op.Author, op.Seq).Scan(&held); err != nil {
-				return err
-			}
-			if held > 0 || slices.ContainsFunc(fresh, func(f Op) bool { return f.Author == op.Author && f.Seq == op.Seq }) {
-				continue
-			}
-			if err := tx.bindConnection(ctx, op); err != nil {
-				return err
-			}
-			if err := tx.insertOp(ctx, op); err != nil {
-				return err
-			}
-			if err := tx.observeHLC(ctx, op.Body.HLC); err != nil {
-				return err
-			}
-			if op.Body.Kind == OpConnection {
-				if err := tx.recordHistory(ctx, op); err != nil {
-					return err
-				}
-			}
-			fresh = append(fresh, op)
+	}
+	var fresh []Op
+	for _, op := range incoming {
+		var held int
+		if err := t.q.QueryRowContext(ctx, `SELECT count(*) FROM sync_ops WHERE author = ? AND seq = ?`, op.Author, op.Seq).Scan(&held); err != nil {
+			return err
 		}
-		return tx.applyOps(ctx, fresh)
-	})
+		if held > 0 || slices.ContainsFunc(fresh, func(f Op) bool { return f.Author == op.Author && f.Seq == op.Seq }) {
+			continue
+		}
+		if err := t.bindConnection(ctx, op); err != nil {
+			return err
+		}
+		if err := t.insertOp(ctx, op); err != nil {
+			return err
+		}
+		if err := t.observeHLC(ctx, op.Body.HLC); err != nil {
+			return err
+		}
+		if op.Body.Kind == OpConnection {
+			if err := t.recordHistory(ctx, op); err != nil {
+				return err
+			}
+		}
+		fresh = append(fresh, op)
+	}
+	return t.applyOps(ctx, fresh)
 }
 
 // validateForeignOp checks an op from another device and returns it in its canonical encoding.
@@ -152,7 +157,7 @@ type scope struct {
 
 // materialize makes the tables in sc hold st, writing only rows that differ.
 func (o ops) materialize(ctx context.Context, st State, sc scope) error {
-	home, err := o.deviceID(ctx)
+	home, err := o.ownDeviceIDs(ctx)
 	if err != nil {
 		return err
 	}
@@ -206,7 +211,7 @@ func (o ops) materializeClients(ctx context.Context, want map[string]ClientRecor
 
 // materializeAccounts frees every alias that changes hands before taking any, so a batch that swaps or
 // moves aliases never trips over the unique alias of a row it is about to change.
-func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRecord, sc scope, home string) error {
+func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRecord, sc scope, home map[string]bool) error {
 	current, err := o.ListAccounts(ctx, "")
 	if err != nil {
 		return err
@@ -270,7 +275,7 @@ func (o ops) materializeAccounts(ctx context.Context, want map[string]AccountRec
 // materializeCredential stores the synced credential f of connection. This device's cached access token is
 // kept while the connection stays current; a refresh token kept home comes from the parked ones, and only
 // under the stamp it was issued with.
-func (o ops) materializeCredential(ctx context.Context, accountID int64, w AccountRecord, sameConnection bool, home string) error {
+func (o ops) materializeCredential(ctx context.Context, accountID int64, w AccountRecord, sameConnection bool, home map[string]bool) error {
 	f := w.Credential
 	existing, err := o.GetCredential(ctx, accountID)
 	held := err == nil
@@ -290,7 +295,9 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, w Accou
 		next.AccessToken, next.ExpiresAt = f.AccessToken, f.ExpiresAt
 	case f.RefreshToken != "":
 		next.RefreshToken, next.RefreshPortable = f.RefreshToken, true
-	case f.RefreshHome == home:
+	case !home[f.RefreshHome]:
+		next.RefreshHome = f.RefreshHome
+	default:
 		token, found, err := o.homeRefreshToken(ctx, w.RecordID, w.Provider, w.ConnectionID, f.IssuerClientID)
 		if err != nil {
 			return err
@@ -314,7 +321,8 @@ func (o ops) materializeCredential(ctx context.Context, accountID int64, w Accou
 
 func sameCredential(a, b Credential) bool {
 	return a.Kind == b.Kind && a.TokenType == b.TokenType && a.AccessToken == b.AccessToken && a.ExpiresAt.Equal(b.ExpiresAt) &&
-		a.RefreshToken == b.RefreshToken && a.IssuerClientID == b.IssuerClientID && a.RefreshPortable == b.RefreshPortable
+		a.RefreshToken == b.RefreshToken && a.IssuerClientID == b.IssuerClientID && a.RefreshPortable == b.RefreshPortable &&
+		a.RefreshHome == b.RefreshHome
 }
 
 func (o ops) materializeDefaults(ctx context.Context, want map[string]string, sc scope) error {

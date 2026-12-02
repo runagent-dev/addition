@@ -210,6 +210,8 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 			err = sealMigratedGenesis(ctx, tx, unlockKey)
 		case syncMigration:
 			err = migrateForSync(ctx, tx, unlockKey, now)
+		case mailboxMigration:
+			err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", "TEXT NOT NULL DEFAULT ''")
 		}
 		if err != nil {
 			return err
@@ -219,6 +221,18 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 		return err
 	}
 	return tx.Commit()
+}
+
+const mailboxMigration = 7
+
+// addColumnIfMissing adds a column once, so rerunning a migration over an upgraded table changes nothing.
+func addColumnIfMissing(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil || n > 0 {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+definition)
+	return err
 }
 
 // unlockOnce resolves the master key at most once for all the migrations that need it.
