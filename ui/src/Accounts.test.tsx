@@ -57,6 +57,7 @@ interface Sent {
 }
 
 let initialized: boolean;
+let secretsAllowed: boolean;
 let accountRows: object[];
 let clients: object[];
 let sent: Sent[];
@@ -70,6 +71,7 @@ function reply(status: number, body: unknown) {
 
 beforeEach(() => {
   initialized = true;
+  secretsAllowed = true;
   accountRows = [work];
   clients = [];
   sent = [];
@@ -87,7 +89,7 @@ beforeEach(() => {
       if (custom) return reply(...custom());
       switch (`${method} ${path}`) {
         case "GET /api/v1/setup":
-          return reply(200, { initialized, can_init: !initialized, problem: null, key_file_supported: true, master_key_from_env: false });
+          return reply(200, { initialized, can_init: !initialized, problem: null, key_file_supported: true, master_key_from_env: false, secrets_allowed: secretsAllowed });
         case "GET /api/v1/doctor":
           return reply(200, doctor);
         case "GET /api/v1/accounts":
@@ -247,7 +249,7 @@ test("removing asks first, warns about Google siblings, and revokes them only wh
   expect(container.textContent).toContain("Remove gmail:work?");
   await click(field<HTMLInputElement>("revoke"));
   expect(container.textContent).toContain("other Google apps");
-  await click(button("Remove gmail:work"));
+  await click(button("Revoke and remove gmail:work"));
   expect(attempts).toBe(1);
   expect(container.textContent).toContain("it would break: google-drive:work");
 
@@ -349,7 +351,7 @@ test("a removal whose revocation failed says the access may still work", async (
   await render();
   await click(button("Remove"));
   await click(field<HTMLInputElement>("revoke"));
-  await click(button("Remove gmail:work"));
+  await click(button("Revoke and remove gmail:work"));
 
   const text = container.textContent ?? "";
   expect(text).toContain("the revoke endpoint answered 503");
@@ -396,4 +398,77 @@ test("a vault the wizard cannot repair is explained, with doctor's fix and nothi
   expect(container.textContent).toContain("the master key is not available from its recorded source");
   expect(container.textContent).toContain("restore the master key");
   expect([...container.querySelectorAll("button")].some((b) => b.textContent === "Create the vault")).toBe(false);
+});
+
+test("unchecking revoke turns the action back into a plain remove", async () => {
+  answers.set("DELETE /api/v1/accounts/gmail:work?revoke=true", () => [
+    400,
+    { error: { code: "revoke-affects-other-apps", message: "it would break: google-drive:work" } },
+  ]);
+  answers.set("DELETE /api/v1/accounts/gmail:work", () => [
+    200,
+    { provider: "gmail", alias: "work", removed: true, revoked: false, revoke: { attempted: false, ok: false }, also_invalidated: [] },
+  ]);
+  await render();
+  await click(button("Remove"));
+  await click(field<HTMLInputElement>("revoke"));
+  await click(button("Revoke and remove gmail:work"));
+  expect(container.textContent).toContain("it would break");
+
+  await click(field<HTMLInputElement>("revoke"));
+  expect(container.textContent).not.toContain("Revoke for all of them");
+  expect(container.textContent).not.toContain("Revoke and remove");
+  await click(button("Remove gmail:work"));
+  expect(writes().map((w) => w.path)).toEqual(["/api/v1/accounts/gmail:work?revoke=true", "/api/v1/accounts/gmail:work"]);
+  expect(container.textContent).toContain("Removed gmail:work.");
+});
+
+test("over plain http on the network the page sends no secret and says why", async () => {
+  secretsAllowed = false;
+  await render();
+  const input = field<HTMLInputElement>("client-file");
+  Object.defineProperty(input, "files", { value: [new File(['{"installed":{}}'], "client_secret.json")] });
+  await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+  await settle();
+  await fill(field<HTMLSelectElement>("app"), "tokenapp");
+  await fill(field<HTMLInputElement>("alias"), "me");
+  await fill(field<HTMLInputElement>("token"), "pk_live_secret");
+  await click(button("Connect"));
+
+  expect(writes()).toEqual([]);
+  expect(container.textContent).toContain("plain http");
+});
+
+test("a pending sign-in is polled, so an outcome after the last event still shows", async () => {
+  vi.useFakeTimers();
+  let status: object = { status: "pending" };
+  answers.set("POST /api/v1/connections", () => [
+    200,
+    { authorization: { authorize_url: "https://accounts.example/auth?state=p", redirect_uri: "http://127.0.0.1:1/oauth/callback", expires_at: "", state: "p" } },
+  ]);
+  answers.set("GET /api/v1/connections/p", () => [200, status]);
+  await render();
+  await fill(field<HTMLInputElement>("alias"), "work");
+  await click(button("Connect"));
+  await changed();
+
+  status = { status: "connected", account: { provider: "gmail", alias: "work", identity: "me@example.com", method: "oauth2", scopes: [], created: false } };
+  await act(async () => vi.advanceTimersByTime(1000));
+  await settle();
+  expect(container.textContent).toContain("Connected gmail:work as me@example.com");
+  const polls = sent.filter((r) => r.path === "/api/v1/connections/p").length;
+  await act(async () => vi.advanceTimersByTime(30_000));
+  await settle();
+  expect(sent.filter((r) => r.path === "/api/v1/connections/p").length).toBe(polls);
+  vi.useRealTimers();
+});
+
+test("setup is read again when the vault changes, so init from elsewhere ends the wizard", async () => {
+  initialized = false;
+  window.location.hash = "";
+  await render();
+  expect(container.textContent).toContain("Set up Addition");
+  initialized = true;
+  await changed();
+  expect(container.textContent).not.toContain("Set up Addition");
 });

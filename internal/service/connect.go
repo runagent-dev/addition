@@ -28,7 +28,8 @@ type ConnectOptions struct {
 	Notices   io.Writer
 	// TokenFlagsConflict is set by the cli when both --token-stdin and --token-env were given.
 	TokenFlagsConflict bool
-	// RedirectURI, with NoBrowser, is the loopback callback a caller serves itself, http://127.0.0.1:<port>/<path>;
+	// RedirectURI, with NoBrowser, is the loopback callback a caller serves itself, http://127.0.0.1:<port>/<path>
+	// (or [::1], localhost);
 	// empty picks a free port for a redirect the person pastes back.
 	RedirectURI string
 }
@@ -259,7 +260,7 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 		}
 		redirectURI = fmt.Sprintf("http://127.0.0.1:%d/callback", port)
 	} else if !loopbackRedirect(redirectURI) {
-		return nil, usageError("the redirect URI must be http://127.0.0.1:<port>/<path>, the loopback redirect a Desktop app client allows")
+		return nil, usageError("the redirect URI must be http://127.0.0.1:<port>/<path> (or [::1], localhost), the loopback redirect a Desktop app client allows")
 	}
 	auth, err := oauth.NewAuthorization(t.provider.OAuth2, redirectURI, t.scopes)
 	if err != nil {
@@ -281,10 +282,15 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 	}, nil
 }
 
-// loopbackRedirect accepts only http://127.0.0.1:<port>/<path>, with nothing else in the URL.
+// loopbackRedirect accepts only http://<loopback>:<port>/<path>, the loopback being 127.0.0.1, [::1] or
+// localhost, with nothing else in the URL.
 func loopbackRedirect(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if u.Scheme != "http" || (host != "127.0.0.1" && host != "::1" && host != "localhost") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		!strings.HasPrefix(u.Path, "/") || u.String() != raw {
 		return false
 	}

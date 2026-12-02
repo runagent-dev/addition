@@ -87,11 +87,17 @@ func refuseCleartext(w http.ResponseWriter) {
 		"forward to loopback, or behind an HTTPS proxy with --https-proxy")
 }
 
+// setupAnswer is the vault's setup state, and whether this page may send a secret over its connection.
+type setupAnswer struct {
+	service.SetupStatus
+	SecretsAllowed bool `json:"secrets_allowed"`
+}
+
 // setup answers without the scrubber, which needs the vault open; its text is addition's own, as doctor's
 // vault and key checks are.
 func (s *Server) setup(w http.ResponseWriter, r *http.Request, _ string) {
 	status, err := s.svc.Setup(r.Context())
-	respond(w, status, err)
+	respond(w, setupAnswer{SetupStatus: status, SecretsAllowed: s.privateChannel(r)}, err)
 }
 
 // initVault runs `addition init`: the key goes to the OS keychain, or with key_file to master.key.
@@ -203,17 +209,23 @@ func callbackState(raw string) string {
 	return u.Query().Get("state")
 }
 
-// callbackURI is the loopback redirect that reaches this server from the person's browser: the port the
-// browser uses when it reached the UI on loopback (an SSH forward keeps it), else the port the server
-// listens on, if that is 127.0.0.1. Empty means no such address exists, and the redirect is pasted back.
+// callbackURI is the loopback redirect that reaches this server from the person's browser. When the browser
+// reached the UI on a loopback name, it is that name and port (an SSH forward keeps the port), so the callback
+// page is same-origin with the session and its cookie. Otherwise it is the loopback address the server
+// listens on, if any; empty means there is none, and the redirect is pasted back.
 func callbackURI(r *http.Request) string {
 	if host, port, err := net.SplitHostPort(r.Host); err == nil && port != "" {
-		if h := hostname(host); h == "127.0.0.1" || h == "localhost" {
-			return "http://127.0.0.1:" + port + callbackPath
+		switch h := hostname(host); h {
+		case "localhost", "127.0.0.1", "::1":
+			return "http://" + net.JoinHostPort(h, port) + callbackPath
 		}
 	}
-	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && addr.IP.To4() != nil && addr.IP.IsLoopback() {
-		return "http://127.0.0.1:" + strconv.Itoa(addr.Port) + callbackPath
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && addr.IP.IsLoopback() {
+		ip := "127.0.0.1"
+		if addr.IP.To4() == nil {
+			ip = "::1"
+		}
+		return "http://" + net.JoinHostPort(ip, strconv.Itoa(addr.Port)) + callbackPath
 	}
 	return ""
 }

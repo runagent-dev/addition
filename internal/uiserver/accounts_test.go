@@ -385,6 +385,12 @@ func TestSecretsAreRefusedOverCleartextOffLoopback(t *testing.T) {
 	if a.api.Requests() != 0 {
 		t.Error("a token sent over cleartext was verified")
 	}
+	if body := readBody(t, direct.get("/api/v1/setup", "Host", "box.tailnet.ts.net")); !strings.Contains(body, `"secrets_allowed":false`) {
+		t.Errorf("setup over cleartext on the network = %s, want secrets_allowed false", body)
+	}
+	if body := readBody(t, direct.get("/api/v1/setup")); !strings.Contains(body, `"secrets_allowed":true`) {
+		t.Errorf("setup on loopback = %s, want secrets_allowed true", body)
+	}
 	if resp := direct.doBody(http.MethodPost, "/api/v1/connections", `{"app":"gmail","alias":"x","method":"oauth2"}`,
 		"Host", "box.tailnet.ts.net", "Origin", "http://box.tailnet.ts.net"); resp.StatusCode != http.StatusOK {
 		t.Errorf("an OAuth start, which carries no secret: status %d", resp.StatusCode)
@@ -705,5 +711,31 @@ func TestTheWizardRepairsAHalfInitialisedVaultAndExplainsAKeyItCannotUse(t *test
 	}
 	if body := readBody(t, b.get("/api/v1/setup")); !strings.Contains(body, `"initialized":true`) || !strings.Contains(body, `"problem":null`) {
 		t.Errorf("setup after the repair = %s", body)
+	}
+}
+
+func TestTheRedirectFollowsTheLoopbackNameTheBrowserUses(t *testing.T) {
+	a := newAccountsFixture(t)
+	port := a.srv.URL[strings.LastIndex(a.srv.URL, ":"):]
+	for host, want := range map[string]string{
+		"localhost" + port: "http://localhost" + port + "/oauth/callback",
+		"127.0.0.1" + port: "http://127.0.0.1" + port + "/oauth/callback",
+		"[::1]" + port:     "http://[::1]" + port + "/oauth/callback",
+	} {
+		resp := a.b.doBody(http.MethodPost, "/api/v1/connections", `{"app":"gmail","alias":"x"}`, "Host", host, "Origin", "http://"+host)
+		body := readBody(t, resp)
+		a.bodies = append(a.bodies, body)
+		var started authorization
+		if err := json.Unmarshal([]byte(body), &started); err != nil || resp.StatusCode != http.StatusOK || started.Authorization.RedirectURI != want {
+			t.Errorf("Host %s: status %d, redirect_uri %q, want %q (%s)", host, resp.StatusCode, started.Authorization.RedirectURI, want, body)
+			continue
+		}
+		back := a.google.Consent(t, started.Authorization.AuthorizeURL)
+		if !strings.HasPrefix(back, want+"?") {
+			t.Errorf("Host %s: the provider sent the browser to %q", host, back)
+		}
+		if status, body := a.complete(a.b, back); status != http.StatusOK {
+			t.Errorf("Host %s: completing: %d %s", host, status, body)
+		}
 	}
 }

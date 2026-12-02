@@ -39,6 +39,8 @@ export interface Setup {
   problem: { summary: string; fix?: string } | null;
   key_file_supported: boolean;
   master_key_from_env: boolean;
+  // secrets_allowed is false when this page reaches the server over plain http on the network.
+  secrets_allowed: boolean;
 }
 
 export interface App {
@@ -138,7 +140,7 @@ export const getDoctor = (background = false) => getJSON<DoctorReport>("/api/v1/
 export const getAccounts = (background = false) => getJSON<Account[]>("/api/v1/accounts", background);
 export const eventsURL = "/api/v1/events";
 
-export const getSetup = () => getJSON<Setup>("/api/v1/setup", false);
+export const getSetup = (background = false) => getJSON<Setup>("/api/v1/setup", background);
 export const initVault = (keyFile: boolean) => request<object>("POST", "/api/v1/init", { key_file: keyFile });
 export const getApps = () => getJSON<App[]>("/api/v1/providers", false);
 export const getClients = (background = false) => getJSON<Client[]>("/api/v1/clients", background);

@@ -13,6 +13,8 @@ interface Overview {
   accountsError?: string;
   error?: string;
   connected: boolean;
+  // changes counts the stream's ready and change events, each a moment the vault may have changed.
+  changes: number;
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -22,7 +24,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // session is gone, one more check decides: a session the browser has since replaced keeps the page going; else
 // the page shows that the session ended and nothing is loaded or reopened again.
 function useOverview(): Overview {
-  const [state, setState] = useState<Overview>({ session: "loading", connected: false });
+  const [state, setState] = useState<Overview>({ session: "loading", connected: false, changes: 0 });
   const [stream, setStream] = useState(0);
   const requested = useRef(0);
   const applied = useRef(0);
@@ -113,10 +115,13 @@ function useOverview(): Overview {
     events.current = source;
     source.addEventListener("ready", () => {
       backoff.current.reset();
-      setState((s) => ({ ...s, connected: true }));
+      setState((s) => ({ ...s, connected: true, changes: s.changes + 1 }));
       void load(true);
     });
-    source.addEventListener("change", () => void load(true));
+    source.addEventListener("change", () => {
+      setState((s) => ({ ...s, changes: s.changes + 1 }));
+      void load(true);
+    });
     // A lost stream may mean the session ended; a refresh answered 401 says so.
     source.addEventListener("error", () => {
       setState((s) => ({ ...s, connected: false }));
@@ -151,14 +156,40 @@ function usePage(): [Page, (page: Page) => void] {
   return [page, go];
 }
 
-// useSetup asks once whether the vault exists; an answer it cannot get leaves the pages as they are.
-function useSetup(): [Setup | null, () => Promise<void>] {
+// useSetup asks whether the vault opens: at start, whenever the vault may have changed (changes), and when the
+// window regains focus, so an init in another tab or the terminal shows. Only the newest answer is kept, and
+// one it cannot get leaves the pages as they are.
+function useSetup(changes: number): [Setup | null, () => Promise<void>] {
   const [setup, setSetup] = useState<Setup | null>(null);
-  const load = useCallback(() => getSetup().then(setSetup, () => setSetup(null)), []);
+  const latest = useRef(0);
+  const load = useCallback(async (background = false) => {
+    const seq = ++latest.current;
+    try {
+      const answer = await getSetup(background);
+      if (seq === latest.current) setSetup(answer);
+    } catch {
+      // The overview's own load reports a server that cannot answer.
+    }
+  }, []);
   useEffect(() => {
     void load();
   }, [load]);
-  return [setup, load];
+  useEffect(() => {
+    if (changes > 0) void load(true);
+  }, [changes, load]);
+  useEffect(() => {
+    const again = () => void load(true);
+    window.addEventListener("focus", again);
+    return () => window.removeEventListener("focus", again);
+  }, [load]);
+  return [setup, () => load()];
+}
+
+// secretsAllowedHere is the browser's own view of the server's rule, for before the server has said: a secret
+// goes only over https or to a loopback name.
+function secretsAllowedHere(): boolean {
+  const host = window.location.hostname;
+  return window.location.protocol === "https:" || host === "localhost" || host === "127.0.0.1" || host === "[::1]";
 }
 
 // Backoff runs one delayed retry at a time, waiting 1 s and doubling to 60 s until reset, so a proxy that
@@ -189,7 +220,7 @@ class Backoff {
 export function App() {
   const overview = useOverview();
   const [page, go] = usePage();
-  const [setup, reloadSetup] = useSetup();
+  const [setup, reloadSetup] = useSetup(overview.changes);
   const live = overview.session === "live";
   const wizard = live && setup !== null && !setup.initialized;
   const finishWizard = async () => {
@@ -215,12 +246,12 @@ export function App() {
         )}
         {live && <span className={`pill ${overview.connected ? "pill-live" : "pill-off"}`}>{overview.connected ? "Live" : "Reconnecting"}</span>}
       </header>
-      <main>{wizard && setup ? <Wizard setup={setup} onDone={finishWizard} /> : body(overview, page)}</main>
+      <main>{wizard && setup ? <Wizard setup={setup} onDone={finishWizard} /> : body(overview, page, setup?.secrets_allowed ?? secretsAllowedHere())}</main>
     </div>
   );
 }
 
-function body(overview: Overview, page: Page) {
+function body(overview: Overview, page: Page, secretsAllowed: boolean) {
   switch (overview.session) {
     case "loading":
       return <p className="muted">Loading…</p>;
@@ -251,7 +282,12 @@ function body(overview: Overview, page: Page) {
     return (
       <>
         {overview.error && <p className="banner banner-fail">{overview.error}</p>}
-        <AccountsPage accounts={overview.accounts ?? []} error={overview.accountsError} changed={overview.doctor} />
+        <AccountsPage
+          accounts={overview.accounts ?? []}
+          error={overview.accountsError}
+          changed={overview.doctor}
+          secretsAllowed={secretsAllowed}
+        />
       </>
     );
   }

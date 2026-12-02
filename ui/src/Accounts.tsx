@@ -43,7 +43,17 @@ function connectedText(c: Connection) {
 
 // AccountsPage manages OAuth clients and accounts. changed is new whenever the vault changed, so the
 // client list is read again.
-export function AccountsPage({ accounts, error, changed }: { accounts: Account[]; error?: string; changed: unknown }) {
+export function AccountsPage({
+  accounts,
+  error,
+  changed,
+  secretsAllowed,
+}: {
+  accounts: Account[];
+  error?: string;
+  changed: unknown;
+  secretsAllowed: boolean;
+}) {
   const [apps, setApps] = useState<App[]>([]);
   const [appsError, setAppsError] = useState<string>();
   const [clients, setClients] = useState<Client[]>([]);
@@ -70,19 +80,31 @@ export function AccountsPage({ accounts, error, changed }: { accounts: Account[]
   return (
     <>
       {appsError && <p className="banner banner-fail">Could not read the apps: {appsError}</p>}
-      <Clients apps={apps} clients={clients} onAdded={reloadClients} />
-      <Connect apps={apps} clients={clients} changed={changed} />
+      {!secretsAllowed && <p className="banner banner-warn">{cleartextExplanation}</p>}
+      <Clients apps={apps} clients={clients} onAdded={reloadClients} secretsAllowed={secretsAllowed} />
+      <Connect apps={apps} clients={clients} changed={changed} secretsAllowed={secretsAllowed} />
       <AccountList apps={apps} accounts={accounts} error={error} />
     </>
   );
 }
+
+const cleartextExplanation =
+  "This page reaches Addition over plain http on the network, where a token or client secret could be read on the way, " +
+  "so it sends neither. Open addition ui through an SSH forward to loopback, or behind an HTTPS proxy (--https-proxy).";
 
 // oauthRoots are the providers whose OAuth client the apps share, such as google.
 function oauthRoots(apps: App[]) {
   return [...new Set(apps.filter((a) => a.auth_methods.includes("oauth2")).map((a) => a.identity_root))];
 }
 
-function Clients({ apps, clients, onAdded }: { apps: App[]; clients: Client[]; onAdded: () => Promise<void> }) {
+interface ClientsProps {
+  apps: App[];
+  clients: Client[];
+  onAdded: () => Promise<void>;
+  secretsAllowed: boolean;
+}
+
+function Clients({ apps, clients, onAdded, secretsAllowed }: ClientsProps) {
   const roots = oauthRoots(apps);
   const [root, setRoot] = useState("");
   const [notice, setNotice] = useState<Notice>();
@@ -91,6 +113,11 @@ function Clients({ apps, clients, onAdded }: { apps: App[]; clients: Client[]; o
   const upload = async (input: HTMLInputElement) => {
     const file = input.files?.[0];
     if (!file) return;
+    if (!secretsAllowed) {
+      setNotice({ kind: "fail", text: cleartextExplanation });
+      input.value = "";
+      return;
+    }
     setNotice(undefined);
     try {
       const added = await addClient(chosen, file.name, await file.text());
@@ -160,7 +187,14 @@ interface Pending {
 
 // Connect connects an app with a token or through its sign-in page. A sign-in finished in another tab is
 // learned from its own status, asked again whenever the vault changes (changed).
-function Connect({ apps, clients, changed }: { apps: App[]; clients: Client[]; changed: unknown }) {
+interface ConnectProps {
+  apps: App[];
+  clients: Client[];
+  changed: unknown;
+  secretsAllowed: boolean;
+}
+
+function Connect({ apps, clients, changed, secretsAllowed }: ConnectProps) {
   const [appID, setAppID] = useState("");
   const [alias, setAlias] = useState("");
   const [method, setMethod] = useState("");
@@ -171,26 +205,54 @@ function Connect({ apps, clients, changed }: { apps: App[]; clients: Client[]; c
   const [notice, setNotice] = useState<Notice>();
   const app = apps.find((a) => a.id === appID) ?? apps[0];
   const how = method && app?.auth_methods.includes(method) ? method : app?.default_method;
+  const current = useRef<Pending>(undefined);
+  current.current = pending;
+
+  // learn asks what became of the sign-in and shows its outcome; it reports whether there was one.
+  const learn = useCallback(async (asked: Pending) => {
+    let result;
+    try {
+      result = await getConnectionStatus(asked.authorization.state);
+    } catch {
+      return false;
+    }
+    if (current.current !== asked) return true;
+    if (result.status === "connected") {
+      setPending(undefined);
+      setNotice({ kind: "ok", text: connectedText(result) });
+      return true;
+    }
+    if (result.status === "failed") {
+      setNotice({ kind: "fail", text: result.error?.message ?? "the sign-in failed" });
+      return true;
+    }
+    return false;
+  }, []);
 
   useEffect(() => {
+    if (pending) void learn(pending);
+  }, [changed, pending, learn]);
+
+  // Besides each vault change, a pending sign-in is asked after 1 s, doubling to 10 s, until it has an outcome
+  // or expires, so an outcome recorded after the last event still shows.
+  useEffect(() => {
     if (!pending) return;
-    let current = true;
-    getConnectionStatus(pending.authorization.state).then(
-      (result) => {
-        if (!current) return;
-        if (result.status === "connected") {
-          setPending(undefined);
-          setNotice({ kind: "ok", text: connectedText(result) });
-        } else if (result.status === "failed") {
-          setNotice({ kind: "fail", text: result.error?.message ?? "the sign-in failed" });
-        }
-      },
-      () => undefined,
-    );
-    return () => {
-      current = false;
+    const expires = Date.parse(pending.authorization.expires_at);
+    let delay = 1000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped || Date.now() > expires) return;
+      if ((await learn(pending)) || stopped) return;
+      delay = Math.min(delay * 2, 10_000);
+      timer = setTimeout(() => void poll(), delay);
     };
-  }, [changed, pending]);
+    timer = setTimeout(() => void poll(), delay);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [pending, learn]);
 
   // forget drops what was typed or started for the app or method being left, so a token goes only to its own app.
   const forget = () => {
@@ -211,7 +273,9 @@ function Connect({ apps, clients, changed }: { apps: App[]; clients: Client[]; c
     const sent = token;
     setToken("");
     try {
-      if (how === "api_key") {
+      if (how === "api_key" && !secretsAllowed) {
+        setNotice({ kind: "fail", text: cleartextExplanation });
+      } else if (how === "api_key") {
         setNotice({ kind: "ok", text: connectedText(await connectToken(app.id, alias, sent)) });
       } else {
         const started = await startOAuth(app.id, alias);
@@ -499,7 +563,15 @@ function ConfirmRemove({ account: a, root, onClose, onNotice }: { account: Accou
         <p className="muted">The token keeps working until you revoke it where you created it.</p>
       ) : (
         <label className="choice">
-          <input type="checkbox" name="revoke" checked={revoke} onChange={(e) => setRevoke(e.target.checked)} />
+          <input
+            type="checkbox"
+            name="revoke"
+            checked={revoke}
+            onChange={(e) => {
+              setRevoke(e.target.checked);
+              setSiblings(undefined);
+            }}
+          />
           Also revoke its access at {rootName}
         </label>
       )}
@@ -508,7 +580,7 @@ function ConfirmRemove({ account: a, root, onClose, onNotice }: { account: Accou
           {rootName} revokes the whole sign-in: other {rootName} apps connected for the same user lose access too. Addition asks before doing that.
         </p>
       )}
-      {siblings ? (
+      {revoke && siblings ? (
         <>
           <p className="banner banner-warn">{siblings}</p>
           <div className="actions">
@@ -523,7 +595,7 @@ function ConfirmRemove({ account: a, root, onClose, onNotice }: { account: Accou
       ) : (
         <div className="actions">
           <button type="button" className="danger" disabled={busy} onClick={() => void remove(false)}>
-            Remove {ref}
+            {revoke ? `Revoke and remove ${ref}` : `Remove ${ref}`}
           </button>
           <button type="button" onClick={onClose}>
             Cancel
