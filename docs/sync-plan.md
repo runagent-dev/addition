@@ -13,6 +13,35 @@ GitHub API key shown a single time) lives on one machine only. Losing that machi
 
 The goal: **connect once, use it everywhere, and still owe nobody your tokens.**
 
+### 1.1 The experience we are aiming for
+
+Every protocol rule below exists to make these moments true. If a rule breaks one, the rule is wrong.
+
+1. **First machine, nothing changes.** `addition init`, `client add google`, `connect gmail --as work`,
+   `connect clickup --as main` work exactly as today. Sync is off until you turn it on.
+2. **Turn on sync, once.** `addition sync init --mailbox ~/Sync/addition` (or your bucket, your server, or ours). You
+   get a recovery key to keep somewhere safe. That is the only secret you ever write down.
+3. **Add a server in under a minute.** On the laptop, `addition sync invite` prints a code. On the server,
+   `addition sync join <code>`. Both screens show the same few words; you confirm on both. Done: the server has the
+   Google client, Gmail, Drive, Calendar and the ClickUp key. No `client_secret.json` to copy, no key to find again.
+4. **The laptop can be closed.** The server has its own full, encrypted copy and keeps working. Its agents call
+   `addition gmail search-messages -a work` as if they had connected it there.
+5. **Connect anywhere, have it everywhere.** Connect Slack on a server; the laptop has it the next time it runs any
+   `addition` command (within the pull interval, or at once with `addition sync`).
+6. **Reinstall or lose every machine.** `addition sync join <mailbox> --recovery` with the recovery key brings
+   everything back. With sync off, `addition vault import` of an export does the same.
+7. **A box that should hold nothing** (CI, a shared or throwaway server): `addition remote login https://home` and
+   approve on the home machine. Calls work; the box never holds a token; `remote logout` ends it.
+8. **A machine is lost or compromised.** `addition sync remove <it>` cuts it off from everything new and walks you
+   through revoking or rotating what it could have read, provider by provider.
+9. **Hosted or not is a URL.** Moving the mailbox between a folder, your server and ours is one `sync move` plus one
+   `sync follow` per device. Nobody running a mailbox can read a token.
+10. **Agents see none of this.** They run the same commands as before. They cannot invite, approve, export, import or
+    remove devices; those need a person at a terminal.
+
+What we do not promise: a machine that already read a token cannot be made to forget it (8 is about rotation, not
+recall), and a rotating refresh token (none of today's providers) lives on one machine and is reached through it.
+
 ## 2. The shape: three layers, one rule
 
 **Rule:** a server stores only data it cannot read, unless the user deliberately runs it in a mode where it can
