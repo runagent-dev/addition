@@ -1,0 +1,506 @@
+package syncengine
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base32"
+	"encoding/hex"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/syncrypto"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+// InviteLifetime is how long an invite code works.
+const InviteLifetime = 15 * time.Minute
+
+const inviteVersion = 1
+
+// Invite is a one-time code the primary shows only on its terminal.
+type Invite struct {
+	Code    string    `json:"-"`
+	Expires time.Time `json:"expires_at"`
+}
+
+type storedInvite struct {
+	ID      string    `json:"id"`
+	Secret  []byte    `json:"secret"`
+	Expires time.Time `json:"expires"`
+	UsedBy  string    `json:"used_by,omitempty"`
+}
+
+type inviteCode struct {
+	group, head string
+	secret      []byte
+	location    string
+}
+
+var codeText = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+func (c inviteCode) text() string {
+	group, _ := hex.DecodeString(c.group)
+	head, _ := hex.DecodeString(c.head)
+	raw := append([]byte{inviteVersion}, group...)
+	raw = append(raw, head...)
+	raw = append(raw, c.secret...)
+	raw = append(raw, c.location...)
+	encoded := codeText.EncodeToString(raw)
+	var b strings.Builder
+	for i := 0; i < len(encoded); i += 4 {
+		if i > 0 {
+			b.WriteByte('-')
+		}
+		b.WriteString(encoded[i:min(i+4, len(encoded))])
+	}
+	return b.String()
+}
+
+func parseInvite(typed string) (inviteCode, error) {
+	clean := strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\n", "", "\r", "", "\t", "").Replace(typed))
+	raw, err := codeText.DecodeString(clean)
+	if err != nil || len(raw) < 81 || raw[0] != inviteVersion {
+		return inviteCode{}, ErrInvite
+	}
+	return inviteCode{group: hex.EncodeToString(raw[1:33]), head: hex.EncodeToString(raw[33:65]), secret: raw[65:81], location: string(raw[81:])}, nil
+}
+
+func inviteID(secret []byte) string {
+	return hex.EncodeToString(syncrypto.DeriveKey(secret, "addition-sync-invite-id/v1", 16))
+}
+
+func inviteMACKey(secret []byte) []byte {
+	return syncrypto.DeriveKey(secret, "addition-sync-invite-mac/v1", 32)
+}
+
+func joinMAC(secret []byte, r JoinRequest) []byte {
+	return syncrypto.MAC(inviteMACKey(secret), append([]byte(joinDomain+"\x00"), r.marshal()...))
+}
+
+// current refreshes the chain from the mailbox and returns the line and this device's identity.
+func (e *Engine) current(ctx context.Context) (Config, membership.Resolution, identity, error) {
+	cfg, err := e.config(ctx)
+	if err != nil {
+		return cfg, membership.Resolution{}, identity{}, err
+	}
+	changes, names, err := e.readChanges(ctx, cfg.Group)
+	if err != nil {
+		return cfg, membership.Resolution{}, identity{}, err
+	}
+	res, _, err := e.refreshChain(ctx, cfg, changes)
+	if err != nil {
+		return cfg, res, identity{}, err
+	}
+	if err := e.publishChanges(ctx, cfg, res, names); err != nil {
+		return cfg, res, identity{}, err
+	}
+	id, err := e.identity(ctx)
+	return cfg, res, id, err
+}
+
+// asPrimary refreshes and checks this device may change membership now.
+func (e *Engine) asPrimary(ctx context.Context) (Config, membership.Resolution, identity, error) {
+	cfg, res, id, err := e.current(ctx)
+	if err != nil {
+		return cfg, res, id, err
+	}
+	if res.Head().Primary != id.device.ID {
+		return cfg, res, id, ErrNotPrimary
+	}
+	if res.Halt != nil {
+		return cfg, res, id, ErrHalted
+	}
+	return cfg, res, id, nil
+}
+
+// Invite makes a one-time invite code for a new device.
+func (e *Engine) Invite(ctx context.Context) (Invite, error) {
+	cfg, res, _, err := e.asPrimary(ctx)
+	if err != nil {
+		return Invite{}, err
+	}
+	secret := make([]byte, 16)
+	if _, err := io.ReadFull(e.random, secret); err != nil {
+		return Invite{}, err
+	}
+	stored := storedInvite{ID: inviteID(secret), Secret: secret, Expires: e.now().Add(InviteLifetime).UTC()}
+	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var invites []storedInvite
+		if _, err := getJSON(ctx, tx, keyInvites, &invites); err != nil {
+			return err
+		}
+		invites = slices.DeleteFunc(invites, func(i storedInvite) bool { return e.now().After(i.Expires) && i.UsedBy == "" })
+		return putJSON(ctx, tx, keyInvites, append(invites, stored))
+	})
+	if err != nil {
+		return Invite{}, err
+	}
+	code := inviteCode{group: cfg.Group, head: res.Head().Head, secret: secret}
+	return Invite{Code: code.text(), Expires: stored.Expires}, nil
+}
+
+// Pairing is what both screens show: the device being added and the words to compare.
+type Pairing struct {
+	Device    string   `json:"device"`
+	Replaces  string   `json:"replaces,omitempty"`
+	Words     []string `json:"-"`
+	Confirmed bool     `json:"confirmed"`
+	Accepted  bool     `json:"accepted"`
+}
+
+func pairingWords(group, enroll string, m membership.Member) []string {
+	return syncrypto.Words([]byte(group), []byte(enroll), m.Exchange, m.Signing)
+}
+
+// RequestJoin posts this device's join request for an invite code; location is where this device reaches
+// the mailbox. A device the group removed rejoins with a new id, its request also signed by its old key.
+func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
+	invite, err := parseInvite(code)
+	if err != nil {
+		return err
+	}
+	cfg, found, err := LoadConfig(ctx, e.store)
+	if err != nil {
+		return err
+	}
+	if found && cfg.Group != invite.group {
+		return ErrConfigured
+	}
+	changes, _, err := e.readChanges(ctx, invite.group)
+	if err != nil {
+		return err
+	}
+	stored, _ := loadChain(ctx, e.store)
+	res, err := membership.Resolve(invite.group, append(stored.changes, changes...), stored.head)
+	if err != nil {
+		return ErrNoChain
+	}
+	if _, ok := res.At(invite.head); !ok {
+		return ErrNoChain
+	}
+	id, err := e.identity(ctx)
+	if err != nil {
+		return err
+	}
+	head := res.Head()
+	if head.Confirmed(id.device.ID) {
+		return ErrConfigured
+	}
+	req := JoinRequest{Group: invite.group, Invite: inviteID(invite.secret)}
+	var formerKey ed25519.PrivateKey
+	if _, removed := head.Removal(id.device.ID); removed {
+		old, oldKeys, err := e.store.RotateDevice(ctx)
+		if err != nil {
+			return err
+		}
+		req.Replaces, formerKey = old.ID, oldKeys.Ed25519
+		if id, err = e.identity(ctx); err != nil {
+			return err
+		}
+	}
+	req.Device = id.device.ID
+	req.Keys = id.member().PublicKeys
+	blob := joinBlob{T: blobJoin, Request: req, MAC: joinMAC(invite.secret, req)}
+	blob.Sig = syncrypto.Sign(id.keys.Ed25519, joinDomain, append(req.marshal(), blob.MAC...))
+	if formerKey != nil {
+		blob.FormerSig = syncrypto.Sign(formerKey, formerDomain, req.marshal())
+	}
+	name, err := e.box.Put(ctx, invite.group, encode(blob))
+	if err != nil {
+		return err
+	}
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		cfg := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name}}
+		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
+			return err
+		}
+		return saveChain(ctx, tx, res.Valid(), head.Head)
+	})
+}
+
+// JoinRequest as the primary sees it once it checked the request.
+type PendingJoin struct {
+	Name     string `json:"-"`
+	Device   string `json:"device"`
+	Replaces string `json:"replaces,omitempty"`
+	Enrolled bool   `json:"enrolled"`
+	Accepted bool   `json:"accepted"`
+}
+
+// JoinRequests lists the join requests that check out: a live invite of this primary (or one already
+// used by the same device), its MAC, the device's signature and, for a rejoin, its former key's.
+func (e *Engine) JoinRequests(ctx context.Context) ([]PendingJoin, error) {
+	cfg, res, _, err := e.asPrimary(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var invites []storedInvite
+	if _, err := getJSON(ctx, e.store, keyInvites, &invites); err != nil {
+		return nil, err
+	}
+	names, _, err := e.box.List(ctx, cfg.Group, "")
+	if err != nil {
+		return nil, err
+	}
+	head := res.Head()
+	signers := signingKeys(res)
+	var out []PendingJoin
+	for _, name := range names {
+		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
+			continue
+		}
+		data, err := e.box.Get(ctx, cfg.Group, name)
+		if err != nil || blobKind(data) != blobJoin {
+			continue
+		}
+		var b joinBlob
+		if decodeStrict(data, &b) != nil {
+			continue
+		}
+		req := b.Request
+		i := slices.IndexFunc(invites, func(inv storedInvite) bool { return inv.ID == req.Invite })
+		if i < 0 || req.Group != cfg.Group || !membership.ValidDeviceID(req.Device) {
+			continue
+		}
+		inv := invites[i]
+		if inv.UsedBy != "" && inv.UsedBy != req.Device || inv.UsedBy == "" && e.now().After(inv.Expires) {
+			continue
+		}
+		if !bytesEqual(b.MAC, joinMAC(inv.Secret, req)) || !syncrypto.Verify(req.Keys.Signing, joinDomain, append(req.marshal(), b.MAC...), b.Sig) {
+			continue
+		}
+		if req.Replaces != "" {
+			key, known := signers[req.Replaces]
+			if _, removed := head.Removal(req.Replaces); !known || !removed || !syncrypto.Verify(key, formerDomain, req.marshal(), b.FormerSig) {
+				continue
+			}
+		}
+		m, member := head.Member(req.Device)
+		_, removed := head.Removal(req.Device)
+		if removed || member && m.Status == membership.Confirmed || member && !m.PublicKeys.Equal(req.Keys) {
+			continue
+		}
+		p := PendingJoin{Name: name, Device: req.Device, Replaces: req.Replaces, Enrolled: member}
+		if member {
+			_, p.Accepted, err = e.findAccept(ctx, cfg, res, req.Device)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !slices.ContainsFunc(out, func(o PendingJoin) bool { return o.Device == p.Device }) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func bytesEqual(a, b []byte) bool { return len(a) > 0 && bytes.Equal(a, b) }
+
+// Enroll publishes the enroll change for a checked join request and returns the words to compare. The
+// device is pending: it holds no key and no authority. Enrolling an already pending device only repeats its words.
+func (e *Engine) Enroll(ctx context.Context, device string) (Pairing, error) {
+	pending, err := e.JoinRequests(ctx)
+	if err != nil {
+		return Pairing{}, err
+	}
+	i := slices.IndexFunc(pending, func(p PendingJoin) bool { return p.Device == device })
+	if i < 0 {
+		return Pairing{}, ErrNotPending
+	}
+	p := pending[i]
+	cfg, res, id, err := e.asPrimary(ctx)
+	if err != nil {
+		return Pairing{}, err
+	}
+	if !p.Enrolled {
+		req, err := e.joinRequest(ctx, cfg, p.Name)
+		if err != nil {
+			return Pairing{}, err
+		}
+		if err := e.useInvite(ctx, req.Invite, req.Device); err != nil {
+			return Pairing{}, err
+		}
+		dev := membership.Device{ID: req.Device, PublicKeys: req.Keys}
+		_, err = e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
+			c := res.Head().NewEnroll(dev, req.Replaces)
+			c.Sign(id.device.ID, id.keys.Ed25519)
+			return c, nil
+		})
+		if err != nil {
+			return Pairing{}, err
+		}
+		if cfg, res, _, err = e.current(ctx); err != nil {
+			return Pairing{}, err
+		}
+	}
+	return e.pairingFor(cfg, res, device)
+}
+
+func (e *Engine) pairingFor(cfg Config, res membership.Resolution, device string) (Pairing, error) {
+	head := res.Head()
+	m, ok := head.Member(device)
+	if !ok {
+		return Pairing{}, ErrNotPending
+	}
+	if m.Status == membership.Confirmed {
+		return Pairing{Device: device, Replaces: m.Replaces, Confirmed: true}, nil
+	}
+	return Pairing{Device: device, Replaces: m.Replaces, Words: pairingWords(cfg.Group, head.EnrolledBy(device), m)}, nil
+}
+
+func (e *Engine) joinRequest(ctx context.Context, cfg Config, name string) (JoinRequest, error) {
+	data, err := e.box.Get(ctx, cfg.Group, name)
+	if err != nil {
+		return JoinRequest{}, err
+	}
+	var b joinBlob
+	if err := decodeStrict(data, &b); err != nil {
+		return JoinRequest{}, err
+	}
+	return b.Request, nil
+}
+
+func (e *Engine) useInvite(ctx context.Context, id, device string) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var invites []storedInvite
+		if _, err := getJSON(ctx, tx, keyInvites, &invites); err != nil {
+			return err
+		}
+		i := slices.IndexFunc(invites, func(inv storedInvite) bool { return inv.ID == id })
+		if i < 0 || invites[i].UsedBy != "" && invites[i].UsedBy != device {
+			return ErrInvite
+		}
+		invites[i].UsedBy = device
+		return putJSON(ctx, tx, keyInvites, invites)
+	})
+}
+
+// PendingPairing is, on the primary, the words of a device it enrolled and whether it accepted.
+func (e *Engine) PendingPairing(ctx context.Context, device string) (Pairing, error) {
+	cfg, res, _, err := e.current(ctx)
+	if err != nil {
+		return Pairing{}, err
+	}
+	p, err := e.pairingFor(cfg, res, device)
+	if err != nil || p.Confirmed {
+		return p, err
+	}
+	_, p.Accepted, err = e.findAccept(ctx, cfg, res, device)
+	return p, err
+}
+
+// MyPairing is, on a joining device, its own words once the primary enrolled it.
+func (e *Engine) MyPairing(ctx context.Context) (Pairing, bool, error) {
+	cfg, res, id, err := e.current(ctx)
+	if err != nil {
+		return Pairing{}, false, err
+	}
+	if _, ok := res.Head().Member(id.device.ID); !ok {
+		return Pairing{}, false, nil
+	}
+	p, err := e.pairingFor(cfg, res, id.device.ID)
+	p.Accepted = cfg.Joining != nil && cfg.Joining.Accepted != ""
+	return p, err == nil, err
+}
+
+// Accept posts this device's signed acceptance of the change that enrolled it, once the person
+// confirmed the words here.
+func (e *Engine) Accept(ctx context.Context) error {
+	cfg, res, id, err := e.current(ctx)
+	if err != nil {
+		return err
+	}
+	head := res.Head()
+	m, ok := head.Member(id.device.ID)
+	if !ok || m.Status != membership.Pending {
+		return ErrNotPending
+	}
+	a := membership.Accept{Group: cfg.Group, Device: id.device.ID, Enroll: head.EnrolledBy(id.device.ID)}
+	a.Sign(id.keys.Ed25519)
+	name, err := e.box.Put(ctx, cfg.Group, encode(acceptBlob{T: blobAccept, Accept: a}))
+	if err != nil {
+		return err
+	}
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var c Config
+		if _, err := getJSON(ctx, tx, keyConfig, &c); err != nil {
+			return err
+		}
+		if c.Joining == nil {
+			c.Joining = &Joining{}
+		}
+		c.Joining.Accepted = name
+		return putJSON(ctx, tx, keyConfig, c)
+	})
+}
+
+func (e *Engine) findAccept(ctx context.Context, cfg Config, res membership.Resolution, device string) (membership.Accept, bool, error) {
+	head := res.Head()
+	m, ok := head.Member(device)
+	if !ok {
+		return membership.Accept{}, false, nil
+	}
+	names, _, err := e.box.List(ctx, cfg.Group, "")
+	if err != nil {
+		return membership.Accept{}, false, err
+	}
+	for _, name := range names {
+		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
+			continue
+		}
+		data, err := e.box.Get(ctx, cfg.Group, name)
+		if err != nil || blobKind(data) != blobAccept {
+			continue
+		}
+		var b acceptBlob
+		if decodeStrict(data, &b) != nil {
+			continue
+		}
+		a := b.Accept
+		if a.Group == cfg.Group && a.Device == device && a.Enroll == head.EnrolledBy(device) && a.Verify(m.Signing) {
+			return a, true, nil
+		}
+	}
+	return membership.Accept{}, false, nil
+}
+
+// Confirm publishes the confirm change and the new device's envelope. It requires the device's acceptance,
+// so no key is sealed to a device before both sides confirmed.
+func (e *Engine) Confirm(ctx context.Context, device string) error {
+	cfg, res, id, err := e.asPrimary(ctx)
+	if err != nil {
+		return err
+	}
+	if m, ok := res.Head().Member(device); !ok || m.Status != membership.Pending {
+		return ErrNotPending
+	}
+	accept, found, err := e.findAccept(ctx, cfg, res, device)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrNotAccepted
+	}
+	_, err = e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
+		head := res.Head()
+		gk, ok := e.groupKeys(res, id)[head.Epoch]
+		if !ok {
+			return membership.Change{}, ErrNotMember
+		}
+		c, err := head.NewConfirm(e.random, accept, gk)
+		if err != nil {
+			return membership.Change{}, err
+		}
+		c.Sign(id.device.ID, id.keys.Ed25519)
+		return c, nil
+	})
+	if err != nil {
+		return err
+	}
+	_, _, _, err = e.current(ctx)
+	return err
+}

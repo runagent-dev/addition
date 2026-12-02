@@ -1,0 +1,299 @@
+// Package syncengine runs encrypted sync for one device: it keeps the membership chain, seals this device's
+// ops for the mailbox and opens everyone else's, enforces cutoffs and equivocation, and pairs devices.
+// docs/sync-plan.md §5 is the design; §5.8 pins what this package adds.
+package syncengine
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/mailbox"
+	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/syncrypto"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+// MailboxFolder is the chain's mailbox label for a folder; each device keeps its own path to it.
+const MailboxFolder = "folder"
+
+var (
+	// ErrNotConfigured is a vault in no sync group.
+	ErrNotConfigured = errors.New("sync is not set up on this device; run `addition sync init` or `addition sync join`")
+	ErrConfigured    = errors.New("this device is already in a sync group")
+	// ErrNotPrimary is a membership command on a device that is not the primary.
+	ErrNotPrimary = errors.New("only the primary device changes membership; run this on the primary, or hand the role over")
+	ErrHalted     = errors.New("membership is halted: the primary signed two different changes on one parent; run `addition sync primary --take` from a device you trust")
+	ErrNotMember  = errors.New("this device is not a confirmed member of the sync group")
+	ErrNoDevice   = errors.New("no such device in the sync group")
+	ErrAmbiguous  = errors.New("that names more than one device; give more of its id")
+	// ErrWrongRecoveryKey is a recovery key that is not this group's.
+	ErrWrongRecoveryKey = errors.New("that recovery key does not belong to this sync group")
+	ErrInvite           = errors.New("that is not a valid invite code")
+	ErrNoChain          = errors.New("the mailbox does not hold this group's membership chain yet; wait for your folder tool to deliver it, then retry")
+	ErrNotPending       = errors.New("no pending join for that device")
+	ErrNotAccepted      = errors.New("the new device has not accepted yet; confirm the words there first")
+	// ErrSelf is a membership command naming this device where it cannot.
+	ErrSelf = errors.New("that is this device; hand the primary role to another device first")
+)
+
+// Engine is sync for one vault and one mailbox.
+type Engine struct {
+	store   *vault.Store
+	box     mailbox.Mailbox
+	rotates vault.RotationPolicy
+	now     func() time.Time
+	random  io.Reader
+}
+
+type Options struct {
+	Store   *vault.Store
+	Mailbox mailbox.Mailbox
+	// Rotates says which providers rotate refresh tokens; such a token never enters an op.
+	Rotates vault.RotationPolicy
+	Now     func() time.Time
+	Random  io.Reader
+}
+
+func New(o Options) *Engine {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Random == nil {
+		o.Random = rand.Reader
+	}
+	return &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, now: o.Now, random: o.Random}
+}
+
+// Config is the device-local sync setup: the group and where this device reaches its mailbox.
+type Config struct {
+	Group    string    `json:"group"`
+	Location string    `json:"location"`
+	LastPull time.Time `json:"last_pull,omitzero"`
+	// Joining is set from a join request until the device is confirmed.
+	Joining *Joining `json:"joining,omitempty"`
+}
+
+type Joining struct {
+	Request  string `json:"request"`
+	Accepted string `json:"accepted,omitempty"`
+}
+
+const (
+	keyConfig    = "config"
+	keyChanges   = "changes"
+	keyHead      = "head"
+	keyInvites   = "invites"
+	keyProofs    = "proofs"
+	keyExposed   = "exposed"
+	keyHeard     = "heard"
+	keyObserved  = "observed"
+	keyRepublish = "republished"
+	keyRefused   = "refused"
+)
+
+// LoadConfig reads the device's sync setup; found is false when sync is not set up.
+func LoadConfig(ctx context.Context, store *vault.Store) (Config, bool, error) {
+	var c Config
+	found, err := getJSON(ctx, store, keyConfig, &c)
+	return c, found, err
+}
+
+type valueStore interface {
+	SyncValue(ctx context.Context, key string) (string, bool, error)
+	SetSyncValue(ctx context.Context, key, value string) error
+}
+
+func getJSON(ctx context.Context, s valueStore, key string, into any) (bool, error) {
+	raw, found, err := s.SyncValue(ctx, key)
+	if err != nil || !found {
+		return false, err
+	}
+	if err := json.Unmarshal([]byte(raw), into); err != nil {
+		return false, fmt.Errorf("%w: sync state %s is malformed", vault.ErrCorrupt, key)
+	}
+	return true, nil
+}
+
+func putJSON(ctx context.Context, s valueStore, key string, v any) error {
+	return s.SetSyncValue(ctx, key, string(encode(v)))
+}
+
+func (e *Engine) config(ctx context.Context) (Config, error) {
+	c, found, err := LoadConfig(ctx, e.store)
+	if err == nil && !found {
+		err = ErrNotConfigured
+	}
+	return c, err
+}
+
+// chain is the membership this device keeps: every valid change it has seen and the head it follows.
+type chain struct {
+	changes []membership.Change
+	head    string
+}
+
+func loadChain(ctx context.Context, s valueStore) (chain, error) {
+	var raw [][]byte
+	if _, err := getJSON(ctx, s, keyChanges, &raw); err != nil {
+		return chain{}, err
+	}
+	var c chain
+	for _, data := range raw {
+		change, err := membership.Parse(data)
+		if err != nil {
+			return chain{}, fmt.Errorf("%w: a stored membership change is malformed", vault.ErrCorrupt)
+		}
+		c.changes = append(c.changes, change)
+	}
+	head, _, err := s.SyncValue(ctx, keyHead)
+	c.head = head
+	return c, err
+}
+
+func saveChain(ctx context.Context, s valueStore, changes []membership.Change, head string) error {
+	raw := make([][]byte, 0, len(changes))
+	for _, c := range changes {
+		raw = append(raw, c.Marshal())
+	}
+	if err := putJSON(ctx, s, keyChanges, raw); err != nil {
+		return err
+	}
+	return s.SetSyncValue(ctx, keyHead, head)
+}
+
+// resolution resolves the stored chain.
+func (e *Engine) resolution(ctx context.Context, cfg Config) (membership.Resolution, error) {
+	c, err := loadChain(ctx, e.store)
+	if err != nil {
+		return membership.Resolution{}, err
+	}
+	return membership.Resolve(cfg.Group, c.changes, c.head)
+}
+
+// identity is this device's id and keys.
+type identity struct {
+	device vault.Device
+	keys   vault.DeviceKeys
+}
+
+func (e *Engine) identity(ctx context.Context) (identity, error) {
+	dev, err := e.store.Device(ctx)
+	if err != nil {
+		return identity{}, err
+	}
+	keys, err := e.store.DeviceKeys(ctx)
+	return identity{device: dev, keys: keys}, err
+}
+
+func (id identity) member() membership.Device {
+	return membership.Device{ID: id.device.ID, PublicKeys: membership.PublicKeys{Exchange: id.device.X25519Public, Signing: id.device.Ed25519Public}}
+}
+
+// groupKeys opens every epoch key this device can reach on the line.
+func (e *Engine) groupKeys(res membership.Resolution, id identity) map[int64]syncrypto.GroupKey {
+	keys, _ := res.GroupKeys(id.device.ID, id.keys.X25519)
+	return keys
+}
+
+// readChanges reads every membership change in the mailbox.
+func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Change, []string, error) {
+	names, _, err := e.box.List(ctx, group, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []membership.Change
+	for _, name := range names {
+		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		data, err := e.box.Get(ctx, group, name)
+		if err != nil {
+			continue
+		}
+		if blobKind(data) != blobChange {
+			continue
+		}
+		var b changeBlob
+		if decodeStrict(data, &b) != nil {
+			continue
+		}
+		if c, err := membership.Parse(b.Change); err == nil {
+			out = append(out, c)
+		}
+	}
+	return out, names, nil
+}
+
+// refreshChain merges the mailbox's changes into the stored chain and follows the resolved line. It
+// returns the resolution and the head it moved from.
+func (e *Engine) refreshChain(ctx context.Context, cfg Config, incoming []membership.Change) (membership.Resolution, string, error) {
+	var res membership.Resolution
+	var before string
+	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		c, err := loadChain(ctx, tx)
+		if err != nil {
+			return err
+		}
+		before = c.head
+		all := append(slices.Clone(c.changes), incoming...)
+		res, err = membership.Resolve(cfg.Group, all, c.head)
+		if errors.Is(err, membership.ErrNoGroup) {
+			return ErrNoChain
+		}
+		if err != nil {
+			return err
+		}
+		return saveChain(ctx, tx, res.Valid(), res.Head().Head)
+	})
+	return res, before, err
+}
+
+// publishChanges uploads every change on the line the mailbox lacks; anyone may, the bytes are signed.
+func (e *Engine) publishChanges(ctx context.Context, cfg Config, res membership.Resolution, present []string) error {
+	for _, c := range res.Line {
+		blob := encode(changeBlob{T: blobChange, Change: c.Marshal()})
+		if slices.Contains(present, mailbox.Name(blob)) {
+			continue
+		}
+		if _, err := e.box.Put(ctx, cfg.Group, blob); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addChange stores c, made on the head this device follows, under the writer lock: one change per parent.
+func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membership.Resolution) (membership.Change, error)) (membership.Change, error) {
+	var made membership.Change
+	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		c, err := loadChain(ctx, tx)
+		if err != nil {
+			return err
+		}
+		res, err := membership.Resolve(cfg.Group, c.changes, c.head)
+		if err != nil {
+			return err
+		}
+		if made, err = build(res); err != nil {
+			return err
+		}
+		next, err := membership.Resolve(cfg.Group, append(c.changes, made), c.head)
+		if err != nil {
+			return err
+		}
+		if next.Head().Head != made.Hash() {
+			return fmt.Errorf("%w: the new membership change does not follow the head", vault.ErrCorrupt)
+		}
+		return saveChain(ctx, tx, next.Valid(), made.Hash())
+	})
+	return made, err
+}

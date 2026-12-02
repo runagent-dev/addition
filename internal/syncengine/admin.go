@@ -1,0 +1,300 @@
+package syncengine
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"strings"
+
+	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/syncrypto"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+// Created is a new sync group: its id and this device.
+type Created struct {
+	Group  string
+	Device string
+	Pushed int
+}
+
+// Init creates a sync group with this device as its only member and primary and rk as its recovery key,
+// publishes the create to the mailbox at location, and uploads this device's ops.
+func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.RecoveryKey) (Created, error) {
+	if _, found, err := LoadConfig(ctx, e.store); err != nil || found {
+		if err == nil {
+			err = ErrConfigured
+		}
+		return Created{}, err
+	}
+	id, err := e.identity(ctx)
+	if err != nil {
+		return Created{}, err
+	}
+	create, _, err := membership.NewCreate(e.random, id.member(), id.keys.Ed25519, rk, MailboxFolder)
+	if err != nil {
+		return Created{}, err
+	}
+	group := create.Hash()
+	if _, err := e.box.Put(ctx, group, encode(changeBlob{T: blobChange, Change: create.Marshal()})); err != nil {
+		return Created{}, err
+	}
+	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if err := putJSON(ctx, tx, keyConfig, Config{Group: group, Location: location}); err != nil {
+			return err
+		}
+		return saveChain(ctx, tx, []membership.Change{create}, group)
+	})
+	if err != nil {
+		return Created{}, err
+	}
+	pushed, err := e.Push(ctx)
+	return Created{Group: group, Device: id.device.ID, Pushed: pushed}, err
+}
+
+// ResolveDevice finds the one device of the group whose id starts with prefix.
+func (e *Engine) ResolveDevice(ctx context.Context, prefix string) (string, error) {
+	cfg, err := e.config(ctx)
+	if err != nil {
+		return "", err
+	}
+	res, err := e.resolution(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	var ids []string
+	for _, c := range res.Line {
+		for _, m := range c.Members {
+			ids = append(ids, m.ID)
+		}
+	}
+	var match string
+	for _, id := range ids {
+		if prefix != "" && strings.HasPrefix(id, strings.ToLower(prefix)) && id != match {
+			if match != "" {
+				return "", ErrAmbiguous
+			}
+			match = id
+		}
+	}
+	if match == "" {
+		return "", ErrNoDevice
+	}
+	return match, nil
+}
+
+// Removed reports a removal: the device, the cutoff its ops end at, and the epoch that starts after it.
+type Removed struct {
+	Device string `json:"device"`
+	Seq    int64  `json:"cutoff_seq"`
+	Epoch  int64  `json:"epoch"`
+}
+
+// Remove cuts a device off: a remove change with its cutoff (its last op this primary accepted) and this
+// primary's view of every device, and a new epoch sealed to the remaining members and the recovery key.
+func (e *Engine) Remove(ctx context.Context, device string) (Removed, error) {
+	cfg, res, id, err := e.asPrimary(ctx)
+	if err != nil {
+		return Removed{}, err
+	}
+	if device == id.device.ID {
+		return Removed{}, ErrSelf
+	}
+	if _, ok := res.Head().Member(device); !ok {
+		return Removed{}, ErrNoDevice
+	}
+	cutoff, err := e.lastAccepted(ctx, device)
+	if err != nil {
+		return Removed{}, err
+	}
+	seen, err := e.seen(ctx)
+	if err != nil {
+		return Removed{}, err
+	}
+	made, err := e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
+		head := res.Head()
+		gk, ok := e.groupKeys(res, id)[head.Epoch]
+		if !ok {
+			return membership.Change{}, ErrNotMember
+		}
+		c, _, err := head.NewRemove(e.random, cutoff, seen, gk)
+		if err != nil {
+			return membership.Change{}, err
+		}
+		c.Sign(id.device.ID, id.keys.Ed25519)
+		return c, nil
+	})
+	if err != nil {
+		return Removed{}, err
+	}
+	if _, err := e.Sync(ctx); err != nil {
+		return Removed{}, err
+	}
+	return Removed{Device: device, Seq: cutoff.Seq, Epoch: made.Epoch}, nil
+}
+
+func (e *Engine) lastAccepted(ctx context.Context, device string) (membership.Position, error) {
+	headers, err := e.store.SyncHeadersOf(ctx, device)
+	if err != nil || len(headers) == 0 {
+		return membership.Position{Device: device}, err
+	}
+	last := headers[len(headers)-1]
+	return membership.Position{Device: device, Seq: last.Seq, Hash: last.Hash}, nil
+}
+
+func (e *Engine) seen(ctx context.Context) ([]membership.Position, error) {
+	latest, err := e.store.LatestSyncHeaders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []membership.Position
+	for _, h := range latest {
+		out = append(out, membership.Position{Device: h.Device, Seq: h.Seq, Hash: h.Hash})
+	}
+	return out, nil
+}
+
+// Handover makes another confirmed member the primary; from then on only it signs.
+func (e *Engine) Handover(ctx context.Context, device string) error {
+	cfg, res, id, err := e.asPrimary(ctx)
+	if err != nil {
+		return err
+	}
+	if !res.Head().Confirmed(device) || device == id.device.ID {
+		return ErrNoDevice
+	}
+	_, err = e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
+		c := res.Head().NewHandover(device)
+		c.Sign(id.device.ID, id.keys.Ed25519)
+		return c, nil
+	})
+	if err != nil {
+		return err
+	}
+	_, _, _, err = e.current(ctx)
+	return err
+}
+
+func recoveryMatches(head membership.State, rk syncrypto.RecoveryKey) bool {
+	return bytes.Equal(head.Recovery.Exchange, rk.Exchange().PublicKey().Bytes()) &&
+		bytes.Equal(head.Recovery.Signing, rk.Signer().Public().(ed25519.PublicKey))
+}
+
+// Take makes this device the primary and only member with the recovery key: a takeover numbered past
+// every takeover it knows, removing every other device at the last op this device accepted from it,
+// and a new epoch sealed to this device and the recovery key alone.
+func (e *Engine) Take(ctx context.Context, rk syncrypto.RecoveryKey) error {
+	cfg, res, _, err := e.current(ctx)
+	if err != nil {
+		return err
+	}
+	if !recoveryMatches(res.Head(), rk) {
+		return ErrWrongRecoveryKey
+	}
+	if err := e.take(ctx, cfg, rk); err != nil {
+		return err
+	}
+	_, err = e.Sync(ctx)
+	return err
+}
+
+func (e *Engine) take(ctx context.Context, cfg Config, rk syncrypto.RecoveryKey) error {
+	res, err := e.resolution(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	id, err := e.identity(ctx)
+	if err != nil {
+		return err
+	}
+	if _, removed := res.Head().Removal(id.device.ID); removed {
+		if _, _, err := e.store.RotateDevice(ctx); err != nil {
+			return err
+		}
+		if id, err = e.identity(ctx); err != nil {
+			return err
+		}
+	}
+	var cutoffs []membership.Position
+	for _, m := range res.Head().Members {
+		if m.ID == id.device.ID {
+			continue
+		}
+		p, err := e.lastAccepted(ctx, m.ID)
+		if err != nil {
+			return err
+		}
+		cutoffs = append(cutoffs, p)
+	}
+	seen, err := e.seen(ctx)
+	if err != nil {
+		return err
+	}
+	recoveryKeys, _ := res.GroupKeys(membership.RecoveryID, rk.Exchange())
+	_, err = e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
+		head := res.Head()
+		var number int64
+		for _, c := range res.Valid() {
+			number = max(number, c.Takeover)
+		}
+		gk, ok := recoveryKeys[head.Epoch]
+		if !ok {
+			return membership.Change{}, ErrWrongRecoveryKey
+		}
+		c, _, err := head.NewTakeover(e.random, id.member(), number+1, cutoffs, seen, gk)
+		if err != nil {
+			return membership.Change{}, err
+		}
+		c.Sign(membership.RecoveryID, rk.Signer())
+		return c, nil
+	})
+	if err != nil {
+		return err
+	}
+	_, _, _, err = e.current(ctx)
+	return err
+}
+
+// Recover joins a blank vault to the group with the recovery key alone, when no device is left: it reads
+// the chain and every op it can open with the recovery key, then takes the group over.
+func (e *Engine) Recover(ctx context.Context, rk syncrypto.RecoveryKey, group, location string) error {
+	if _, found, err := LoadConfig(ctx, e.store); err != nil || found {
+		if err == nil {
+			err = ErrConfigured
+		}
+		return err
+	}
+	changes, _, err := e.readChanges(ctx, group)
+	if err != nil {
+		return err
+	}
+	res, err := membership.Resolve(group, changes, "")
+	if err != nil {
+		return ErrNoChain
+	}
+	if !recoveryMatches(res.Head(), rk) {
+		return ErrWrongRecoveryKey
+	}
+	cfg := Config{Group: group, Location: location}
+	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
+			return err
+		}
+		return saveChain(ctx, tx, res.Valid(), res.Head().Head)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = e.pull(ctx, cfg, func(res membership.Resolution) map[int64]syncrypto.GroupKey {
+		keys, _ := res.GroupKeys(membership.RecoveryID, rk.Exchange())
+		return keys
+	})
+	if err != nil {
+		return err
+	}
+	if err := e.take(ctx, cfg, rk); err != nil {
+		return err
+	}
+	_, err = e.Sync(ctx)
+	return err
+}
