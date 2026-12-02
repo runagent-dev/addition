@@ -105,6 +105,12 @@ the vault, hash-chained and never with a token; if the record cannot be written,
 checks the chain); it needs you at a terminal, never an agent. Calls are kept 90 days (`addition log retention set <days>`).
 An agent can name itself with `ADDITION_AGENT`, which the log shows as claimed.
 
+Rather click than type? `addition ui` (or plain `addition` at a terminal) opens a local web page over the same vault:
+the `doctor` report and your accounts, updated live while agents work. It listens on 127.0.0.1 only, and the login
+link goes to your terminal, works once and expires in 5 minutes; a second `addition ui` gives a new link to the running
+one. From a phone or another machine, forward the port over SSH or use `tailscale serve` with
+`--allow-host <name>`. Like `addition log`, it needs you at a terminal, never an agent.
+
 ### Coming
 
 These friendly commands are planned and do not exist yet; `addition call` reaches the same APIs today.

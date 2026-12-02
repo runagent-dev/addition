@@ -171,7 +171,11 @@ func (b *browser) do(method, path string, header ...string) *http.Response {
 	}
 	for i := 0; i+1 < len(header); i += 2 {
 		if header[i] == "Host" {
+			// The jar files cookies under the Host header, so a session is carried over to the other name by hand.
 			req.Host = header[i+1]
+			for _, c := range b.client.Jar.Cookies(req.URL) {
+				req.AddCookie(c)
+			}
 			continue
 		}
 		req.Header.Set(header[i], header[i+1])

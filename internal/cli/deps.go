@@ -70,8 +70,10 @@ var (
 const defaultProbeTimeout = service.DefaultProbeTimeout
 
 // service builds the service the commands call from these edges.
-func (d deps) service() *service.Service {
-	return service.New(service.Deps{
+func (d deps) service() *service.Service { return service.New(d.serviceDeps()) }
+
+func (d deps) serviceDeps() service.Deps {
+	return service.Deps{
 		CatalogFS: d.catalogFS, GuideFS: d.guideFS, Env: d.env, HTTPClient: d.httpClient,
 		OpenBrowser: d.openBrowser, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
 		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
@@ -79,7 +81,7 @@ func (d deps) service() *service.Service {
 		BeforeCallLog: d.beforeCallLog, Caller: d.observeCaller,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true,
-	})
+	}
 }
 
 // terminalPrompter reads from the controlling terminal on fd.

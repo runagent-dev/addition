@@ -1,0 +1,146 @@
+package uiserver
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/runagent-dev/addition/internal/service"
+)
+
+// keepAliveEvery is how many quiet polls pass between SSE comments that keep proxies from closing the stream.
+const keepAliveEvery = 15
+
+var errSessionEnded = errors.New("session ended")
+
+// api routes /api/v1 for a live session. Every response is JSON in the CLI's shapes; none holds a token or
+// client secret, because the service returns none.
+func (s *Server) api(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	route, allowed := map[string]string{
+		"/api/v1/doctor":   http.MethodGet,
+		"/api/v1/accounts": http.MethodGet,
+		"/api/v1/events":   http.MethodGet,
+		"/api/v1/session":  http.MethodDelete,
+	}[r.URL.Path]
+	if !allowed {
+		writeAPIError(w, http.StatusNotFound, "not-found", "no such API route")
+		return
+	}
+	if r.Method != route {
+		w.Header().Set("Allow", route)
+		writeAPIError(w, http.StatusMethodNotAllowed, "method-not-allowed", "this route takes "+route)
+		return
+	}
+	switch r.URL.Path {
+	case "/api/v1/doctor":
+		s.doctor(w, r)
+	case "/api/v1/accounts":
+		accounts, err := s.svc.ListAccounts(r.Context())
+		respond(w, accounts, err)
+	case "/api/v1/events":
+		s.events(w, r, id)
+	case "/api/v1/session":
+		s.sessions.end(id)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// authenticate finds the request's live session, or answers 401.
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
+	cookie, err := r.Cookie(cookieName)
+	if err == nil {
+		switch s.sessions.touch(cookie.Value, s.now()) {
+		case sessionLive:
+			return cookie.Value, true
+		case sessionExpired:
+			writeAPIError(w, http.StatusUnauthorized, "session-expired", "the session ended after being idle; run addition ui for a new link")
+			return "", false
+		}
+	}
+	writeAPIError(w, http.StatusUnauthorized, "unauthenticated", "open the link that addition ui printed in your terminal")
+	return "", false
+}
+
+// doctor answers with the report even when it finds problems; that is what the page shows.
+func (s *Server) doctor(w http.ResponseWriter, r *http.Request) {
+	report, err := s.svc.Doctor(r.Context(), service.DoctorOptions{})
+	if report != nil {
+		respond(w, report, nil)
+		return
+	}
+	respond(w, nil, err)
+}
+
+// events streams server-sent events: ready once the vault is watched, change after any process commits to it,
+// and session-ended when the session idles out.
+func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeAPIError(w, http.StatusInternalServerError, "internal", "this connection cannot stream events")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	polls := 0
+	_ = s.svc.WatchVault(r.Context(), func(changed bool) error {
+		polls++
+		var err error
+		switch {
+		case s.sessions.check(id, s.now()) != sessionLive:
+			_, _ = fmt.Fprint(w, "event: session-ended\ndata: {}\n\n")
+			flusher.Flush()
+			return errSessionEnded
+		case polls == 1:
+			_, err = fmt.Fprint(w, "event: ready\ndata: {}\n\n")
+		case changed:
+			_, err = fmt.Fprint(w, "event: change\ndata: {\"topic\":\"vault\"}\n\n")
+		case polls%keepAliveEvery == 0:
+			_, err = fmt.Fprint(w, ": keep-alive\n\n")
+		}
+		flusher.Flush()
+		return err
+	})
+}
+
+func respond(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		var typed *service.Error
+		if !errors.As(err, &typed) {
+			typed = &service.Error{Code: "internal", Message: "the UI server failed", Exit: service.ExitInternal}
+		}
+		writeAPIError(w, httpStatus(typed), typed.Code, typed.Message)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+// httpStatus maps a service failure's exit code to the HTTP status the API answers with.
+func httpStatus(e *service.Error) int {
+	switch e.Exit {
+	case service.ExitUsage:
+		return http.StatusBadRequest
+	case service.ExitNeedsConnect:
+		return http.StatusConflict
+	case service.ExitUpstreamClient, service.ExitUpstreamServer:
+		return http.StatusBadGateway
+	case service.ExitPolicyDenied:
+		return http.StatusForbidden
+	}
+	return http.StatusInternalServerError
+}
+
+// writeAPIError writes the CLI's error envelope; these codes are the HTTP API's, not exit codes an agent sees.
+func writeAPIError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]map[string]string{"error": {"code": code, "message": message}})
+}

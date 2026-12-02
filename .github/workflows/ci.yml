@@ -36,7 +36,17 @@ jobs:
         run: |
           node --test
           npm pack --dry-run
+      # The web app that `addition ui` embeds: its tests and its production build, from the pinned lockfile.
+      - name: ui
+        shell: bash
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+          grep -q 'name="addition-ui" content="spa"' ../internal/uiserver/dist/app/index.html
       # A broken release config, installer or non-reproducible build must fail here, not on the first tag.
+      # The snapshot embeds the web app the ui step just built, as a release does.
       - name: release config and installer
         shell: bash
         run: |
@@ -48,6 +58,7 @@ jobs:
             goreleaser release --snapshot --clean --skip=publish
             mkdir /smoke && tar -xzf dist/addition_linux_amd64.tar.gz -C /smoke
             /smoke/addition version | grep -q "\"commit\":\"[0-9a-f]\{40\}\""
+            grep -q "name=\"addition-ui\" content=\"spa\"" /smoke/addition || { echo "the release binary lacks the web app"; exit 1; }
             sha256sum dist/*.tar.gz dist/*.zip dist/checksums.txt > /tmp/first.sums
             goreleaser release --snapshot --clean --skip=publish
             sha256sum dist/*.tar.gz dist/*.zip dist/checksums.txt | diff /tmp/first.sums - ||

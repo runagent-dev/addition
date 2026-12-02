@@ -60,6 +60,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The web app that `addition ui` embeds; goreleaser picks it up from internal/uiserver/dist/app.
+      - name: build the web app
+        shell: bash
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          grep -q 'name="addition-ui" content="spa"' ../internal/uiserver/dist/app/index.html
       # No token reaches goreleaser; it only builds, and builds the tag that triggered this run.
       # dist/ comes back as a tar on stdout.
       - name: goreleaser build

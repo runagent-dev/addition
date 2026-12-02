@@ -337,6 +337,7 @@ func TestServesTheAppWithSecurityHeaders(t *testing.T) {
 		}
 	}
 	wantAPIError(t, b.get("/assets/missing.js"), http.StatusNotFound, "not-found")
+	wantAPIError(t, b.do(http.MethodPost, "/", "Origin", srv.URL), http.StatusMethodNotAllowed, "method-not-allowed")
 }
 
 func TestServesAStubPageWithoutBuiltAssets(t *testing.T) {

@@ -10,6 +10,7 @@ What addition is, how to think about it, and the first run: install, init, clien
 - **Two ways in.** Google apps connect with OAuth. Some apps, such as `github` and `clickup`, connect with a token the human creates (an API key or personal token): `addition connect clickup --as work --token-stdin`, no OAuth client needed (`addition guide connect`). Both are stored the same way and used through `addition call`.
 - **The vault** is one SQLite file under `$ADDITION_HOME`. Secrets in it (the OAuth client secret, access and refresh tokens, API tokens) are encrypted at the field level with a master key kept outside the file.
 - **Output contract.** Data commands print JSON on stdout. Exceptions: `addition guide` and `--help` print text, and `addition call` prints the upstream body exactly as received (JSON, raw text or nothing; see `addition guide call`). A failure prints `{"error":{"code","message"}}` on stderr and exits non-zero (`addition guide errors`). Commands never prompt unless stdin is a terminal.
+- **The user's own views.** `addition ui` (a local web page over the vault) and `addition log` are for the person at the terminal: run by you they exit 6, `human-only`. Suggest them to the user instead.
 
 ## First run
 

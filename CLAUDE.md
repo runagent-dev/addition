@@ -46,6 +46,8 @@ addition/
 ├── cmd/addition/           # main package; thin
 ├── npm/cli/                # @addition/cli: dependency-free Node shim that fetches the released binary
 ├── internal/               # all implementation packages (cli, catalog, vault, oauth, proxy, …)
+│   └── uiserver/           # `addition ui`: loopback server, sessions, /api/v1, embedded build of ui/
+├── ui/                     # the web UI (React + Vite + TypeScript, pinned lockfile); build lands in internal/uiserver/dist/app
 └── shared/                 # language-agnostic data, embedded into the binary
     ├── providers/          # provider config YAML
     ├── toolkits/           # tool definitions YAML (curated)
@@ -145,6 +147,8 @@ go vet ./...
 "$(go env GOROOT)/bin/gofmt" -l .   # must print nothing
 go run ./cmd/addition version
 go build -o addition ./cmd/addition
+go generate ./internal/uiserver   # build ui/ into the binary (npm ci + vite build); without it `addition ui` serves a stub page
+cd ui && npm ci --ignore-scripts && npm test && npm run build
 ```
 
 ---
@@ -156,6 +160,9 @@ go build -o addition ./cmd/addition
 - [ ] OAuth `state` validated and deleted after use (for code touching OAuth).
 - [ ] Audit row written for each sensitive event the PR touches.
 - [ ] No new network destination other than the provider APIs the user connected and the sync mailbox or broker the user configured.
+- [ ] UI server (`internal/uiserver`): listens on loopback unless `--host` with `--allow-host`; every request checks `Host` against the allow-list; state-changing requests check `Origin`; no CORS headers.
+- [ ] UI sessions: single-use, short-lived login codes from the launcher's secret; `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS); idle timeout; the login link goes only to the terminal.
+- [ ] No `/api/v1` route or SSE event returns a token or client secret (no-leak test); the server's service writes no local file.
 
 ---
 
