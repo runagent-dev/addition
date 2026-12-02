@@ -37,11 +37,13 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `upstream-error`, `unsupported-encoding` | 4 or 5 | Read the body on stdout; a compressed response is withheld |
 | `network`, `credential-echo` | 5 | Retry later |
 | `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
-| `vault-busy` | 1 | Retry |
+| `log-unavailable` | 1 | Nothing was sent; retry |
+| `vault-busy` | 1 | Another process holds the vault. A request may already have gone out (a renewal after a 401 can hit this): ask the user to check `addition log` before retrying a write |
+| `log-tampered` | 1 | The call log was changed outside addition: tell the user |
 | `not-initialized` | 2 | `addition init` |
 | `human-only`, `no-terminal` | 6 | Only a person at a terminal may run this: give the user the command |
 | `wrong-passphrase`, `bad-bundle`, `weak-passphrase`, `passphrase-mismatch`, `no-passphrase`, `bundle-too-large` | 2 | `addition guide vault` |
 | `import-conflict` | 2 | `--skip-existing` or `--replace` (`addition guide vault`) |
-| `unknown-account` | 2 | No such account: `addition accounts list` |
+| `unknown-account`, `unknown-call` | 2 | No such account or logged call |
 | `keychain-unavailable`, `no-master-key`, `wrong-master-key`, `invalid-master-key`, `key-file-unsupported` | 2 | Key problems: `addition guide troubleshooting` |
 | `insecure-key-file`, `insecure-home`, `relative-path`, `schema-too-new`, `invalid-account` | 2 | Fix permissions; absolute `ADDITION_HOME`; upgrade; `<app>:<alias>` |

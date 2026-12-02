@@ -324,7 +324,7 @@ func TestOpenUpgradesASchemaOneVault(t *testing.T) {
 	}
 	var version string
 	_ = db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version)
-	if version != "4" {
-		t.Errorf("schema_version = %s, want 4", version)
+	if version != "5" {
+		t.Errorf("schema_version = %s, want 5", version)
 	}
 }

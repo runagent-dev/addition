@@ -29,3 +29,10 @@ func SetAfterSnapshotClients(hook func()) (restore func()) {
 	afterSnapshotClients = hook
 	return func() { afterSnapshotClients = prev }
 }
+
+// SetCallPurgeBatch makes purges remove at most n rows per transaction, and returns a func restoring the previous size.
+func SetCallPurgeBatch(n int) (restore func()) {
+	prev := callPurgeBatch
+	callPurgeBatch = n
+	return func() { callPurgeBatch = prev }
+}

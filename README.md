@@ -99,6 +99,12 @@ Another machine, or a reinstall: `addition vault export -o vault.addb` seals the
 tokens (a ClickUp or GitHub token shown only once included) into one file under a passphrase shown once on your
 terminal; `addition vault import vault.addb` loads it there. Both need you at a terminal, never an agent.
 
+What did my agents do? Every `addition call` is recorded before it is sent, request and response in full, sealed in
+the vault, hash-chained and never with a token; if the record cannot be written, the call is not sent.
+`addition log` lists the calls newest first (`--follow` tails them, `log show <id>` prints one in full, `log verify`
+checks the chain); it needs you at a terminal, never an agent. Calls are kept 90 days (`addition log retention set <days>`).
+An agent can name itself with `ADDITION_AGENT`, which the log shows as claimed.
+
 ### Coming
 
 These friendly commands are planned and do not exist yet; `addition call` reaches the same APIs today.

@@ -54,7 +54,7 @@ func Init(ctx context.Context, env Env, opts InitOptions) (InitResult, error) {
 	if err := prepareDBFiles(home); err != nil {
 		return InitResult{}, err
 	}
-	db, err := openDB(ctx, home.path)
+	db, err := openDB(ctx, home, env)
 	if err != nil {
 		return InitResult{}, err
 	}
@@ -100,6 +100,9 @@ func Init(ctx context.Context, env Env, opts InitOptions) (InitResult, error) {
 		}
 	}
 	if err := (ops{q: tx, now: env.Now}).Audit(ctx, InitEvent{KeySource: source}); err != nil {
+		return InitResult{}, err
+	}
+	if err := (ops{q: tx, key: key, vaultID: rec.vaultID}).sealGenesis(ctx); err != nil {
 		return InitResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -180,7 +183,7 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	db, err := openDB(ctx, home.path)
+	db, err := openDB(ctx, home, env)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +266,7 @@ func holdsNoVaultData(ctx context.Context, q querier) (bool, error) {
 	err := q.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM oauth_clients) + (SELECT count(*) FROM accounts) +
 		(SELECT count(*) FROM credentials) + (SELECT count(*) FROM audit_log) +
-		(SELECT count(*) FROM meta WHERE key != ?)`, metaSchemaVersion).Scan(&n)
+		(SELECT count(*) FROM meta WHERE key NOT IN (?, ?))`, metaSchemaVersion, metaCallLogHead).Scan(&n)
 	return n == 0, err
 }
 

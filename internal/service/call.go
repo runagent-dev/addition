@@ -50,37 +50,62 @@ type callRequest struct {
 	out    *outputFile
 }
 
+// prepareCall checks the request before the vault is opened. On failure it returns what it had read, for the call log.
 func (s *Service) prepareCall(ctx context.Context, f CallOptions) (callRequest, error) {
+	var req callRequest
 	method, err := proxy.ParseMethod(f.Method)
 	if err != nil {
-		return callRequest{}, callRequestError(err)
+		return req, callRequestError(err)
 	}
+	req.method = method
 	header, err := proxy.ParseHeaders(f.Headers)
 	if err != nil {
-		return callRequest{}, callRequestError(err)
+		return req, callRequestError(err)
 	}
 	if header.Get("User-Agent") == "" {
 		header.Set("User-Agent", s.userAgent())
 	}
-	var body []byte
+	req.header = header
 	if f.Body != nil {
-		if body, err = f.Body(ctx, s.d.MaxRequestBody); err != nil {
-			return callRequest{}, err
+		body, err := f.Body(ctx, s.d.MaxRequestBody)
+		if err != nil {
+			return req, err
 		}
-		if body, err = capBody(body, s.d.MaxRequestBody); err != nil {
-			return callRequest{}, err
+		if req.body, err = capBody(body, s.d.MaxRequestBody); err != nil {
+			return req, err
 		}
 	}
-	req := callRequest{method: method, header: header, body: body}
 	if f.Output != "" {
 		if !s.d.LocalFiles {
-			return callRequest{}, &Error{Code: "bad-output", Exit: ExitUsage, Message: "this caller cannot write responses to local files"}
+			return req, &Error{Code: "bad-output", Exit: ExitUsage, Message: "this caller cannot write responses to local files"}
 		}
 		if req.out, err = openOutputFile(f.Output, f.Force, s.d.LinkInDirectory); err != nil {
-			return callRequest{}, err
+			return req, err
 		}
 	}
 	return req, nil
+}
+
+// refuseUnsent records a call refused before its app and account were resolved, with whatever of them resolves.
+// With no vault to open there is nowhere to record it.
+func (s *Service) refuseUnsent(ctx context.Context, f CallOptions, req callRequest, err error) {
+	failure, typed := errors.AsType[*Error](err)
+	if !typed || failure.Code == "interrupted" {
+		return
+	}
+	a, openErr := s.openAccountSession(ctx)
+	if openErr != nil {
+		return
+	}
+	defer a.store.Close()
+	var acct vault.Account
+	provider, appErr := a.app(ctx, f.App, f.Account)
+	if appErr != nil {
+		provider = nil
+	} else if found, accountErr := a.callAccount(ctx, provider, f.Account); accountErr == nil {
+		acct = found
+	}
+	s.newCallLog(ctx, a, provider, acct, req, f.Notices).refuse(ctx, a.catalog, nil, f.Path, failure)
 }
 
 // AppRequired reports a call that starts with a method, so names no app. The message is fixed:
@@ -118,10 +143,11 @@ func (s *Service) connectedAppsHint(ctx context.Context) string {
 // Output set the body goes to that file instead, and the result describes it.
 func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedFile, error) {
 	req, err := s.prepareCall(ctx, f)
+	defer req.out.discard()
 	if err != nil {
+		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
 	}
-	defer req.out.discard()
 	a, err := s.openAccountSession(ctx)
 	if err != nil {
 		return nil, err
@@ -129,21 +155,38 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	defer a.store.Close()
 	provider, err := a.app(ctx, f.App, f.Account)
 	if err != nil {
+		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
 	}
 	acct, err := a.callAccount(ctx, provider, f.Account)
 	if err != nil {
+		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
 	}
+	calls := s.newCallLog(ctx, a, provider, acct, req, f.Notices)
 	target, err := proxy.ResolveURL(provider.API, f.Path, f.Query)
+	if err == nil {
+		calls.aimAt(a.catalog, target)
+		err = proxy.CheckTarget(provider.API, target, s.d.LoopbackProviders)
+	}
 	if err != nil {
-		return nil, callRequestError(err)
+		failure := requestFailure(err)
+		calls.refuse(ctx, a.catalog, target, f.Path, failure)
+		return nil, failure
 	}
 
 	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
+	calls.obtained = tokens.Obtained
 	token, err := tokens.Access(ctx)
 	if err != nil {
-		return nil, callFailure(acct, provider, err)
+		failure := callFailure(acct, provider, err)
+		if failure.Code != "interrupted" {
+			calls.refuse(ctx, a.catalog, target, f.Path, failure)
+		}
+		return nil, failure
+	}
+	if err := calls.start(ctx, target, token); err != nil {
+		return nil, err
 	}
 	engine := &proxy.Engine{
 		Client: s.d.HTTPClient, API: provider.API, AuthMethod: tokens.AuthMethod(), AllowCleartext: s.d.LoopbackProviders,
@@ -151,24 +194,46 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	}
 	resp, err := engine.Do(ctx, proxy.Request{Method: req.method, URL: target, Header: req.header, Body: req.body}, token)
 	if err != nil {
-		if attempted, sent := errors.AsType[*proxy.Attempted](err); sent {
+		failure := callFailure(acct, provider, err)
+		attempted, sent := errors.AsType[*proxy.Attempted](err)
+		if sent && answered(attempted.Attempts) {
+			calls.finishUnread(ctx, attempted.Status, attempted.Attempts, failure)
 			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
+		} else if sent {
+			calls.fail(ctx, failure, attempted.Status, attempted.Attempts)
+			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
+		} else {
+			calls.fail(ctx, failure, 0, nil)
 		}
-		return nil, callFailure(acct, provider, err)
+		return nil, failure
 	}
 	defer resp.Body.Close()
 	if f.Status != nil {
 		f.Status(resp.Status)
 	}
 	s.recordCall(ctx, f.Notices, a.store, acct, req.method, resp.Status)
+	body := captureBody(resp, req.out != nil && resp.Status >= 200 && resp.Status <= 299)
+	resp.Body = body
 	saved, err := deliver(ctx, w, req.method, resp, req.out)
-	return saved, sealCallError(ctx, err)
+	failure := sealCallError(ctx, err)
+	calls.finish(ctx, resp, body, failure)
+	if failure != nil {
+		return saved, failure
+	}
+	return saved, nil
 }
 
+// answered reports a call whose last attempt got a response, such as a 401 that could not be renewed or a
+// 429 whose wait was interrupted: it is logged as finished with that status.
+func answered(attempts []int) bool { return len(attempts) > 0 && attempts[len(attempts)-1] != 0 }
+
 // sealCallError lets only addition's own errors out of a call whose request was sent, so no Go or upstream error text can reach the user.
-func sealCallError(ctx context.Context, err error) error {
-	if _, typed := errors.AsType[*Error](err); typed || err == nil {
-		return err
+func sealCallError(ctx context.Context, err error) *Error {
+	if err == nil {
+		return nil
+	}
+	if typed, ok := errors.AsType[*Error](err); ok {
+		return typed
 	}
 	if ctx.Err() != nil {
 		return interrupted()
@@ -187,6 +252,10 @@ func (s *Service) recordCall(ctx context.Context, notices io.Writer, st *vault.S
 }
 
 func callRequestError(err error) error {
+	return requestFailure(err)
+}
+
+func requestFailure(err error) *Error {
 	if reqErr, ok := errors.AsType[*proxy.RequestError](err); ok {
 		return &Error{Code: reqErr.Code, Message: reqErr.Message, Exit: ExitUsage}
 	}
@@ -194,7 +263,7 @@ func callRequestError(err error) error {
 }
 
 // callFailure maps token and transport failures to exit codes. Every message is addition's own.
-func callFailure(acct vault.Account, provider *catalog.Provider, err error) error {
+func callFailure(acct vault.Account, provider *catalog.Provider, err error) *Error {
 	var refused *oauth.ProviderError
 	var tokenNet *oauth.NetworkError
 	var apiNet *proxy.NetworkError
@@ -221,7 +290,7 @@ func callFailure(acct vault.Account, provider *catalog.Provider, err error) erro
 		return &Error{Code: "network", Message: err.Error(), Exit: ExitUpstreamServer}
 	}
 	if reqErr, ok := errors.AsType[*proxy.RequestError](err); ok {
-		return callRequestError(reqErr)
+		return requestFailure(reqErr)
 	}
 	return vaultError(err)
 }
@@ -425,7 +494,10 @@ func copyBody(ctx context.Context, dst io.Writer, src io.Reader) error {
 	if watched.err != nil {
 		return readFailure(ctx, watched.err)
 	}
-	return err
+	if err != nil {
+		return &Error{Code: "output", Exit: ExitInternal, Message: "writing output: " + err.Error()}
+	}
+	return nil
 }
 
 type failureReader struct {

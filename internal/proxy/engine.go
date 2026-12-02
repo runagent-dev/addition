@@ -40,6 +40,8 @@ type Response struct {
 	Body   io.ReadCloser
 	// Tokens are the access tokens sent across all attempts, which the response must not repeat.
 	Tokens []string
+	// Attempts are the statuses of every attempt in order, 0 for one that got no response.
+	Attempts []int
 }
 
 // Renewer replaces an access token the API rejected.
@@ -80,31 +82,36 @@ func (e *Engine) Do(ctx context.Context, req Request, accessToken string) (*Resp
 	}
 	renewed, throttled, lastStatus := false, 0, 0
 	var sent []string
+	var attempts []int
 	for {
 		if !slices.Contains(sent, accessToken) {
 			sent = append(sent, accessToken)
 		}
 		resp, err := e.send(ctx, req, accessToken)
 		if err != nil {
-			return nil, afterSending(lastStatus, err)
+			if _, unsendable := errors.AsType[*RequestError](err); !unsendable {
+				attempts = append(attempts, 0)
+			}
+			return nil, afterSending(lastStatus, attempts, err)
 		}
-		lastStatus, resp.Tokens = resp.Status, sent
+		attempts = append(attempts, resp.Status)
+		lastStatus, resp.Tokens, resp.Attempts = resp.Status, sent, attempts
 		switch {
 		case resp.Status == http.StatusUnauthorized && !renewed && !e.SingleAttempt:
 			renewed = true
 			_ = resp.Body.Close()
 			if accessToken, err = e.renew(ctx, accessToken); err != nil {
-				return nil, &Attempted{Status: lastStatus, Err: &AuthFailure{Status: lastStatus, Err: err}}
+				return nil, &Attempted{Status: lastStatus, Attempts: attempts, Err: &AuthFailure{Status: lastStatus, Err: err}}
 			}
 			if e.credentialKindChanged() {
-				return nil, &Attempted{Status: lastStatus, Err: ErrAccountChanged}
+				return nil, &Attempted{Status: lastStatus, Attempts: attempts, Err: ErrAccountChanged}
 			}
 		case resp.Status == http.StatusTooManyRequests && throttled < maxThrottleRetries && !e.SingleAttempt:
 			wait := e.retryDelay(resp.Header, throttled)
 			_ = resp.Body.Close()
 			throttled++
 			if err := e.sleep(ctx, wait); err != nil {
-				return nil, &Attempted{Status: lastStatus, Err: err}
+				return nil, &Attempted{Status: lastStatus, Attempts: attempts, Err: err}
 			}
 		default:
 			return resp, nil
@@ -113,11 +120,11 @@ func (e *Engine) Do(ctx context.Context, req Request, accessToken string) (*Resp
 }
 
 // afterSending marks err as a failure of a request that was sent, unless it was never built.
-func afterSending(lastStatus int, err error) error {
+func afterSending(lastStatus int, attempts []int, err error) error {
 	if _, unsendable := errors.AsType[*RequestError](err); unsendable {
 		return err
 	}
-	return &Attempted{Status: lastStatus, Err: err}
+	return &Attempted{Status: lastStatus, Attempts: attempts, Err: err}
 }
 
 // methodReporter is a Renewer that knows how the credential it last handed out was obtained.

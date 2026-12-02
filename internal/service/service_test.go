@@ -256,11 +256,11 @@ func TestOAuthConnectWithoutABrowserLauncherReportsTheURL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var notices bytes.Buffer
+	notices := &cancelOnNotice{cancel: cancel}
 
-	_, err := s.Connect(ctx, service.ConnectOptions{App: "gmail", Alias: "work", Notices: &notices})
+	_, err := s.Connect(ctx, service.ConnectOptions{App: "gmail", Alias: "work", Notices: notices})
 
 	if err == nil {
 		t.Fatal("connect finished without a callback")
@@ -268,6 +268,17 @@ func TestOAuthConnectWithoutABrowserLauncherReportsTheURL(t *testing.T) {
 	if !strings.Contains(notices.String(), `"authorize_url"`) {
 		t.Errorf("notices = %q, want the authorize URL", notices.String())
 	}
+}
+
+// cancelOnNotice ends the command once a notice is written, so the test waits for the notice, not a timer.
+type cancelOnNotice struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (n *cancelOnNotice) Write(p []byte) (int, error) {
+	defer n.cancel()
+	return n.Buffer.Write(p)
 }
 
 func TestCallRefusesALocalOutputFileUnlessTheCallerMayWriteThem(t *testing.T) {
