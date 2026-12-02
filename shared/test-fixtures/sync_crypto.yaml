@@ -1,0 +1,43 @@
+# Sync crypto fixture (docs/sync-plan.md §5.8). Generated independently of the Go code (Python `cryptography`).
+#
+# envelope:   X25519 + HKDF-SHA256 + AES-256-GCM. shared = X25519(ephemeral, recipient);
+#             okm = HKDF(ikm=shared, salt=ephemeral_pub||recipient_pub, info="addition-sync-envelope/v1\0"||context, 44 bytes);
+#             key = okm[0:32], nonce = okm[32:44]; envelope = ephemeral_pub || AES-GCM(key, nonce, plaintext, no AAD) (ciphertext||tag).
+# commitment: hex(HMAC-SHA256(group key, "addition-sync-gk/v1\0" || parent || "\0" || decimal epoch)).
+# recovery:   32 bytes; text is unpadded base32 in groups of four; the X25519 private key and the Ed25519 seed are
+#             HKDF-SHA256(ikm=key, no salt, info="addition-sync-recovery-x25519/v1" / "addition-sync-recovery-ed25519/v1", 32 bytes).
+# op:         the body is sealed with the group key in the vault wire format, base64(iv[12] || tag[16] || ciphertext), with
+#             AAD "addition-sync-op/v1\0" || the core header with body_hash empty; body_hash = hex(sha256(sealed body text));
+#             op hash = hex(sha256("addition-sync-header/v1\0" || core header)); the header signature is Ed25519 over the same bytes.
+#
+# Fixed keys and IVs make it reproducible; real ones are always random. Every value is made up.
+
+envelope:
+  recipient_private: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+  recipient_public: B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=
+  ephemeral_seed: ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4Q=
+  context: fixture-context
+  plaintext: fixture group key 0123456789abcd
+  envelope: VxR2nRFr92Q2rnS8eT0sMK0ZA8WaxSc4BcfiaYtBDDbz87T5OMtbl58kCIwS6o6eNjT4qWyRDvJWTPgBD/mkrOlDUqA1WI/WWB2YKduVN1A=
+commitment:
+  group_key: ycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+g=
+  parent: parent-hash-fixture
+  epoch: 3
+  commitment: 9159e55f8dfc65e56110232a66f605b23037512efb1fcbef506e93711703c750
+recovery:
+  key: ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=
+  text: EERC-GJBF-EYTS-QKJK-FMWC-2LRP-GAYT-EMZU-GU3D-OOBZ-HI5T-YPJ6-H5AA
+  x25519_private: td5WlsQU8QazHIgx2Z2bZpI8DWvdYb28WjPxORKLDh0=
+  ed25519_seed: kzFqaWaNhKQjh0h1pYxpwt5S6QstlIbkeTWlCJAK+/M=
+  x25519_public: UE/Nj7mL0SsZvPJ5cB8NwNJpZ61A1cUsg7JAEFLruwA=
+  ed25519_public: f9qyUOKmoB60MMLEz3Tw0+VFQrxP7KEltViFWMts+LI=
+op:
+  group_key: ycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+g=
+  iv: CwwNDg8QERITFBUW
+  signer_seed: QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A=
+  body: '{"v":1,"hlc":{"wall":1764669600000,"logical":0},"origin":"00000000-0000-4000-8000-000000000001","record":"00000000-0000-4000-8000-0000000000aa","kind":"default","fields":{"provider":"gmail","account":"00000000-0000-4000-8000-0000000000aa"}}'
+  header_unsealed: '{"v":1,"group":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device":"00000000-0000-4000-8000-000000000001","seq":2,"prev":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","epoch":3,"mseq":7,"mhash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","body_hash":""}'
+  sealed_body: CwwNDg8QERITFBUWrvwcMiwUFK0UqLh5g0drECc6457tWZhHS3dY6eQbndQiemCqvLKpEyAuNnit4MAEg9IEJMgudGAFt1in+jBvrkMr7eOevFw+9W7Ok170TxhjMjemgbcXIaGYD1qLBh1+HOkD1gwHAyECBKjc4W21Y7f+AasyhymnemtXLncZMmc1uhfbxdTa9gr7nD59Lk+Zds5aumDm6atNSznxy0NfW3zeOsXBCc1RCLo6fxfg1MobIBOYadM2Aw0nTMPFw3QlEAWLnmiBUd4o5eMcJEUnA+1d23AqAIjJpxu2661OzbLl0BRuAkIoD5JoLwSfLhZ4iWEsExdem0zAulA/QyoRig==
+  header: '{"v":1,"group":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device":"00000000-0000-4000-8000-000000000001","seq":2,"prev":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","epoch":3,"mseq":7,"mhash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","body_hash":"38cf903aec9f6c79473c66c62dff5611c4818006beb49416d5552f8107de3a31"}'
+  op_hash: ca6e6c84b1187f7b3ed19a722e580dcdad35c66fef89a3a5019c514b4f5ac4c1
+  header_signature: yBAp9jq1Xe+9tXhlX9VjQr9VcazzDER2bIJjug7JA0Xi7E9ZoJ45yWfO/LD+f53db0QGxwqhgI+gV7f/hUMOCQ==
