@@ -91,7 +91,7 @@ func (e *Engine) current(ctx context.Context) (Config, membership.Resolution, id
 	if err != nil {
 		return cfg, membership.Resolution{}, identity{}, err
 	}
-	res, _, err := e.refreshChain(ctx, cfg, changes)
+	res, _, err := e.refreshChain(ctx, cfg, changes, nil)
 	if err != nil {
 		return cfg, res, identity{}, err
 	}

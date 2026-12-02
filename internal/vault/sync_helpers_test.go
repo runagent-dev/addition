@@ -230,8 +230,10 @@ func newDevice(t *testing.T, name string, seed int64) *device {
 
 func sameState(a, b vault.State) bool { return reflect.DeepEqual(a, b) }
 
-// downgradeToSchemaFive undoes schema 6 on a vault, as a binary from before sync left it.
+// downgradeToSchemaFive undoes schemas 7 and 6 on a vault, as a binary from before sync left it.
 const downgradeToSchemaFive = `
+	DROP TABLE IF EXISTS sync_state; DROP TABLE IF EXISTS sync_headers; DROP TABLE IF EXISTS sync_outbox;
+	DROP TABLE IF EXISTS sync_seen; ALTER TABLE credentials DROP COLUMN refresh_home;
 	DROP TABLE IF EXISTS sync_ops; DROP TABLE IF EXISTS sync_conflicts; DROP TABLE IF EXISTS credential_history;
 	DROP TABLE IF EXISTS home_refresh_tokens; DROP TABLE IF EXISTS sync_groups; DROP TABLE IF EXISTS sync_record_groups;
 	DROP TABLE IF EXISTS sync_connection_owners; DROP TABLE IF EXISTS upgrade_parked;

@@ -345,3 +345,6 @@ func (o ops) ownDeviceIDs(ctx context.Context) (map[string]bool, error) {
 	}
 	return own, nil
 }
+
+// DeviceID is this vault's current device id, read where the caller stands (a transaction or the store).
+func (o ops) DeviceID(ctx context.Context) (string, error) { return o.deviceID(ctx) }

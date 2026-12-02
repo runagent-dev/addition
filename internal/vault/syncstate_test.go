@@ -316,3 +316,32 @@ func TestAVoidedHomeMoveGivesTheOldHomeItsTokenBack(t *testing.T) {
 		t.Errorf("after the move was voided, the old home's credential = %+v", got)
 	}
 }
+
+func TestASchemaFiveVaultWithOAuthAndTokenAccountsOpens(t *testing.T) {
+	ctx := context.Background()
+	s, f := newStore(t)
+	_ = s.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "id-1", ClientSecret: clientSecret})
+	gmail, _ := s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "work", Identity: "me@work"})
+	_ = s.PutCredential(ctx, gmail.ID, vault.Credential{AccessToken: accessToken, RefreshToken: refreshToken})
+	slack, _ := s.CreateAccount(ctx, vault.Account{Provider: "slack", Alias: "team"})
+	_ = s.PutCredential(ctx, slack.ID, vault.Credential{AccessToken: "xoxp-legacy", RefreshToken: "xoxe-1-legacy"})
+	github, _ := s.CreateAccount(ctx, vault.Account{Provider: "github", Alias: "me"})
+	_ = s.PutCredential(ctx, github.ID, vault.Credential{Kind: vault.KindAPIKey, AccessToken: "ghp_schema_five"})
+	_ = s.Close()
+	if _, err := rawDB(t, f.home).Exec(downgradeToSchemaFive); err != nil {
+		t.Fatal(err)
+	}
+	s, err := vault.Open(ctx, f.env())
+	if err != nil {
+		t.Fatalf("a schema-5 vault does not open: %v", err)
+	}
+	defer s.Close()
+	for _, want := range []struct {
+		id     int64
+		access string
+	}{{gmail.ID, accessToken}, {slack.ID, "xoxp-legacy"}, {github.ID, "ghp_schema_five"}} {
+		if cred, err := s.GetCredential(ctx, want.id); err != nil || cred.AccessToken != want.access {
+			t.Errorf("account %d after the upgrade: %+v, %v", want.id, cred, err)
+		}
+	}
+}

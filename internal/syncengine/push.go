@@ -21,12 +21,9 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	res, _, err := e.refreshChain(ctx, cfg, changes)
+	res, _, err := e.refreshChain(ctx, cfg, changes, nil) // stores the head and enforces it together
 	if err != nil {
 		return 0, err
-	}
-	if _, err := e.enforce(ctx, res, nil); err != nil {
-		return 0, err // the head is stored: what it refuses is dropped before anything can fail upstream
 	}
 	if err := e.publishChanges(ctx, cfg, res, names); err != nil {
 		return 0, err
@@ -41,7 +38,11 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err := e.sealNewOps(ctx, cfg, id); err != nil {
 		return 0, err
 	}
-	return e.upload(ctx, cfg, id.device.ID)
+	sent, err := e.upload(ctx, cfg, id.device.ID)
+	if err != nil {
+		return sent, err
+	}
+	return sent, e.noteExposure(ctx, res) // an op sealed under an epoch a removal just ended is exposed
 }
 
 func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error {

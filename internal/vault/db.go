@@ -209,9 +209,12 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 		case callLogMigration:
 			err = sealMigratedGenesis(ctx, tx, unlockKey)
 		case syncMigration:
-			err = migrateForSync(ctx, tx, unlockKey, now)
+			// The seeding reads credentials as this binary stores them, so schema 7's column exists before it.
+			if err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", refreshHomeColumn); err == nil {
+				err = migrateForSync(ctx, tx, unlockKey, now)
+			}
 		case mailboxMigration:
-			err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", "TEXT NOT NULL DEFAULT ''")
+			err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", refreshHomeColumn)
 		}
 		if err != nil {
 			return err
@@ -224,6 +227,8 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 }
 
 const mailboxMigration = 7
+
+const refreshHomeColumn = "TEXT NOT NULL DEFAULT ''"
 
 // addColumnIfMissing adds a column once, so rerunning a migration over an upgraded table changes nothing.
 func addColumnIfMissing(ctx context.Context, tx *sql.Tx, table, column, definition string) error {

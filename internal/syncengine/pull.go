@@ -55,7 +55,7 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 	if err != nil {
 		return Report{}, err
 	}
-	res, _, err := e.refreshChain(ctx, cfg, changes)
+	res, _, err := e.refreshChain(ctx, cfg, changes, ops)
 	if err != nil {
 		return Report{}, err
 	}
@@ -69,7 +69,7 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 				return report, err
 			}
 		}
-		dropped, err := e.enforce(ctx, res, ops)
+		dropped, err := e.enforce(ctx, ops)
 		if err != nil {
 			return report, err
 		}
@@ -82,7 +82,7 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 		if err != nil {
 			return report, err
 		}
-		if dropped, err = e.enforce(ctx, res, ops); err != nil || !dropped {
+		if dropped, err = e.enforce(ctx, ops); err != nil || !dropped {
 			if err != nil {
 				return report, err
 			}
@@ -239,7 +239,7 @@ func (e *Engine) applyIncoming(ctx context.Context, cfg Config, res membership.R
 	for _, d := range devices {
 		ops := byDevice[d]
 		sort.Slice(ops, func(i, j int) bool { return ops[i].blob.Header.Header.Seq < ops[j].blob.Header.Header.Seq })
-		pinned, err := e.pinnedOf(ctx, res.Head(), d, ops)
+		pinned, err := pinnedOf(ctx, e.store, res.Head(), d, ops)
 		if err != nil {
 			return report, err
 		}
@@ -446,13 +446,13 @@ func walkPinned(cut membership.Position, byHash map[string]CoreHeader) pinnedCha
 
 // pinnedOf walks device's pinned chain over its accepted headers and the incoming ops; a device that is not
 // removed has no pin.
-func (e *Engine) pinnedOf(ctx context.Context, head membership.State, device string, incoming []incomingOp) (pinnedChain, error) {
+func pinnedOf(ctx context.Context, r stateReader, head membership.State, device string, incoming []incomingOp) (pinnedChain, error) {
 	cut, removed := head.Removal(device)
 	if !removed {
 		return pinnedChain{}, nil
 	}
 	byHash := map[string]CoreHeader{}
-	stored, err := e.store.SyncHeadersOf(ctx, device)
+	stored, err := r.SyncHeadersOf(ctx, device)
 	if err != nil {
 		return pinnedChain{}, err
 	}

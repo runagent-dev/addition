@@ -40,6 +40,8 @@ var (
 	ErrNotAccepted      = errors.New("the new device has not accepted yet; confirm the words there first")
 	// ErrPairingChanged is an accept or confirm whose enrollment is no longer the one the words came from.
 	ErrPairingChanged = errors.New("the enrollment changed since its words were shown; compare the new words")
+	// ErrHeadMoved is a membership change planned on a head that another process moved meanwhile.
+	ErrHeadMoved = errors.New("membership changed while this change was being made; run it again")
 	// ErrSelf is a membership command naming this device where it cannot.
 	ErrSelf = errors.New("that is this device; hand the primary role to another device first")
 )
@@ -53,7 +55,9 @@ type Engine struct {
 	random  io.Reader
 	// beforeMerge and beforeSeal are for tests: they run just before an op is merged and just before this
 	// device's ops are sealed, so a test can change the vault from another process in that window.
-	beforeMerge, beforeSeal func()
+	beforeMerge, beforeSeal, beforeEnforce, beforeTakeover func()
+	// afterHead runs inside the transaction that stores a new head, before it is enforced; an error aborts both.
+	afterHead func() error
 	// recovering lets Recover's own steps use a group whose recovery has not finished.
 	recovering bool
 }
@@ -252,9 +256,9 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 	return out, names, nil
 }
 
-// refreshChain merges the mailbox's changes into the stored chain and follows the resolved line. It
-// returns the resolution and the head it moved from.
-func (e *Engine) refreshChain(ctx context.Context, cfg Config, incoming []membership.Change) (membership.Resolution, string, error) {
+// refreshChain merges the mailbox's changes into the stored chain, follows the resolved line and enforces
+// it, in one writer transaction. It returns the resolution and the head it moved from.
+func (e *Engine) refreshChain(ctx context.Context, cfg Config, incoming []membership.Change, ops []incomingOp) (membership.Resolution, string, error) {
 	var res membership.Resolution
 	var before string
 	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
@@ -271,7 +275,16 @@ func (e *Engine) refreshChain(ctx context.Context, cfg Config, incoming []member
 		if err != nil {
 			return err
 		}
-		return saveChain(ctx, tx, res.Valid(), res.Head().Head)
+		if err := saveChain(ctx, tx, res.Valid(), res.Head().Head); err != nil {
+			return err
+		}
+		if e.afterHead != nil {
+			if err := e.afterHead(); err != nil {
+				return err
+			}
+		}
+		_, err = e.enforceTx(ctx, tx, res, ops)
+		return err
 	})
 	return res, before, err
 }
@@ -312,7 +325,11 @@ func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membe
 		if next.Head().Head != made.Hash() {
 			return fmt.Errorf("%w: the new membership change does not follow the head", vault.ErrCorrupt)
 		}
-		return saveChain(ctx, tx, next.Valid(), made.Hash())
+		if err := saveChain(ctx, tx, next.Valid(), made.Hash()); err != nil {
+			return err
+		}
+		_, err = e.enforceTx(ctx, tx, next, nil)
+		return err
 	})
 	return made, err
 }

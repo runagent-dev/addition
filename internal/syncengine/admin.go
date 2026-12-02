@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"strings"
 
 	"github.com/runagent-dev/addition/internal/membership"
@@ -188,6 +189,14 @@ func recoveryMatches(head membership.State, rk syncrypto.RecoveryKey) bool {
 // every takeover it knows, removing every other device at the last op this device accepted from it,
 // and a new epoch sealed to this device and the recovery key alone.
 func (e *Engine) Take(ctx context.Context, rk syncrypto.RecoveryKey) error {
+	err := e.takeOnce(ctx, rk)
+	if errors.Is(err, ErrHeadMoved) {
+		err = e.takeOnce(ctx, rk) // plan again on the head that moved
+	}
+	return err
+}
+
+func (e *Engine) takeOnce(ctx context.Context, rk syncrypto.RecoveryKey) error {
 	cfg, res, _, err := e.current(ctx)
 	if err != nil {
 		return err
@@ -244,13 +253,20 @@ func (e *Engine) take(ctx context.Context, cfg Config, rk syncrypto.RecoveryKey)
 	if err != nil {
 		return err
 	}
-	recoveryKeys, _ := res.GroupKeys(membership.RecoveryID, rk.Exchange())
+	planned := res.Head().Head
+	if e.beforeTakeover != nil {
+		e.beforeTakeover()
+	}
 	_, err = e.addChange(ctx, cfg, func(res membership.Resolution) (membership.Change, error) {
 		head := res.Head()
+		if head.Head != planned {
+			return membership.Change{}, ErrHeadMoved // the cutoffs and the previous key were chosen for another head
+		}
 		var number int64
 		for _, c := range res.Valid() {
 			number = max(number, c.Takeover)
 		}
+		recoveryKeys, _ := res.GroupKeys(membership.RecoveryID, rk.Exchange())
 		gk, ok := recoveryKeys[head.Epoch]
 		if !ok {
 			return membership.Change{}, ErrWrongRecoveryKey

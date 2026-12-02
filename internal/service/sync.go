@@ -64,6 +64,7 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrNotPending, "not-pending", ExitUsage},
 	{syncengine.ErrNotAccepted, "not-accepted", ExitUsage},
 	{syncengine.ErrSelf, "usage", ExitUsage},
+	{syncengine.ErrHeadMoved, "membership-moved", ExitUsage},
 	{syncengine.ErrPairingChanged, "pairing-changed", ExitPolicyDenied},
 	{mailbox.ErrNoFolder, "no-mailbox", ExitUsage},
 }
@@ -260,7 +261,7 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 	if err := s.RequireHuman("sync init"); err != nil {
 		return nil, err
 	}
-	location, err := absoluteFolder(ctx, location)
+	location, err := s.mailboxFolder(ctx, location)
 	if err != nil {
 		return nil, err
 	}
@@ -311,7 +312,9 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 	return &SyncInitResult{Group: created.Group, Device: created.Device, Mailbox: location, Pushed: created.Pushed}, nil
 }
 
-func absoluteFolder(ctx context.Context, location string) (string, error) {
+// mailboxFolder resolves the mailbox folder and refuses one that nests with the data dir either way, symlinks
+// resolved: the folder tool would carry the vault, or the vault would hold the shared folder.
+func (s *Service) mailboxFolder(ctx context.Context, location string) (string, error) {
 	if location == "" {
 		return "", usageError("name the mailbox folder with --mailbox <path>: a folder your machines share")
 	}
@@ -322,7 +325,37 @@ func absoluteFolder(ctx context.Context, location string) (string, error) {
 	if _, err := mailbox.OpenFolderContext(ctx, abs); err != nil {
 		return "", syncError(err)
 	}
+	home, err := vault.ResolveHome(s.d.Env)
+	if err != nil {
+		return "", vaultError(err)
+	}
+	folder, dataDir := realPath(abs), realPath(home)
+	if within(folder, dataDir) || within(dataDir, folder) {
+		return "", &Error{Code: "mailbox-in-data-dir", Exit: ExitUsage,
+			Message: "the mailbox folder and addition's data dir must not contain each other; share a folder outside the data dir"}
+	}
 	return abs, nil
+}
+
+// realPath resolves symlinks in the longest existing prefix of path and keeps the rest as written.
+func realPath(path string) string {
+	rest := ""
+	for dir := filepath.Clean(path); ; {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return filepath.Clean(path)
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+	}
+}
+
+func within(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // InviteResult is `sync invite`'s output; the code goes only to the terminal.
@@ -391,7 +424,7 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 	if err := s.RequireHuman("sync join"); err != nil {
 		return nil, err
 	}
-	location, err := absoluteFolder(ctx, o.Mailbox)
+	location, err := s.mailboxFolder(ctx, o.Mailbox)
 	if err != nil {
 		return nil, err
 	}
@@ -438,6 +471,9 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 	}
 	if !found || cfg.Joining == nil {
 		if found {
+			if _, err := eng.Pull(ctx); err != nil { // the mailbox, not the cached chain, says whether this device was removed
+				return nil, syncError(err)
+			}
 			if role, err := roleOf(ctx, eng); err != nil || role != syncengine.RoleRemoved {
 				return nil, syncError(syncengine.ErrConfigured)
 			}

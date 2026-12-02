@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"slices"
+	"strings"
 
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -60,16 +61,9 @@ func (e *Engine) observe(ctx context.Context, head membership.State, headers []S
 				}
 				others = append(others, prior)
 			}
-			perDevice := 0
-			for _, p := range proofs {
-				if p.Device == h.Device {
-					perDevice++
-				}
-			}
 			if i := slices.IndexFunc(others, func(o SignedHeader) bool { return o.Header.Seq == h.Seq && o.Header.Hash() != hash }); i >= 0 &&
-				perDevice < maxProofsPerDevice && len(proofs) < maxProofs &&
 				!slices.ContainsFunc(proofs, func(p Proof) bool { return p.Device == h.Device && p.Seq == h.Seq }) {
-				proofs = append(proofs, Proof{Device: h.Device, Seq: h.Seq, A: others[i], B: s})
+				proofs = keepLowest(append(proofs, Proof{Device: h.Device, Seq: h.Seq, A: others[i], B: s}))
 				changed = true
 			}
 			if !slices.ContainsFunc(observed[h.Device], func(o SignedHeader) bool { return o.Header.Hash() == hash }) {
@@ -89,18 +83,33 @@ func (e *Engine) observe(ctx context.Context, head membership.State, headers []S
 	})
 }
 
+// keepLowest keeps each device's lowest-seq proofs, then the lowest overall, so every replica keeps the same
+// evidence whatever order it arrived in: the earliest fork is what a cutoff or a removal needs.
+func keepLowest(proofs []Proof) []Proof {
+	slices.SortFunc(proofs, func(a, b Proof) int {
+		if a.Seq != b.Seq {
+			return int(a.Seq - b.Seq)
+		}
+		return strings.Compare(a.Device, b.Device)
+	})
+	perDevice := map[string]int{}
+	var kept []Proof
+	for _, p := range proofs {
+		if perDevice[p.Device] < maxProofsPerDevice && len(kept) < maxProofs {
+			perDevice[p.Device]++
+			kept = append(kept, p)
+		}
+	}
+	return kept
+}
+
 func (e *Engine) proofs(ctx context.Context) ([]Proof, error) {
 	var proofs []Proof
 	_, err := getJSON(ctx, e.store, keyProofs, &proofs)
 	return proofs, err
 }
 
-// divergence is the first seq of device's ops a proof refuses, 0 for none.
-func (e *Engine) divergence(ctx context.Context, head membership.State, device string) (int64, error) {
-	proofs, err := e.proofs(ctx)
-	return divergenceIn(proofs, head, device), err
-}
-
+// divergenceIn is the first seq of device's ops a proof refuses, 0 for none.
 func divergenceIn(proofs []Proof, head membership.State, device string) int64 {
 	cut, removed := head.Removal(device)
 	var from int64
@@ -115,16 +124,51 @@ func divergenceIn(proofs []Proof, head membership.State, device string) int64 {
 	return from
 }
 
-// enforce drops every accepted op the chain or a proof now refuses (sealed under a membership off the line,
-// past a cutoff, off or not yet proven on the pinned chain, past a divergence), rebuilds the state without
-// them and makes every blob unseen again, so the next judging may take the right ops. This device's own ops
-// are never dropped. It reports whether it dropped anything.
-func (e *Engine) enforce(ctx context.Context, res membership.Resolution, incoming []incomingOp) (bool, error) {
-	own, err := e.ownIDs(ctx)
+// stateReader is what judging and enforcing read: the store, or the writer transaction that acts on it.
+type stateReader interface {
+	headerReader
+	SyncHeadersOf(ctx context.Context, device string) ([]vault.SyncHeader, error)
+	LatestSyncHeaders(ctx context.Context) ([]vault.SyncHeader, error)
+	FormerDeviceIDs(ctx context.Context) ([]string, error)
+	DeviceID(ctx context.Context) (string, error)
+}
+
+// enforce re-reads the membership head under the writer lock and drops what it refuses (enforceTx).
+func (e *Engine) enforce(ctx context.Context, incoming []incomingOp) (bool, error) {
+	if e.beforeEnforce != nil {
+		e.beforeEnforce()
+	}
+	var dropped bool
+	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var cfg Config
+		if _, err := getJSON(ctx, tx, keyConfig, &cfg); err != nil {
+			return err
+		}
+		c, err := loadChain(ctx, tx)
+		if err != nil {
+			return err
+		}
+		res, err := membership.Resolve(cfg.Group, c.changes, c.head)
+		if err != nil {
+			return err
+		}
+		dropped, err = e.enforceTx(ctx, tx, res, incoming)
+		return err
+	})
+	return dropped, err
+}
+
+// enforceTx drops every accepted op res refuses (sealed under a membership off the line, past a cutoff, off
+// or not yet proven on the pinned chain, past a divergence), rebuilds the state without them and makes every
+// blob unseen again, so the next judging may take the right ops. It runs inside the writer transaction that
+// stored res's head, so no moment exists where the head is stored and a refused credential still counts.
+// This device's own ops are never dropped. It reports whether it dropped anything.
+func (e *Engine) enforceTx(ctx context.Context, tx *vault.Tx, res membership.Resolution, incoming []incomingOp) (bool, error) {
+	own, err := ownIDs(ctx, tx)
 	if err != nil {
 		return false, err
 	}
-	latest, err := e.store.LatestSyncHeaders(ctx)
+	latest, err := tx.LatestSyncHeaders(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -134,7 +178,7 @@ func (e *Engine) enforce(ctx context.Context, res membership.Resolution, incomin
 		if own[d] {
 			continue
 		}
-		from, err := e.firstRefused(ctx, res, d, incoming)
+		from, err := e.firstRefused(ctx, tx, res, d, incoming)
 		if err != nil {
 			return false, err
 		}
@@ -145,36 +189,34 @@ func (e *Engine) enforce(ctx context.Context, res membership.Resolution, incomin
 	if len(drops) == 0 {
 		return false, nil
 	}
-	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		for d, from := range drops {
-			if _, err := tx.DropOps(ctx, d, func(seq int64) bool { return seq >= from }); err != nil {
-				return err
-			}
-			if err := tx.DropSyncHeaders(ctx, d, from); err != nil {
-				return err
-			}
+	for d, from := range drops {
+		if _, err := tx.DropOps(ctx, d, func(seq int64) bool { return seq >= from }); err != nil {
+			return false, err
 		}
-		if err := tx.ForgetSeenBlobs(ctx); err != nil {
-			return err
+		if err := tx.DropSyncHeaders(ctx, d, from); err != nil {
+			return false, err
 		}
-		return tx.Rebuild(ctx)
-	})
-	return err == nil, err
+	}
+	if err := tx.ForgetSeenBlobs(ctx); err != nil {
+		return false, err
+	}
+	return true, tx.Rebuild(ctx)
 }
 
 // firstRefused is the first seq of device's accepted ops that no longer counts, 0 when all do.
-func (e *Engine) firstRefused(ctx context.Context, res membership.Resolution, device string, incoming []incomingOp) (int64, error) {
+func (e *Engine) firstRefused(ctx context.Context, r stateReader, res membership.Resolution, device string, incoming []incomingOp) (int64, error) {
 	head := res.Head()
-	from, err := e.divergence(ctx, head, device)
-	if err != nil {
+	var proofs []Proof
+	if _, err := getJSON(ctx, r, keyProofs, &proofs); err != nil {
 		return 0, err
 	}
+	from := divergenceIn(proofs, head, device)
 	earlier := func(seq int64) {
 		if from == 0 || seq < from {
 			from = seq
 		}
 	}
-	stored, err := e.store.SyncHeadersOf(ctx, device)
+	stored, err := r.SyncHeadersOf(ctx, device)
 	if err != nil {
 		return 0, err
 	}
@@ -189,7 +231,7 @@ func (e *Engine) firstRefused(ctx context.Context, res membership.Resolution, de
 		}
 	}
 	if _, removed := head.Removal(device); removed {
-		pinned, err := e.pinnedOf(ctx, head, device, incoming)
+		pinned, err := pinnedOf(ctx, r, head, device, incoming)
 		if err != nil {
 			return 0, err
 		}
@@ -203,16 +245,18 @@ func (e *Engine) firstRefused(ctx context.Context, res membership.Resolution, de
 	return from, nil
 }
 
-func (e *Engine) ownIDs(ctx context.Context) (map[string]bool, error) {
-	dev, err := e.store.Device(ctx)
+func (e *Engine) ownIDs(ctx context.Context) (map[string]bool, error) { return ownIDs(ctx, e.store) }
+
+func ownIDs(ctx context.Context, r stateReader) (map[string]bool, error) {
+	id, err := r.DeviceID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	former, err := e.store.FormerDeviceIDs(ctx)
+	former, err := r.FormerDeviceIDs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	own := map[string]bool{dev.ID: true}
+	own := map[string]bool{id: true}
 	for _, f := range former {
 		own[f] = true
 	}
@@ -373,9 +417,27 @@ func (e *Engine) noteExposure(ctx context.Context, res membership.Resolution) er
 			}
 		}
 	}
-	out := make([]Exposure, 0, len(order))
-	for _, rec := range order {
-		out = append(out, *byRecord[rec])
-	}
-	return putJSON(ctx, e.store, keyExposed, out)
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var out []Exposure // what was reported stays reported: the removed device can still read old blobs
+		if _, err := getJSON(ctx, tx, keyExposed, &out); err != nil {
+			return err
+		}
+		for _, rec := range order {
+			x := byRecord[rec]
+			i := slices.IndexFunc(out, func(o Exposure) bool { return o.Record == rec })
+			if i < 0 {
+				out = append(out, *x)
+				continue
+			}
+			for _, d := range x.Removed {
+				if !slices.Contains(out[i].Removed, d) {
+					out[i].Removed = append(out[i].Removed, d)
+				}
+			}
+		}
+		if out == nil {
+			out = []Exposure{}
+		}
+		return putJSON(ctx, tx, keyExposed, out)
+	})
 }
