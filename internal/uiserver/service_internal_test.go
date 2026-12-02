@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -86,5 +87,26 @@ func TestStoppingTheServerEndsEveryEventStreamFirst(t *testing.T) {
 	}
 	if n := inst.server.streams.Load(); n != 0 {
 		t.Errorf("%d event streams, and their vault watchers, outlived the server", n)
+	}
+}
+
+func TestExpiredSessionsAreSweptByAnyRequest(t *testing.T) {
+	now := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
+	s := newSessions([]byte("0123456789abcdef0123456789abcdef"), 30*time.Minute, 5*time.Minute)
+	for range 50 {
+		code, err := MintCode(s.secret, now, 5*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.redeem(code, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.check("no such session", now.Add(time.Hour))
+	if n := len(s.lastSeen); n != 0 {
+		t.Errorf("%d idle sessions are still held", n)
+	}
+	if n := len(s.used); n != 0 {
+		t.Errorf("%d expired codes are still held", n)
 	}
 }

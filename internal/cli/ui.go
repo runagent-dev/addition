@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 
@@ -17,19 +18,21 @@ type uiOptions struct {
 	host       string
 	port       int
 	allowHosts []string
+	httpsProxy bool
 }
 
 func newUICmd(s *service.Service, d deps) *cobra.Command {
 	o := uiOptions{host: "127.0.0.1"}
 	cmd := &cobra.Command{
-		Use:   "ui [--port <n>] [--host <ip> --allow-host <name>]",
+		Use:   "ui [--port <n>] [--host <ip>] [--allow-host <name>] [--https-proxy]",
 		Short: "Open the web UI over your vault in a browser (human only)",
 		Long: "Start the local web UI on 127.0.0.1 and open it in your browser. The login link goes only to your\n" +
 			"terminal; it works once, for 5 minutes, and the session ends after 30 minutes idle. A second `addition ui`\n" +
 			"finds the running one and gives you a new link to it. Ctrl-C stops the UI.\n\n" +
-			"From another device, forward the port over SSH or use `tailscale serve` (pass --allow-host with the name\n" +
-			"the browser uses), or listen on a tailnet IP with --host <ip> --allow-host <name>. Needs a person at a\n" +
-			"terminal; `addition` with no arguments at a terminal does the same.",
+			"From another device, forward the port over SSH, or listen on a tailnet IP with --host <ip> --allow-host <name>.\n" +
+			"Behind `tailscale serve` (HTTPS on your tailnet name), run `addition ui --port <n> --allow-host <name>\n" +
+			"--https-proxy` and `tailscale serve --bg <n>`: the page is then served over https only, with a Secure cookie.\n" +
+			"Needs a person at a terminal; `addition` with no arguments at a terminal does the same.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runUI(cmd.Context(), s, d, o) },
 	}
@@ -37,18 +40,26 @@ func newUICmd(s *service.Service, d deps) *cobra.Command {
 	flags.StringVar(&o.host, "host", o.host, "the IP to listen on; anything but loopback needs --allow-host")
 	flags.IntVar(&o.port, "port", 0, "the port to listen on (default: any free port)")
 	flags.StringArrayVar(&o.allowHosts, "allow-host", nil, "a name browsers may use to reach the UI, such as a tailnet name (repeatable)")
+	flags.BoolVar(&o.httpsProxy, "https-proxy", false, "an HTTPS proxy such as tailscale serve fronts the UI on the --allow-host names")
 	return cmd
 }
 
-func (o uiOptions) validate() error {
+// normalize checks the flags and puts the host in its canonical form.
+func (o *uiOptions) normalize() error {
+	addr, err := netip.ParseAddr(o.host)
+	if err == nil {
+		o.host = addr.Unmap().String()
+	}
 	ip := net.ParseIP(o.host)
 	switch {
-	case ip == nil:
+	case err != nil || addr.Zone() != "":
 		return usageError("--host takes an IP address, such as a tailnet IP; names go in --allow-host")
 	case ip.IsUnspecified():
 		return usageError("--host must be one address, not every interface")
 	case !ip.IsLoopback() && len(o.allowHosts) == 0:
 		return usageError("--host off loopback needs --allow-host <name> for each name browsers use to reach it")
+	case o.httpsProxy && len(o.allowHosts) == 0:
+		return usageError("--https-proxy needs --allow-host <name> for the name the proxy serves")
 	case o.port < 0 || o.port > 65535:
 		return usageError("--port takes a number from 0 to 65535")
 	}
@@ -84,7 +95,7 @@ func runUI(ctx context.Context, s *service.Service, d deps, o uiOptions) error {
 	if err := s.RequireHuman("addition ui"); err != nil {
 		return err
 	}
-	if err := o.validate(); err != nil {
+	if err := o.normalize(); err != nil {
 		return err
 	}
 	tty, closeTTY, err := d.terminal()
@@ -92,7 +103,7 @@ func runUI(ctx context.Context, s *service.Service, d deps, o uiOptions) error {
 		return err
 	}
 	defer closeTTY()
-	inst, err := uiserver.Launch(ctx, uiserver.Config{Service: d.serviceDeps(), Host: o.host, Port: o.port, AllowHosts: o.allowHosts})
+	inst, err := uiserver.Launch(ctx, uiserver.Config{Service: d.serviceDeps(), Host: o.host, Port: o.port, AllowHosts: o.allowHosts, HTTPSProxy: o.httpsProxy})
 	if err != nil {
 		return err
 	}

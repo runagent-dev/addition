@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { APIError, eventsURL, getAccounts, getDoctor, type Account, type DoctorCheck, type DoctorReport } from "./api";
 
 type Session = "loading" | "failed" | "live" | "needed" | "ended";
@@ -7,28 +7,54 @@ interface Overview {
   session: Session;
   doctor?: DoctorReport;
   accounts?: Account[];
+  accountsError?: string;
   error?: string;
   connected: boolean;
 }
 
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 // useOverview loads the doctor report and accounts, and reloads them in the background whenever the server's
-// event stream (re)starts or says the vault changed.
+// event stream (re)starts or says the vault changed. Only the newest answer is shown, and once the session has
+// ended nothing is loaded or reopened again.
 function useOverview(): Overview {
   const [state, setState] = useState<Overview>({ session: "loading", connected: false });
+  const requested = useRef(0);
+  const applied = useRef(0);
+  const ended = useRef(false);
 
-  const load = useCallback(async (background: boolean) => {
-    try {
-      const [doctor, accounts] = await Promise.all([getDoctor(background), getAccounts(background).catch(accountsUnavailable)]);
-      setState((s) => ({ ...s, session: "live", doctor, accounts, error: undefined }));
-    } catch (e) {
-      if (e instanceof APIError && e.needsSession) {
-        setState((s) => ({ ...s, session: s.session === "loading" ? "needed" : "ended", connected: false }));
+  const endSession = useCallback((wasLoading: boolean) => {
+    ended.current = true;
+    setState((s) => ({ ...s, session: wasLoading && s.session === "loading" ? "needed" : "ended", connected: false }));
+  }, []);
+
+  const load = useCallback(
+    async (background: boolean) => {
+      if (ended.current) return;
+      const seq = ++requested.current;
+      const [doctor, accounts] = await Promise.allSettled([getDoctor(background), getAccounts(background)]);
+      if (ended.current || seq < applied.current) return;
+      applied.current = seq;
+      const failures = [doctor, accounts].flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
+      if (failures.some((e) => e instanceof APIError && e.needsSession)) {
+        endSession(true);
         return;
       }
-      const error = e instanceof Error ? e.message : String(e);
-      setState((s) => ({ ...s, session: s.session === "loading" ? "failed" : s.session, error }));
-    }
-  }, []);
+      if (doctor.status === "rejected") {
+        setState((s) => ({ ...s, session: s.session === "loading" ? "failed" : s.session, error: message(doctor.reason) }));
+        return;
+      }
+      setState((s) => ({
+        ...s,
+        session: "live",
+        doctor: doctor.value,
+        accounts: accounts.status === "fulfilled" ? accounts.value : s.accounts,
+        accountsError: accounts.status === "rejected" ? message(accounts.reason) : undefined,
+        error: undefined,
+      }));
+    },
+    [endSession],
+  );
 
   useEffect(() => {
     void load(false);
@@ -36,7 +62,7 @@ function useOverview(): Overview {
 
   const live = state.session === "live";
   useEffect(() => {
-    if (!live) return;
+    if (!live || ended.current) return;
     const events = new EventSource(eventsURL);
     events.addEventListener("ready", () => {
       setState((s) => ({ ...s, connected: true }));
@@ -50,18 +76,12 @@ function useOverview(): Overview {
     });
     events.addEventListener("session-ended", () => {
       events.close();
-      setState((s) => ({ ...s, session: "ended", connected: false }));
+      endSession(false);
     });
     return () => events.close();
-  }, [live, load]);
+  }, [live, load, endSession]);
 
   return state;
-}
-
-// accountsUnavailable keeps the doctor report on screen when only the accounts cannot be read, as before init.
-function accountsUnavailable(e: unknown): Account[] {
-  if (e instanceof APIError && !e.needsSession) return [];
-  throw e;
 }
 
 export function App() {
@@ -112,7 +132,7 @@ function body(overview: Overview) {
     <>
       {overview.error && <p className="banner banner-fail">{overview.error}</p>}
       {overview.doctor && <Health report={overview.doctor} />}
-      <Accounts accounts={overview.accounts ?? []} />
+      <Accounts accounts={overview.accounts ?? []} error={overview.accountsError} />
       {overview.doctor && (
         <footer className="muted">
           addition {overview.doctor.version} · {overview.doctor.home}
@@ -170,11 +190,13 @@ function Check({ check }: { check: DoctorCheck }) {
   );
 }
 
-function Accounts({ accounts }: { accounts: Account[] }) {
+function Accounts({ accounts, error }: { accounts: Account[]; error?: string }) {
   return (
     <section className="card">
       <h2>Accounts</h2>
-      {accounts.length === 0 ? (
+      {error ? (
+        <p className="banner banner-fail">Could not read the accounts: {error}</p>
+      ) : accounts.length === 0 ? (
         <p className="muted">
           No accounts yet. Connect one with <code>addition connect &lt;app&gt; --as &lt;alias&gt;</code>.
         </p>

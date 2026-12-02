@@ -24,8 +24,10 @@ const (
 	// findAttempts and findWait bound how long a launch waits for the lock owner to publish a live record.
 	findAttempts = 20
 	findWait     = 100 * time.Millisecond
-	// shutdownGrace is how long stopping waits for requests before closing their connections.
+	// shutdownGrace is how long stopping waits for requests before closing their connections, and streamsGrace
+	// how much longer it waits for event streams to end before releasing the lock regardless.
 	shutdownGrace = 5 * time.Second
+	streamsGrace  = 10 * time.Second
 )
 
 // errLocked is returned by tryLock when another process holds the lock.
@@ -54,7 +56,8 @@ type Instance struct {
 	closeMu  sync.Once
 }
 
-// Login is a fresh single-use link and a private page that redirects to it, for the browser launcher.
+// Login is a fresh single-use link for the terminal, and a private page for the browser launcher that redirects
+// to a link with a code of its own, so opening the local browser never spends the link another device needs.
 type Login struct {
 	URL  string
 	Page string
@@ -131,7 +134,11 @@ func answeringInstance(ctx context.Context, baseURL string) string {
 	if err != nil {
 		return ""
 	}
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{
+		Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return ""
@@ -211,13 +218,16 @@ func (i *Instance) NewLogin() (Login, error) {
 	if err != nil {
 		return Login{}, err
 	}
-	parsed, _ := parseCode(code)
-	link := i.baseURL + "/login?code=" + code
-	page, err := writeLoginPage(i.home, parsed, link)
+	pageCode, err := MintCode(i.secret, now, i.codeTTL)
+	if err != nil {
+		return Login{}, err
+	}
+	parsed, _ := parseCode(pageCode)
+	page, err := writeLoginPage(i.home, parsed, i.baseURL+"/login?code="+pageCode)
 	if err != nil {
 		return Login{}, unavailable("cannot write the login page in the data dir")
 	}
-	return Login{URL: link, Page: page}, nil
+	return Login{URL: i.baseURL + "/login?code=" + code, Page: page}, nil
 }
 
 // Serve answers requests until ctx ends, then stops the server, waits for every event stream to end and
@@ -248,7 +258,17 @@ func (i *Instance) Serve(ctx context.Context) error {
 	if srv.Shutdown(shutdown) != nil {
 		_ = srv.Close()
 	}
-	i.server.streamsDone.Wait()
+	streamsEnded := make(chan struct{})
+	go func() {
+		i.server.streamsDone.Wait()
+		close(streamsEnded)
+	}()
+	grace := time.NewTimer(streamsGrace)
+	defer grace.Stop()
+	select {
+	case <-streamsEnded:
+	case <-grace.C:
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

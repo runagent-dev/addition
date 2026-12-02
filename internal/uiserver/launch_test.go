@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -50,7 +51,9 @@ func visit(t *testing.T, link string) bool {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	resp, err = client.Get(link[:strings.Index(link, "/login")] + "/api/v1/accounts")
+	req, _ := http.NewRequest(http.MethodGet, link[:strings.Index(link, "/login")]+"/api/v1/accounts", nil)
+	req.Header.Set("X-Addition-Request", "1")
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,17 +210,21 @@ func TestLoginPagesKeepTheCodeOutOfTheLauncherArguments(t *testing.T) {
 		t.Fatalf("page = %q, want a file in the data dir whose name holds no code", login.Page)
 	}
 	page, err := os.ReadFile(login.Page)
-	if err != nil || !strings.Contains(string(page), login.URL) {
-		t.Fatalf("page holds %q (%v), want a redirect to %s", page, err, login.URL)
+	pageLink := regexp.MustCompile(`http://[^"]+/login\?code=[A-Za-z0-9_-]+`).FindString(string(page))
+	if err != nil || pageLink == "" || pageLink == login.URL {
+		t.Fatalf("page holds %q (%v), want a redirect with a code of its own, apart from %s", page, err, login.URL)
 	}
 	if info, _ := os.Stat(login.Page); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("page mode = %v, want 0600", info.Mode().Perm())
 	}
-	if !visit(t, login.URL) {
-		t.Fatal("the login did not work")
+	if !visit(t, pageLink) {
+		t.Fatal("the page's link did not log in")
 	}
 	if _, err := os.Stat(login.Page); !os.IsNotExist(err) {
 		t.Errorf("the page is still there after its code was used: %v", err)
+	}
+	if !visit(t, login.URL) {
+		t.Fatal("opening the page spent the terminal's link")
 	}
 
 	unused, err := inst.NewLogin()

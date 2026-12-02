@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-// keepAliveEvery is how many quiet polls pass between SSE comments that keep proxies from closing the stream.
-const keepAliveEvery = 15
+const (
+	// keepAliveEvery is how many quiet polls pass between SSE comments that keep proxies from closing the stream.
+	keepAliveEvery = 15
+	// streamWriteTimeout bounds each write to an event stream.
+	streamWriteTimeout = 10 * time.Second
+)
 
 var errSessionEnded = errors.New("session ended")
 
@@ -18,6 +23,10 @@ var errSessionEnded = errors.New("session ended")
 // client secret, because the service returns none.
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path != "/api/v1/events" && r.Header.Get("X-Addition-Request") != "1" {
+		writeAPIError(w, http.StatusForbidden, "request-header-missing", "API requests come from the app, which sends X-Addition-Request: 1")
+		return
+	}
 	id, ok := s.authenticate(w, r)
 	if !ok {
 		return
@@ -51,8 +60,8 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// authenticate finds the request's live session, or answers 401. Only what a person does renews the session:
-// the event stream and the refreshes it triggers (marked X-Addition-Background) do not.
+// authenticate finds the request's live session, or answers 401. Only what a person does in the app renews the
+// session: the event stream and the refreshes it triggers (marked X-Addition-Background) do not.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
 	cookie, err := r.Cookie(s.cookieName)
 	if err == nil {
@@ -85,11 +94,7 @@ func (s *Server) doctor(w http.ResponseWriter, r *http.Request) {
 // events streams server-sent events: ready once the vault is watched, change after any process commits to it,
 // and session-ended when the session idles out.
 func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeAPIError(w, http.StatusInternalServerError, "internal", "this connection cannot stream events")
-		return
-	}
+	stream := http.NewResponseController(w)
 	s.streams.Add(1)
 	s.streamsDone.Add(1)
 	defer func() {
@@ -101,11 +106,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 	polls := 0
 	_ = s.svc.WatchVault(r.Context(), func(changed bool) error {
 		polls++
+		// A client that stops reading ends its stream, and the vault watcher with it, at this deadline.
+		_ = stream.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 		var err error
 		switch {
 		case s.sessions.check(id, s.now()) != sessionLive:
 			_, _ = fmt.Fprint(w, "event: session-ended\ndata: {}\n\n")
-			flusher.Flush()
+			_ = stream.Flush()
 			return errSessionEnded
 		case polls == 1:
 			_, err = fmt.Fprint(w, "event: ready\ndata: {}\n\n")
@@ -114,8 +121,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 		case polls%keepAliveEvery == 0:
 			_, err = fmt.Fprint(w, ": keep-alive\n\n")
 		}
-		flusher.Flush()
-		return err
+		if err != nil {
+			return err
+		}
+		return stream.Flush()
 	})
 }
 

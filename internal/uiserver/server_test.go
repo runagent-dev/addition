@@ -76,20 +76,106 @@ func TestStateChangingRequestsNeedAnAllowedOrigin(t *testing.T) {
 	wantAPIError(t, b.get("/api/v1/accounts"), http.StatusUnauthorized, "unauthenticated")
 }
 
-func TestAnAllowedNameMayComeThroughAnHTTPSProxy(t *testing.T) {
+func TestAnHTTPSProxyIsTrustedOnlyWhenTheLauncherSaysSo(t *testing.T) {
 	f := newFixture(t)
-	srv := f.serve(f.config(func(c *uiserver.Config) { c.AllowHosts = []string{"box.tailnet.ts.net"} }), false)
-	for _, origin := range []string{"https://box.tailnet.ts.net", "https://box.tailnet.ts.net:8443"} {
-		b := newBrowser(t, srv)
+	proxied := f.serve(f.config(func(c *uiserver.Config) {
+		c.AllowHosts = []string{"box.tailnet.ts.net", "other.tailnet.ts.net"}
+		c.HTTPSProxy = true
+	}), false)
+	for host, origin := range map[string]string{
+		"box.tailnet.ts.net": "https://box.tailnet.ts.net", "box.tailnet.ts.net:8443": "https://box.tailnet.ts.net:8443",
+	} {
+		b := newBrowser(t, proxied)
 		b.login(f.code())
-		if resp := b.do(http.MethodDelete, "/api/v1/session", "Host", "box.tailnet.ts.net", "Origin", origin); resp.StatusCode != http.StatusNoContent {
-			t.Errorf("Origin %s: status %d, want 204", origin, resp.StatusCode)
+		if resp := b.do(http.MethodDelete, "/api/v1/session", "Host", host, "Origin", origin); resp.StatusCode != http.StatusNoContent {
+			t.Errorf("Host %s, Origin %s: status %d, want 204", host, origin, resp.StatusCode)
 		}
 	}
+	for _, pair := range [][2]string{
+		{"box.tailnet.ts.net", "https://box.tailnet.ts.net:8443"}, // another port than the request's
+		{"box.tailnet.ts.net:8443", "https://box.tailnet.ts.net"},
+		{"box.tailnet.ts.net", "https://other.tailnet.ts.net"}, // another allowed name
+		{"box.tailnet.ts.net", "http://box.tailnet.ts.net"},    // plain http behind the proxy
+	} {
+		host, origin := pair[0], pair[1]
+		b := newBrowser(t, proxied)
+		b.login(f.code())
+		wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Host", host, "Origin", origin), http.StatusForbidden, "origin-not-allowed")
+	}
+	b := newBrowser(t, proxied)
+	b.login(f.code())
+	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Origin", proxied.URL), http.StatusForbidden, "origin-not-allowed")
+	if cookies := newBrowser(t, proxied).get("/login?code=" + f.code()).Cookies(); len(cookies) != 1 || !cookies[0].Secure {
+		t.Errorf("cookies behind --https-proxy = %+v, want one Secure cookie", cookies)
+	}
+
+	direct := f.serve(f.config(func(c *uiserver.Config) { c.AllowHosts = []string{"box.tailnet.ts.net"} }), false)
+	b = newBrowser(t, direct)
+	b.login(f.code())
+	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Host", "box.tailnet.ts.net", "Origin", "https://box.tailnet.ts.net"),
+		http.StatusForbidden, "origin-not-allowed")
+}
+
+func TestAPIRequestsMustCarryTheAppsHeader(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(), false)
 	b := newBrowser(t, srv)
 	b.login(f.code())
-	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Host", "box.tailnet.ts.net", "Origin", "https://other.tailnet.ts.net"),
-		http.StatusForbidden, "origin-not-allowed")
+	for _, path := range []string{"/api/v1/accounts", "/api/v1/doctor", "/api/v1/nope"} {
+		wantAPIError(t, b.get(path, "X-Addition-Request", ""), http.StatusForbidden, "request-header-missing")
+	}
+	wantAPIError(t, b.do(http.MethodDelete, "/api/v1/session", "Origin", srv.URL, "X-Addition-Request", ""), http.StatusForbidden, "request-header-missing")
+	if resp := b.get("/api/v1/events", "X-Addition-Request", ""); resp.StatusCode != http.StatusOK {
+		t.Errorf("events without the header (EventSource cannot set one): status %d, want 200", resp.StatusCode)
+	}
+	if resp := b.get("/api/v1/instance", "X-Addition-Request", ""); resp.StatusCode != http.StatusOK {
+		t.Errorf("instance without the header: status %d, want 200", resp.StatusCode)
+	}
+
+	for range 3 {
+		f.clock.Advance(14 * time.Minute)
+		b.get("/api/v1/accounts", "X-Addition-Request", "")
+	}
+	wantAPIError(t, b.get("/api/v1/accounts"), http.StatusUnauthorized, "session-expired")
+}
+
+func TestHostsAreComparedInTheirCanonicalForm(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(func(c *uiserver.Config) { c.AllowHosts = []string{"2001:DB8:0:0::1", "Box.Tailnet.TS.net"} }), false)
+	b := newBrowser(t, srv)
+	b.login(f.code())
+	for _, host := range []string{"[0:0:0:0:0:0:0:1]", "[2001:db8::1]:8787", "[2001:0db8:0000::0001]", "box.tailnet.ts.net"} {
+		if resp := b.get("/api/v1/accounts", "Host", host); resp.StatusCode != http.StatusOK {
+			t.Errorf("Host %s: status %d, want 200", host, resp.StatusCode)
+		}
+	}
+}
+
+func TestACodeIsRedeemedOnceUnderConcurrency(t *testing.T) {
+	f := newFixture(t)
+	srv := f.serve(f.config(), false)
+	code := f.code()
+	results := make(chan int, 8)
+	for range 8 {
+		go func() {
+			resp, err := newBrowser(t, srv).client.Get(srv.URL + "/login?code=" + code)
+			if err != nil {
+				results <- 0
+				return
+			}
+			_ = resp.Body.Close()
+			results <- resp.StatusCode
+		}()
+	}
+	wins := 0
+	for range 8 {
+		if <-results == http.StatusSeeOther {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Errorf("%d of 8 concurrent redemptions won, want 1", wins)
+	}
 }
 
 func TestSendsNoCORSHeaders(t *testing.T) {
@@ -181,7 +267,7 @@ func TestTheCookieIsSecureOverHTTPS(t *testing.T) {
 	}
 
 	plain := f.serve(f.config(), false)
-	resp = newBrowser(t, plain).get("/login?code="+f.code(), "X-Forwarded-Proto", "https")
+	resp = newBrowser(t, plain).get("/login?code="+f.code(), "X-Forwarded-Proto", "https", "X-Forwarded-Ssl", "on", "Forwarded", "proto=https")
 	if cookies := resp.Cookies(); len(cookies) != 1 || cookies[0].Secure {
 		t.Errorf("cookies over plain HTTP claiming a proxy = %+v, want one cookie that is not Secure", cookies)
 	}

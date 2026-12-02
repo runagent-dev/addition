@@ -31,27 +31,37 @@ func writeLoginPage(home string, c loginCode, link string) (string, error) {
 
 // removeLoginPage deletes the page of a spent code, whichever page has its nonce.
 func removeLoginPage(home string, nonce []byte) {
-	if home == "" {
-		return
-	}
 	sum := sha256.Sum256(nonce)
-	matches, _ := filepath.Glob(filepath.Join(home, loginPagePrefix+"*-"+hex.EncodeToString(sum[:16])+".html"))
-	for _, m := range matches {
-		_ = os.Remove(m)
+	suffix := "-" + hex.EncodeToString(sum[:16]) + ".html"
+	for _, name := range loginPages(home) {
+		if strings.HasSuffix(name, suffix) {
+			_ = os.Remove(filepath.Join(home, name))
+		}
 	}
 }
 
 // sweepLoginPages deletes the pages whose codes expired by now; a zero now deletes them all.
 func sweepLoginPages(home string, now time.Time) {
-	if home == "" {
-		return
-	}
-	matches, _ := filepath.Glob(filepath.Join(home, loginPagePrefix+"*.html"))
-	for _, m := range matches {
-		expiry, _, _ := strings.Cut(strings.TrimPrefix(filepath.Base(m), loginPagePrefix), "-")
+	for _, name := range loginPages(home) {
+		expiry, _, _ := strings.Cut(strings.TrimPrefix(name, loginPagePrefix), "-")
 		unix, err := strconv.ParseInt(expiry, 10, 64)
 		if now.IsZero() || err != nil || !now.Before(time.Unix(unix, 0)) {
-			_ = os.Remove(m)
+			_ = os.Remove(filepath.Join(home, name))
 		}
 	}
+}
+
+// loginPages lists the names of the login pages in home.
+func loginPages(home string) []string {
+	if home == "" {
+		return nil
+	}
+	entries, _ := os.ReadDir(home)
+	var names []string
+	for _, e := range entries {
+		if name := e.Name(); e.Type().IsRegular() && strings.HasPrefix(name, loginPagePrefix) && strings.HasSuffix(name, ".html") {
+			names = append(names, name)
+		}
+	}
+	return names
 }

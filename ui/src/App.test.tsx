@@ -40,7 +40,11 @@ const home = { ...work, alias: "home", identity: "me@home.example", default: fal
 let accounts: object[];
 let unauthenticated: boolean;
 let failing: boolean;
-let requests: { path: string; background: boolean }[];
+let requests: { path: string; background: boolean; marked: boolean }[];
+let accountsFailing: boolean;
+// held collects responses that wait for the test to release them, in the order requested.
+let holding: boolean;
+let held: (() => void)[];
 let container: HTMLDivElement;
 let root: Root;
 
@@ -52,6 +56,9 @@ beforeEach(() => {
   accounts = [work];
   unauthenticated = false;
   failing = false;
+  accountsFailing = false;
+  holding = false;
+  held = [];
   requests = [];
   FakeEventSource.last = undefined;
   vi.stubGlobal("EventSource", FakeEventSource);
@@ -59,18 +66,31 @@ beforeEach(() => {
     "fetch",
     vi.fn((path: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
-      requests.push({ path, background: headers.get("X-Addition-Background") === "1" });
-      if (failing) return respond(500, { error: { code: "vault", message: "the vault database is corrupt" } });
-      if (unauthenticated) return respond(401, { error: { code: "unauthenticated", message: "no session" } });
-      if (path === "/api/v1/doctor") return respond(200, doctor);
-      if (path === "/api/v1/accounts") return respond(200, accounts);
-      return respond(404, { error: { code: "not-found", message: "no such route" } });
+      requests.push({ path, background: headers.get("X-Addition-Background") === "1", marked: headers.get("X-Addition-Request") === "1" });
+      const answer = route(path);
+      if (!holding) return answer();
+      return new Promise<Response>((resolve) => held.push(() => resolve(answer())));
     }),
   );
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
 });
+
+// route answers a request with what the fake API holds when the answer is released.
+function route(path: string): () => Promise<Response> {
+  const snapshot = [...accounts];
+  return () => {
+      if (failing) return respond(500, { error: { code: "vault", message: "the vault database is corrupt" } });
+      if (unauthenticated) return respond(401, { error: { code: "unauthenticated", message: "no session" } });
+      if (path === "/api/v1/doctor") return respond(200, doctor);
+      if (path === "/api/v1/accounts") {
+        if (accountsFailing) return respond(500, { error: { code: "vault", message: "cannot read the accounts" } });
+        return respond(200, snapshot);
+      }
+      return respond(404, { error: { code: "not-found", message: "no such route" } });
+  };
+}
 
 afterEach(() => {
   act(() => root.unmount());
@@ -159,4 +179,61 @@ test("a failed first load shows the error", async () => {
 
   expect(container.textContent).toContain("the vault database is corrupt");
   expect(container.textContent).not.toContain("Loading");
+});
+
+test("every API request carries the app's header", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  await act(async () => FakeEventSource.last?.emit("change"));
+  await settle();
+  expect(requests.length).toBeGreaterThan(2);
+  expect(requests.every((r) => r.marked)).toBe(true);
+});
+
+test("an older refresh that answers late does not replace a newer one", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  holding = true;
+  await act(async () => FakeEventSource.last?.emit("change"));
+  accounts = [work, home];
+  await act(async () => FakeEventSource.last?.emit("change"));
+  const [oldDoctor, oldAccounts, newDoctor, newAccounts] = held;
+  await act(async () => {
+    newDoctor();
+    newAccounts();
+  });
+  await settle();
+  expect(container.textContent).toContain("gmail:home");
+  await act(async () => {
+    oldDoctor();
+    oldAccounts();
+  });
+  await settle();
+  expect(container.textContent).toContain("gmail:home");
+});
+
+test("nothing brings the overview back after the session ended", async () => {
+  await act(async () => root.render(<App />));
+  await settle();
+  const stream = FakeEventSource.last;
+  holding = true;
+  await act(async () => stream?.emit("change"));
+  await act(async () => stream?.emit("session-ended"));
+  await settle();
+  await act(async () => held.forEach((release) => release()));
+  await settle();
+
+  expect(container.textContent).toContain("Your session ended");
+  expect(FakeEventSource.last).toBe(stream);
+  expect(stream?.closed).toBe(true);
+});
+
+test("an accounts error is shown as an error", async () => {
+  accountsFailing = true;
+  await act(async () => root.render(<App />));
+  await settle();
+
+  expect(container.textContent).toContain("cannot read the accounts");
+  expect(container.textContent).not.toContain("No accounts yet");
+  expect(container.textContent).toContain("the vault is initialised (schema 9)");
 });

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -34,7 +35,10 @@ type Config struct {
 	Host string
 	Port int
 	// AllowHosts are the names, besides loopback and Host, that browsers may use to reach the server.
-	AllowHosts  []string
+	AllowHosts []string
+	// HTTPSProxy says an HTTPS proxy on an AllowHosts name, such as tailscale serve, fronts the server: pages come
+	// from https origins and cookies are Secure. Forwarded headers are never trusted either way.
+	HTTPSProxy  bool
 	IdleTimeout time.Duration
 	CodeTTL     time.Duration
 	// Assets is the built web app; nil means the one embedded in the binary.
@@ -109,13 +113,17 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	return s, nil
 }
 
-// hostname is the lower-case name in a Host header or allow-list entry, without port, brackets or trailing dot.
+// hostname is the canonical name in a Host header or allow-list entry: lower case, without port, brackets or
+// trailing dot, and an IP in its compressed form.
 func hostname(hostport string) string {
 	host := hostport
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		host = h
 	}
 	host = strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
 	return strings.ToLower(host)
 }
 
@@ -147,20 +155,24 @@ func changesState(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
-// allowedOrigin accepts the page's own origin: http on the very host and port the request came to, or https on
-// a name given with --allow-host, which is how a proxy such as tailscale serve presents the UI.
+// allowedOrigin accepts only the page's own origin: the scheme the browser used and the very host and port the
+// request came to. Behind --https-proxy that is https on an --allow-host name.
 func (s *Server) allowedOrigin(r *http.Request) bool {
 	u, err := url.Parse(r.Header.Get("Origin"))
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	switch u.Scheme {
-	case "http":
-		return s.hosts[hostname(u.Host)] && strings.EqualFold(u.Host, r.Host)
-	case "https":
-		return s.proxyNames[hostname(u.Host)]
+	if u.Scheme != s.pageScheme(r) || !strings.EqualFold(u.Host, r.Host) || !s.hosts[hostname(u.Host)] {
+		return false
 	}
-	return false
+	return r.TLS != nil || !s.cfg.HTTPSProxy || s.proxyNames[hostname(u.Host)]
+}
+
+func (s *Server) pageScheme(r *http.Request) string {
+	if r.TLS != nil || s.cfg.HTTPSProxy {
+		return "https"
+	}
+	return "http"
 }
 
 // instanceID is a public name for the launch that reveals nothing about its secret.
@@ -195,7 +207,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	removeLoginPage(s.home, nonce)
 	http.SetCookie(w, &http.Cookie{
-		Name: s.cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
+		Name: s.cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.pageScheme(r) == "https",
 	})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }

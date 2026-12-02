@@ -89,12 +89,20 @@ func (u *uiHarness) followPage(page string) string {
 	if info, err := os.Stat(page); err != nil || info.Mode().Perm() != 0o600 {
 		u.t.Fatalf("login page %s: %v, %v; want a 0600 file", page, info, err)
 	}
-	data, _ := os.ReadFile(page)
-	link := loginLink.FindString(string(data))
-	if link == "" || !strings.Contains(u.tty.String(), link) {
-		u.t.Fatalf("login page %q and terminal %q, want the same link in both", data, u.tty.String())
+	links := loginLink.FindAllString(u.tty.String(), -1)
+	if len(links) == 0 {
+		u.t.Fatalf("no link on the terminal %q", u.tty.String())
+	}
+	link, pageLink := links[len(links)-1], u.pageLink(page)
+	if pageLink == "" || pageLink == link || strings.Contains(u.tty.String(), pageLink) {
+		u.t.Fatalf("the page links to %q and the terminal shows %q; want two separate codes", pageLink, link)
 	}
 	return link
+}
+
+func (u *uiHarness) pageLink(page string) string {
+	data, _ := os.ReadFile(page)
+	return loginLink.FindString(string(data))
 }
 
 // session logs in through link and returns a client holding the session.
@@ -112,7 +120,9 @@ func session(t *testing.T, link string) (*http.Client, string) {
 
 func getBody(t *testing.T, client *http.Client, url string) (int, string) {
 	t.Helper()
-	resp, err := client.Get(url)
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req.Header.Set("X-Addition-Request", "1")
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,8 +201,8 @@ func TestTheLoginPageIsGoneOnceItsLinkIsUsed(t *testing.T) {
 	done := make(chan result, 1)
 	go func() { done <- u.runContext(ctx, nil, "ui") }()
 	page := <-u.opened
-	link := u.followPage(page)
-	session(t, link)
+	u.followPage(page)
+	session(t, u.pageLink(page))
 	if _, err := os.Stat(page); !os.IsNotExist(err) {
 		t.Errorf("the login page outlived its code: %v", err)
 	}
@@ -243,6 +253,7 @@ func TestUIHostFlags(t *testing.T) {
 		{"ui", "--port", "70000"},
 		{"ui", "--allow-host", ""},
 		{"ui", "--allow-host", "box:443"},
+		{"ui", "--https-proxy"},
 		{"ui", "--allow-host", "-box"},
 		{"ui", "--allow-host", "box..ts.net"},
 		{"ui", "--host", "100.101.102.103", "--allow-host", ""},

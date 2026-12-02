@@ -108,8 +108,8 @@ An agent can name itself with `ADDITION_AGENT`, which the log shows as claimed.
 Rather click than type? `addition ui` (or plain `addition` at a terminal) opens a local web page over the same vault:
 the `doctor` report and your accounts, updated live while agents work. It listens on 127.0.0.1 only, and the login
 link goes to your terminal, works once and expires in 5 minutes; a second `addition ui` gives a new link to the running
-one. From a phone or another machine, forward the port over SSH or use `tailscale serve` with
-`--allow-host <name>`. Like `addition log`, it needs you at a terminal, never an agent.
+one. From a phone or another machine, forward the port over SSH, or put `tailscale serve --bg <port>` in front of
+`addition ui --port <port> --allow-host <name> --https-proxy`. Like `addition log`, it needs you at a terminal, never an agent.
 
 ### Coming
 

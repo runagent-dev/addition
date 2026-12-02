@@ -45,7 +45,8 @@ export class APIError extends Error {
 
 // A background request (a refresh the server's events asked for) does not count as the person being active.
 async function getJSON<T>(path: string, background: boolean): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+  // The server refuses API requests without this header, which a cross-origin page cannot send unasked.
+  const headers: Record<string, string> = { Accept: "application/json", "X-Addition-Request": "1" };
   if (background) headers["X-Addition-Background"] = "1";
   const response = await fetch(path, { headers, credentials: "same-origin" });
   const body = await response.json().catch(() => null);

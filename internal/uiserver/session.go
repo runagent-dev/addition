@@ -76,19 +76,15 @@ func (s *sessions) redeem(code string, now time.Time) (string, []byte, error) {
 	if !ok || !hmac.Equal(c.mac, codeMAC(s.secret, c.payload)) {
 		return "", nil, errBadCode
 	}
-	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl {
-		return "", nil, errBadCode
-	}
 	id, err := randomToken()
 	if err != nil {
 		return "", nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for nonce, until := range s.used {
-		if now.After(until) {
-			delete(s.used, nonce)
-		}
+	s.sweep(now)
+	if !now.Before(c.expires) || c.expires.Sub(now) > s.ttl {
+		return "", nil, errBadCode
 	}
 	nonce := string(c.nonce)
 	if _, spent := s.used[nonce]; spent {
@@ -118,17 +114,31 @@ func (s *sessions) state(id string, now time.Time, active bool) sessionState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	seen, ok := s.lastSeen[id]
+	s.sweep(now)
 	if !ok {
 		return sessionMissing
 	}
 	if now.Sub(seen) > s.idle {
-		delete(s.lastSeen, id)
 		return sessionExpired
 	}
 	if active {
 		s.lastSeen[id] = now
 	}
 	return sessionLive
+}
+
+// sweep drops idle sessions and the spent codes that have expired anyway; the caller holds mu.
+func (s *sessions) sweep(now time.Time) {
+	for id, seen := range s.lastSeen {
+		if now.Sub(seen) > s.idle {
+			delete(s.lastSeen, id)
+		}
+	}
+	for nonce, until := range s.used {
+		if !now.Before(until) {
+			delete(s.used, nonce)
+		}
+	}
 }
 
 func (s *sessions) end(id string) {

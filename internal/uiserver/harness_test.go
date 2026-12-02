@@ -157,19 +157,26 @@ type browser struct {
 func newBrowser(t *testing.T, srv *httptest.Server) *browser {
 	t.Helper()
 	jar, _ := cookiejar.New(nil)
-	client := srv.Client()
+	shared := *srv.Client() // a copy, so each browser keeps its own jar
+	client := &shared
 	client.Jar = jar
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &browser{t: t, srv: srv, client: client}
 }
 
+// do sends a request as the app's page would, with X-Addition-Request set; a header given as "" is left out.
 func (b *browser) do(method, path string, header ...string) *http.Response {
 	b.t.Helper()
 	req, err := http.NewRequest(method, b.srv.URL+path, nil)
 	if err != nil {
 		b.t.Fatal(err)
 	}
+	req.Header.Set("X-Addition-Request", "1")
 	for i := 0; i+1 < len(header); i += 2 {
+		if header[i+1] == "" {
+			req.Header.Del(header[i])
+			continue
+		}
 		if header[i] == "Host" {
 			// The jar files cookies under the Host header, so a session is carried over to the other name by hand.
 			req.Host = header[i+1]
