@@ -195,7 +195,11 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	if err != nil {
 		failure := callFailure(acct, provider, err)
 		attempted, sent := errors.AsType[*proxy.Attempted](err)
-		if sent {
+		_, unrenewed := errors.AsType[*proxy.AuthFailure](err)
+		if sent && unrenewed {
+			calls.finishUnread(ctx, attempted.Status, attempted.Attempts, failure)
+			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
+		} else if sent {
 			calls.fail(ctx, failure, attempted.Status, attempted.Attempts)
 			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
 		} else {

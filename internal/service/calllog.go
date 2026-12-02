@@ -145,20 +145,13 @@ func isGrantEndpoint(p *catalog.Provider, target *url.URL) bool {
 	return false
 }
 
-// secrets adds the credentials the vault holds now for the call's account to every one seen before, and
-// returns all of them in each form a URL, header or body may carry them.
+// secrets adds every credential the vault holds now, for any account, to every one seen before in this call,
+// and returns all of them in each form a URL, header or body may carry them.
 func (l *callLog) secrets(ctx context.Context, sent ...string) []string {
 	l.seen = append(l.seen, sent...)
-	if l.row.AccountID != 0 {
-		cred, err := l.store.GetCredential(ctx, l.row.AccountID)
-		l.unsure = l.unsure || err != nil && !errors.Is(err, vault.ErrNotFound)
-		l.seen = append(l.seen, cred.AccessToken, cred.RefreshToken)
-	}
-	if l.provider != nil && l.provider.IdentityRoot != "" {
-		client, err := l.store.GetOAuthClient(ctx, l.provider.IdentityRoot)
-		l.unsure = l.unsure || err != nil && !errors.Is(err, vault.ErrNotFound)
-		l.seen = append(l.seen, client.ClientSecret)
-	}
+	held, err := l.store.AllSecrets(ctx)
+	l.unsure = l.unsure || err != nil
+	l.seen = append(l.seen, held...)
 	return secretForms(l.seen)
 }
 
@@ -186,22 +179,40 @@ func secretForms(secrets []string) []string {
 
 // request is what the caller asked to send, before addition attaches a token.
 func (l *callLog) request(target *url.URL, rawPath string, secrets []string) CallDetails {
-	d := CallDetails{Cwd: l.caller.Cwd, ParentProcess: l.caller.ParentProcess, ParentPID: l.caller.ParentPID,
-		RequestHeaders: scrubHeader(l.req.header, secrets)}
+	d := CallDetails{Cwd: l.caller.Cwd, ParentProcess: l.caller.ParentProcess, ParentPID: l.caller.ParentPID}
+	if !l.grant {
+		d.RequestHeaders = scrubHeader(l.req.header, secrets)
+	}
 	if target != nil {
 		d.Path = scrub(target.EscapedPath(), secrets)
 		if !l.grant {
 			d.Query = scrub(target.RawQuery, secrets)
 		}
 	} else {
-		d.Path = scrub(withoutUserinfo(rawPath), secrets)
+		d.Path = scrub(withoutUserinfo(withoutQuery(rawPath)), secrets)
 	}
 	if !l.grant {
-		d.RequestBody = recordBytes(l.req.body, secrets, !l.unsure)
+		d.RequestBody = recordBytes(l.req.body, requestContentType(l.req), secrets, !l.unsure)
 	}
 	l.row.RequestBytes = int64(len(l.req.body))
 	l.row.RequestTruncated = d.RequestBody != nil && d.RequestBody.Truncated
 	return d
+}
+
+// withoutQuery cuts a raw path at its query or fragment, which a refused call never keeps.
+func withoutQuery(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		return raw[:i]
+	}
+	return raw
+}
+
+// requestContentType is the type the engine sends a body with: the caller's, else JSON.
+func requestContentType(req callRequest) string {
+	if t := req.header.Get("Content-Type"); t != "" {
+		return t
+	}
+	return "application/json"
 }
 
 var userinfo = regexp.MustCompile(`//[^/?#]*@`)
@@ -287,15 +298,23 @@ func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCa
 	secrets := l.secrets(ctx, resp.Tokens...)
 	l.row.Status = resp.Status
 	l.row.ResponseBytes = body.read
-	d := CallDetails{ResponseHeaders: scrubHeader(resp.Header, secrets), Attempts: resp.Attempts}
+	d := CallDetails{Attempts: resp.Attempts}
 	if !l.grant {
-		d.ResponseBody = body.recorded(secrets, !l.unsure)
+		d.ResponseHeaders = scrubHeader(resp.Header, secrets)
+		d.ResponseBody = body.recorded(resp.Header.Get("Content-Type"), secrets, !l.unsure)
 	}
 	l.row.ResponseTruncated = d.ResponseBody != nil && d.ResponseBody.Truncated
 	if failure != nil {
 		d.Reason, d.Error = failure.Code, failure.Message
 	}
 	l.settle(ctx, vault.CallFinished, d)
+}
+
+// finishUnread records a response addition received but never read, such as a 401 whose token could not be
+// renewed: its status, every attempt and why the call stopped, with no headers or body.
+func (l *callLog) finishUnread(ctx context.Context, status int, attempts []int, failure *Error) {
+	l.row.Status = status
+	l.settle(ctx, vault.CallFinished, CallDetails{Attempts: attempts, Reason: failure.Code, Error: failure.Message})
 }
 
 // settle writes a closing event whatever ctx says, within AuditTimeout, then prunes past the retention.
@@ -367,12 +386,17 @@ func scrubHeader(h http.Header, secrets []string) http.Header {
 }
 
 // recordBytes logs a body held whole in memory.
-func recordBytes(data []byte, secrets []string, textAllowed bool) *RecordedBody {
+func recordBytes(data []byte, contentType string, secrets []string, textAllowed bool) *RecordedBody {
 	if len(data) == 0 {
 		return nil
 	}
 	sum := sha256.Sum256(data)
-	return textOrDigest(data, int64(len(data)), true, hex.EncodeToString(sum[:]), secrets, textAllowed)
+	return textOrDigest(data, int64(len(data)), true, hex.EncodeToString(sum[:]), secrets, textAllowed && isLoggableText(contentType, data))
+}
+
+// isLoggableText applies the rule call delivery uses, by content type or sniffed first bytes, and refuses a NUL.
+func isLoggableText(contentType string, data []byte) bool {
+	return isTextual(contentType, data[:min(len(data), sniffLength)]) && bytes.IndexByte(data, 0) < 0
 }
 
 // textOrDigest keeps data as scrubbed text up to MaxLoggedBody beside the body's size and digest, or only
@@ -435,7 +459,7 @@ func (c *bodyCapture) Read(p []byte) (int, error) {
 
 func (c *bodyCapture) Close() error { return c.src.Close() }
 
-func (c *bodyCapture) recorded(secrets []string, textAllowed bool) *RecordedBody {
+func (c *bodyCapture) recorded(contentType string, secrets []string, textAllowed bool) *RecordedBody {
 	if c.read == 0 && c.eof {
 		return nil
 	}
@@ -447,7 +471,7 @@ func (c *bodyCapture) recorded(secrets []string, textAllowed bool) *RecordedBody
 		return nil
 	}
 	complete := c.eof && int64(len(c.kept)) == c.read
-	return textOrDigest(c.kept, c.read, complete, digest, secrets, textAllowed)
+	return textOrDigest(c.kept, c.read, complete, digest, secrets, textAllowed && isLoggableText(contentType, c.kept))
 }
 
 var pathParam = regexp.MustCompile(`\{[^}]*\}`)

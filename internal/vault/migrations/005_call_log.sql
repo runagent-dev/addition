@@ -27,3 +27,6 @@ CREATE TABLE IF NOT EXISTS call_log (
 
 CREATE INDEX IF NOT EXISTS call_log_by_call ON call_log (call_id);
 CREATE INDEX IF NOT EXISTS call_log_by_time ON call_log (created_at);
+
+-- The head is sealed with a MAC once the vault is unlocked; until then it awaits its genesis value.
+INSERT INTO meta (key, value) VALUES ('call_log_head', 'pending') ON CONFLICT (key) DO NOTHING;

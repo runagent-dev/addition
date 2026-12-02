@@ -6,7 +6,7 @@ import (
 )
 
 func TestABodyIsKeptAsADigestWhenTheSecretsAreUnknown(t *testing.T) {
-	body := recordBytes([]byte(`{"maybe":"a secret"}`), nil, false)
+	body := recordBytes([]byte(`{"maybe":"a secret"}`), "application/json", nil, false)
 	if body == nil || body.Text != "" || body.SHA256 == "" || body.Bytes != 20 {
 		t.Errorf("body = %+v, want only its size and sha256", body)
 	}

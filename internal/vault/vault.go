@@ -102,6 +102,9 @@ func Init(ctx context.Context, env Env, opts InitOptions) (InitResult, error) {
 	if err := (ops{q: tx, now: env.Now}).Audit(ctx, InitEvent{KeySource: source}); err != nil {
 		return InitResult{}, err
 	}
+	if err := (ops{q: tx, key: key, vaultID: rec.vaultID}).sealGenesisHead(ctx); err != nil {
+		return InitResult{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return InitResult{}, err
 	}
@@ -197,11 +200,15 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 	if err == nil {
 		key, err = unlock(env, home, rec)
 	}
+	st := &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db}
+	if err == nil {
+		err = st.sealPendingGenesis(ctx)
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db}, nil
+	return st, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -263,7 +270,7 @@ func holdsNoVaultData(ctx context.Context, q querier) (bool, error) {
 	err := q.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM oauth_clients) + (SELECT count(*) FROM accounts) +
 		(SELECT count(*) FROM credentials) + (SELECT count(*) FROM audit_log) +
-		(SELECT count(*) FROM meta WHERE key != ?)`, metaSchemaVersion).Scan(&n)
+		(SELECT count(*) FROM meta WHERE key NOT IN (?, ?))`, metaSchemaVersion, metaCallLogHead).Scan(&n)
 	return n == 0, err
 }
 

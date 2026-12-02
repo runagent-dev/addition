@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,9 @@ func TestATokenEndpointCallIsRecordedWithoutBodiesOrQuery(t *testing.T) {
 	started := shown.Events[0].Details
 	if started.Query != "" || started.RequestBody != nil || started.Path != "/token" {
 		t.Errorf("a token endpoint call was recorded with path %q, query %q and body %+v; want the path only", started.Path, started.Query, started.RequestBody)
+	}
+	if len(started.RequestHeaders) != 0 {
+		t.Errorf("a token endpoint call kept request headers %v", started.RequestHeaders)
 	}
 	if strings.Contains(rawLogText(t, c.home), "pasted-grant") {
 		t.Error("a token endpoint body reached the log")
@@ -118,8 +122,12 @@ func TestAFailedRenewalKeepsTheStatusItGot(t *testing.T) {
 	c.google.configure(func(g *fakeGoogle) { g.refreshError = "invalid_grant" })
 	c.call("GET", "/gmail/v1/users/me/profile")
 	rows := logRows(t, c.home)
-	if last := rows[len(rows)-1]; last.Event != "failed" || last.Status != 401 {
-		t.Errorf("closing event = %+v, want failed with the 401 it received", last)
+	if last := rows[len(rows)-1]; last.Event != "finished" || last.Status != 401 {
+		t.Errorf("closing event = %+v, want finished with the 401 it received", last)
+	}
+	finished := c.logShow(c.lastCallID()).Events[1]
+	if !slices.Equal(finished.Details.Attempts, []int{401}) || finished.Details.Reason != "needs-reauth" || finished.Details.ResponseBody != nil {
+		t.Errorf("finished = %+v, want attempts [401], reason needs-reauth and no body", finished.Details)
 	}
 }
 

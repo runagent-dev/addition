@@ -128,8 +128,36 @@ func (o ops) callLogHeadValue(id int64, rowHash string) string {
 	return ref + ":" + o.chainMAC("head", ref)
 }
 
+// pendingGenesis is the head the migration writes, before the vault's key can seal the genesis head.
+const pendingGenesis = "pending"
+
+// genesisHead is the head of a log that never held a row.
+func (o ops) genesisHead() string { return o.callLogHeadValue(0, "") }
+
+func (o ops) sealGenesisHead(ctx context.Context) error {
+	return setMeta(ctx, o.q, metaCallLogHead, o.genesisHead())
+}
+
+// sealPendingGenesis replaces the head a migration left with the genesis head, once, while the log is empty.
+func (s *Store) sealPendingGenesis(ctx context.Context) error {
+	if head, err := getMeta(ctx, s.q, metaCallLogHead); err != nil || head != pendingGenesis {
+		return nil
+	}
+	return s.WithImmediateTx(ctx, func(tx *Tx) error {
+		head, err := getMeta(ctx, tx.q, metaCallLogHead)
+		if err != nil || head != pendingGenesis {
+			return err
+		}
+		var rows int
+		if err := tx.q.QueryRowContext(ctx, `SELECT count(*) FROM call_log`).Scan(&rows); err != nil || rows > 0 {
+			return err
+		}
+		return tx.sealGenesisHead(ctx)
+	})
+}
+
 // checkedHead is the row_hash the next row links to: the newest row's, once the head's MAC holds, the head
-// names that row and the row itself is intact. An empty log with no head links to nothing.
+// names that row and the row itself is intact. An empty log links to nothing, under the genesis head.
 func (o ops) checkedHead(ctx context.Context) (string, error) {
 	head, err := getMeta(ctx, o.q, metaCallLogHead)
 	if errors.Is(err, ErrNotFound) {
@@ -138,10 +166,13 @@ func (o ops) checkedHead(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if head == "" {
+		return "", fmt.Errorf("%w (its head is missing)", ErrCallLogTampered)
+	}
 	newest, err := scanCall(o.q.QueryRowContext(ctx, `SELECT `+callColumns+` FROM call_log ORDER BY id DESC LIMIT 1`))
 	if errors.Is(err, sql.ErrNoRows) {
-		if head != "" {
-			return "", fmt.Errorf("%w (its newest rows are missing)", ErrCallLogTampered)
+		if head != o.genesisHead() {
+			return "", fmt.Errorf("%w (its head names rows that are missing)", ErrCallLogTampered)
 		}
 		return "", nil
 	}
@@ -189,7 +220,9 @@ func (o ops) callChainKey() []byte {
 // CallQuery selects call_log rows; zero fields match everything. AccountIDs, when not nil, must contain the row's account.
 type CallQuery struct {
 	// Events, when set, lists the events to return.
-	Events      []string
+	Events []string
+	// Account, when set, is app:alias or alias, matched against the accounts as the query runs.
+	Account     string
 	CallID      string
 	Provider    string
 	AccountIDs  []int64
@@ -206,13 +239,13 @@ const callColumns = `id, call_id, event, account_id, provider, operation_id, met
 	purged_through, purged_rows, sealed, prev_hash, row_hash`
 
 // CallEvents passes each matching row to fn, newest first unless q.Ascending, until fn returns false.
-func (s *Store) CallEvents(ctx context.Context, q CallQuery, fn func(CallRecord) bool) error {
+func (o ops) CallEvents(ctx context.Context, q CallQuery, fn func(CallRecord) bool) error {
 	where, args := q.filter()
 	order := "DESC"
 	if q.Ascending {
 		order = "ASC"
 	}
-	rows, err := s.q.QueryContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE `+where+` ORDER BY id `+order, args...)
+	rows, err := o.q.QueryContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE `+where+` ORDER BY id `+order, args...)
 	if err != nil {
 		return err
 	}
@@ -223,7 +256,7 @@ func (s *Store) CallEvents(ctx context.Context, q CallQuery, fn func(CallRecord)
 			return err
 		}
 		if q.WithDetails && r.sealed != "" {
-			plaintext, err := s.open(callSlot(r.ID), r.sealed)
+			plaintext, err := o.open(callSlot(r.ID), r.sealed)
 			if err != nil {
 				return fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, r.ID)
 			}
@@ -266,6 +299,9 @@ func (q CallQuery) filter() (string, []any) {
 		}
 		add("account_id IN ("+placeholders+")", ids...)
 	}
+	if q.Account != "" {
+		add("account_id IN (SELECT id FROM accounts WHERE provider || ':' || alias = ? OR alias = ?)", q.Account, q.Account)
+	}
 	if q.Agent != "" {
 		add("claimed_agent = ?", q.Agent)
 	}
@@ -296,8 +332,8 @@ func scanCall(row scanner) (storedCall, error) {
 }
 
 // ClosingCall is a call's newest finished or failed row, whatever its time; found is false for none.
-func (s *Store) ClosingCall(ctx context.Context, callID string) (r CallRecord, found bool, err error) {
-	row, err := scanCall(s.q.QueryRowContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE call_id = ? AND event IN (?, ?)
+func (o ops) ClosingCall(ctx context.Context, callID string) (r CallRecord, found bool, err error) {
+	row, err := scanCall(o.q.QueryRowContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE call_id = ? AND event IN (?, ?)
 		ORDER BY id DESC LIMIT 1`, callID, CallFinished, CallFailed))
 	if errors.Is(err, sql.ErrNoRows) {
 		return CallRecord{}, false, nil
@@ -306,25 +342,89 @@ func (s *Store) ClosingCall(ctx context.Context, callID string) (r CallRecord, f
 }
 
 // CallDetails opens the sealed details of one row; a row with none has nil details.
-func (s *Store) CallDetails(ctx context.Context, id int64) ([]byte, error) {
+func (o ops) CallDetails(ctx context.Context, id int64) ([]byte, error) {
 	var sealed string
-	if err := s.q.QueryRowContext(ctx, `SELECT sealed FROM call_log WHERE id = ?`, id).Scan(&sealed); err != nil {
+	if err := o.q.QueryRowContext(ctx, `SELECT sealed FROM call_log WHERE id = ?`, id).Scan(&sealed); err != nil {
 		return nil, err
 	}
 	if sealed == "" {
 		return nil, nil
 	}
-	plaintext, err := s.open(callSlot(id), sealed)
+	plaintext, err := o.open(callSlot(id), sealed)
 	if err != nil {
 		return nil, fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, id)
 	}
 	return []byte(plaintext), nil
 }
 
+// HasStart reports whether a call's started or refused row is still in the log.
+func (o ops) HasStart(ctx context.Context, callID string) (bool, error) {
+	var n int
+	err := o.q.QueryRowContext(ctx, `SELECT count(*) FROM call_log WHERE call_id = ? AND event IN (?, ?)`, callID, CallStarted, CallRefused).Scan(&n)
+	return n > 0, err
+}
+
+// CallLogView reads the call log inside one read transaction.
+type CallLogView struct{ ops }
+
+// ReadCallLog runs fn on one snapshot of the call log: a purge committed meanwhile is wholly in it or wholly out.
+func (s *Store) ReadCallLog(ctx context.Context, fn func(CallLogView) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN DEFERRED`); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`) }()
+	view := CallLogView{s.ops}
+	view.q = conn
+	return fn(view)
+}
+
+// AllSecrets is every credential the vault holds: each account's access and refresh token and each OAuth client secret.
+func (o ops) AllSecrets(ctx context.Context) ([]string, error) {
+	var secrets []string
+	rows, err := o.q.QueryContext(ctx, `SELECT account_id, access_token_encrypted, coalesce(refresh_token_encrypted, '') FROM credentials`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var access, refresh string
+		if err := rows.Scan(&id, &access, &refresh); err != nil {
+			return nil, err
+		}
+		for at, blob := range map[slot]string{accessTokenSlot(id): access, refreshTokenSlot(id): refresh} {
+			if blob == "" {
+				continue
+			}
+			secret, err := o.open(at, blob)
+			if err != nil {
+				return nil, err
+			}
+			secrets = append(secrets, secret)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	clients, err := o.ListOAuthClients(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range clients {
+		secrets = append(secrets, c.ClientSecret)
+	}
+	return secrets, nil
+}
+
 // LastCallID is the id of the newest row, 0 for an empty log.
-func (s *Store) LastCallID(ctx context.Context) (int64, error) {
+func (o ops) LastCallID(ctx context.Context) (int64, error) {
 	var id sql.NullInt64
-	err := s.q.QueryRowContext(ctx, `SELECT max(id) FROM call_log`).Scan(&id)
+	err := o.q.QueryRowContext(ctx, `SELECT max(id) FROM call_log`).Scan(&id)
 	return id.Int64, err
 }
 

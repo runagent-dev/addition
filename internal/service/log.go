@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -84,6 +85,8 @@ type CallSummary struct {
 	RequestBytes  int64     `json:"request_bytes"`
 	ResponseBytes int64     `json:"response_bytes"`
 	ClaimedAgent  string    `json:"claimed_agent,omitempty"`
+	// StartPurged marks a call whose started row a purge removed; it is described from its closing row.
+	StartPurged bool `json:"start_purged,omitempty"`
 }
 
 // CallDetail is one call with every event, as `addition log show` prints it.
@@ -150,17 +153,7 @@ func (l *callLogSession) event(r vault.CallRecord) LoggedEvent {
 
 // query turns the filter's app, account and agent into a vault query.
 func (l *callLogSession) query(f LogFilter) vault.CallQuery {
-	q := vault.CallQuery{Provider: f.App, Agent: f.Agent, Since: f.Since, Until: f.Until}
-	if f.Account != "" {
-		q.AccountIDs = []int64{}
-		for id, ref := range l.accounts {
-			_, alias, _ := strings.Cut(ref, ":")
-			if ref == f.Account || alias == f.Account {
-				q.AccountIDs = append(q.AccountIDs, id)
-			}
-		}
-	}
-	return q
+	return vault.CallQuery{Provider: f.App, Account: f.Account, Agent: f.Agent, Since: f.Since, Until: f.Until}
 }
 
 // CallLog lists calls newest first.
@@ -179,33 +172,66 @@ func (s *Service) CallLog(ctx context.Context, f LogFilter) ([]CallSummary, erro
 	}
 	defer l.store.Close()
 	q := l.query(f)
-	q.Events = []string{vault.CallStarted, vault.CallRefused}
+	q.Events = []string{vault.CallStarted, vault.CallRefused, vault.CallFinished, vault.CallFailed}
+	var out []CallSummary
+	err = l.store.ReadCallLog(ctx, func(v vault.CallLogView) error {
+		calls, err := l.listCalls(ctx, v, q, matches, limit)
+		if err != nil {
+			return err
+		}
+		out = make([]CallSummary, len(calls))
+		for i, call := range calls {
+			if err := openDetails(ctx, v, &call); err != nil {
+				return err
+			}
+			out[i] = call.CallSummary
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	return out, nil
+}
+
+// listCalls picks up to limit calls, newest first, from plain columns only. A closing row whose call still
+// has its start is listed with that start; one whose start was purged is listed on its own.
+func (l *callLogSession) listCalls(ctx context.Context, v vault.CallLogView, q vault.CallQuery, matches func(CallSummary) bool, limit int) ([]listedCall, error) {
 	var calls []listedCall
 	var lookupErr error
-	err = l.store.CallEvents(ctx, q, func(first vault.CallRecord) bool {
-		var closing vault.CallRecord
-		if first.Event == vault.CallStarted {
-			if closing, _, lookupErr = l.store.ClosingCall(ctx, first.CallID); lookupErr != nil {
+	err := v.CallEvents(ctx, q, func(r vault.CallRecord) bool {
+		var call listedCall
+		switch r.Event {
+		case vault.CallStarted:
+			var closing vault.CallRecord
+			if closing, _, lookupErr = v.ClosingCall(ctx, r.CallID); lookupErr != nil {
 				return false
 			}
+			call = l.summary(r, closing)
+		case vault.CallRefused:
+			call = l.summary(r, vault.CallRecord{})
+		default:
+			started, err := v.HasStart(ctx, r.CallID)
+			if lookupErr = err; err != nil || started {
+				return err == nil
+			}
+			call = l.orphan(r)
 		}
-		call := l.summary(first, closing)
 		if matches(call.CallSummary) {
 			calls = append(calls, call)
 		}
 		return len(calls) < limit
 	})
-	if err = errors.Join(err, lookupErr); err != nil {
-		return nil, vaultError(err)
-	}
-	out := make([]CallSummary, len(calls))
-	for i, call := range calls {
-		if err := l.openDetails(ctx, &call); err != nil {
-			return nil, vaultError(err)
-		}
-		out[i] = call.CallSummary
-	}
-	return out, nil
+	return calls, errors.Join(err, lookupErr)
+}
+
+// orphan describes a call whose started row a purge removed, from its closing row alone.
+func (l *callLogSession) orphan(closing vault.CallRecord) listedCall {
+	call := l.summary(vault.CallRecord{CallID: closing.CallID, CreatedAt: closing.CreatedAt, Provider: closing.Provider,
+		AccountID: closing.AccountID, OperationID: closing.OperationID, Method: closing.Method, Host: closing.Host,
+		ClaimedAgent: closing.ClaimedAgent, Event: vault.CallStarted}, closing)
+	call.firstID, call.StartPurged = 0, true
+	return call
 }
 
 // listedCall is a call to list and the rows whose sealed details complete it.
@@ -232,12 +258,12 @@ func (l *callLogSession) summary(first, closing vault.CallRecord) listedCall {
 }
 
 // openDetails adds what only the sealed details hold: the path, and why a call was refused or failed.
-func (l *callLogSession) openDetails(ctx context.Context, call *listedCall) error {
+func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall) error {
 	for _, id := range []int64{call.firstID, call.closingID} {
 		if id == 0 {
 			continue
 		}
-		raw, err := l.store.CallDetails(ctx, id)
+		raw, err := v.CallDetails(ctx, id)
 		if err != nil {
 			return err
 		}
@@ -454,7 +480,7 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 	if o.Output == "" || o.Output == "-" {
 		return LogExport{}, usageError("log export needs -o <file>")
 	}
-	dir, name, err := pinnedParent(s.d.Env, o.Output)
+	dir, name, err := s.exportDir(o.Output)
 	if err != nil {
 		return LogExport{}, err
 	}
@@ -491,9 +517,9 @@ func (s *Service) ExportCallLog(ctx context.Context, o LogExportOptions) (LogExp
 		"%s holds the request and response of every call in plaintext, but never a token; keep it private", file)}, nil
 }
 
-// pinnedParent resolves the directory path names, refuses it inside the data dir, and opens it as a root,
-// so a symlink or a directory swapped in later cannot redirect what is written there.
-func pinnedParent(env vault.Env, path string) (*os.Root, string, error) {
+// exportDir opens the directory path names as a root, then refuses it when that opened directory is the data
+// dir or any directory under it, so no link or swap made before or after the check can redirect the write.
+func (s *Service) exportDir(path string) (*os.Root, string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, "", badOutput("bad-output", "cannot resolve %s", path)
@@ -502,18 +528,39 @@ func pinnedParent(env vault.Env, path string) (*os.Root, string, error) {
 	if name == "." || name == ".." || name == string(filepath.Separator) {
 		return nil, "", badOutput("bad-output", "%s is not a file name", abs)
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	root, err := os.OpenRoot(filepath.Dir(abs))
 	if err != nil {
 		return nil, "", badOutput("bad-output", "cannot open the directory of %s: %v", abs, err)
 	}
-	if err := outsideDataDir(env, filepath.Join(parent, name)); err != nil {
-		return nil, "", err
-	}
-	root, err := os.OpenRoot(parent)
-	if err != nil {
-		return nil, "", badOutput("bad-output", "cannot open the directory of %s: %v", abs, err)
+	if inDataDir(s.d.Env, root) {
+		_ = root.Close()
+		return nil, "", badOutput("bad-output", "the file cannot go in addition's data dir; write it somewhere else")
 	}
 	return root, name, nil
+}
+
+// inDataDir reports whether root is the data dir or a directory inside it; the data dir is small to walk.
+func inDataDir(env vault.Env, root *os.Root) bool {
+	opened, err := root.Stat(".")
+	if err != nil {
+		return true
+	}
+	home, err := vault.ResolveHome(env)
+	if err != nil {
+		return false
+	}
+	found := false
+	_ = filepath.WalkDir(home, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && os.SameFile(info, opened) {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 // writeInRoot has write fill a 0600 temp file in dir, then publishes it as name: without force by a link
