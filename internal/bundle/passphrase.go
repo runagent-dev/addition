@@ -34,8 +34,8 @@ func GeneratePassphrase() (string, error) {
 	return strings.Join(groups, "-"), nil
 }
 
-// CheckPassphrase estimates a chosen passphrase's strength: repeats, runs, keyboard rows and common words
-// count as one character each, and what is left counts at the size of the character classes it uses.
+// CheckPassphrase estimates a chosen passphrase's strength: a stretch seen earlier, runs, keyboard rows and
+// common words count as one character each, and what is left counts at the size of the character classes it uses.
 func CheckPassphrase(p string) error {
 	if len([]rune(p)) < minPassphraseLength || estimateBits(p) < MinPassphraseBits {
 		return ErrWeakPassphrase
@@ -52,26 +52,33 @@ func estimateBits(p string) float64 {
 	for _, w := range commonWords {
 		text = strings.ReplaceAll(text, w, "\x00")
 	}
-	text = shortestRepeatingUnit(text)
 	effective := 0
 	runes := []rune(text)
-	for i, r := range runes {
-		if i > 0 && continuesRun(runes[i-1], r) {
+	for i := 0; i < len(runes); {
+		if n := repeatedEarlier(runes, i); n > 0 {
+			effective++
+			i += n
 			continue
 		}
-		effective++
+		if i == 0 || !continuesRun(runes[i-1], runes[i]) {
+			effective++
+		}
+		i++
 	}
 	return float64(effective) * math.Log2(float64(poolSize(p)))
 }
 
-// shortestRepeatingUnit reduces "abcabcabc" to "abc".
-func shortestRepeatingUnit(s string) string {
-	for n := 1; n <= len(s)/2; n++ {
-		if len(s)%n == 0 && strings.Repeat(s[:n], len(s)/n) == s {
-			return s[:n]
+// repeatedEarlier returns the length of the longest stretch at i, three runes or more, that already occurred before i.
+func repeatedEarlier(runes []rune, i int) int {
+	earlier := string(runes[:i])
+	longest := 0
+	for n := 3; i+n <= len(runes); n++ {
+		if !strings.Contains(earlier, string(runes[i:i+n])) {
+			break
 		}
+		longest = n
 	}
-	return s
+	return longest
 }
 
 // continuesRun reports whether b follows a as a repeat, an alphabetic or numeric step, or a keyboard neighbour.

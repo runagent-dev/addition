@@ -257,6 +257,8 @@ func TestWeakPassphrasesAreRefused(t *testing.T) {
 		"1234567890123456789012",
 		"passwordpasswordpassword",
 		"qwertyuiopasdfghjklzxcvbnm",
+		"Xq7#Xq7#Xq7#Xq7#Xq7#Xq7#!",
+		"Tq8#vL2!Tq8#vL2!Tq8#vL2!Tq8#vL2!9",
 	} {
 		if err := CheckPassphrase(weak); !errors.Is(err, ErrWeakPassphrase) {
 			t.Errorf("CheckPassphrase(%q) = %v, want ErrWeakPassphrase", weak, err)

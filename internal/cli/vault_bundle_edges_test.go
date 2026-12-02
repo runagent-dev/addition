@@ -63,12 +63,13 @@ func TestReplaceFromAFullBundleWithNoAccountsStillProtectsTheTargetsAccounts(t *
 func TestExportNeverRepeatsATokenGivenToOnly(t *testing.T) {
 	b := newBundleHarness(t)
 
-	const pasted = "pk_77_PASTEDWHEREANALIASGOES"
-	r := b.run("vault", "export", "-o", filepath.Join(privateTempDir(t), "x"), "--only", "clickup:"+pasted)
+	for _, pasted := range []string{"pk_77_PASTEDWHEREANALIASGOES", "ya29.a0PastedGoogleAccessToken"} {
+		r := b.run("vault", "export", "-o", filepath.Join(privateTempDir(t), "x"), "--only", "gmail:work,clickup:"+pasted)
 
-	b.wantError(r, ExitUsage, "unknown-account")
-	if strings.Contains(r.stderr, pasted) {
-		t.Errorf("stderr repeats the token: %s", r.stderr)
+		b.wantError(r, ExitUsage, "unknown-account")
+		if strings.Contains(r.stderr, pasted) {
+			t.Errorf("stderr repeats the token: %s", r.stderr)
+		}
 	}
 }
 
@@ -133,4 +134,56 @@ func accountRefsOf(t *testing.T, h *harness) []string {
 	}
 	defer s.Close()
 	return accountRefs(t, s)
+}
+
+// A clients-only --replace leaves refresh tokens of the old client behind; reconnecting must not revive them.
+func TestReconnectAfterAClientReplaceNeverReusesTheOldRefreshToken(t *testing.T) {
+	b := newBundleHarness(t)
+	target := b.elsewhere()
+	b.runAt(target, "init", "--key-file")
+	ctx := context.Background()
+	s := openVaultAt(t, b.deps.env, target)
+	if err := s.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "other.apps.googleusercontent.com", ClientSecret: "GOCSPX-other"}); err != nil {
+		t.Fatal(err)
+	}
+	const oldRefresh = "1//old-client-refresh-token"
+	b.secrets = append(b.secrets, "GOCSPX-other", oldRefresh)
+	acct, err := s.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "home", Subject: "1001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutCredential(ctx, acct.ID, vault.Credential{Kind: vault.KindOAuth2, AccessToken: "ya29.old", RefreshToken: oldRefresh}); err != nil {
+		t.Fatal(err)
+	}
+
+	clients, passphrase, _ := b.export("--clients-only")
+	if r := b.importAt(target, clients, passphrase, "--replace"); r.code != ExitOK {
+		t.Fatalf("clients-only --replace: exit %d, stderr %s", r.code, r.stderr)
+	}
+
+	if cred, err := s.GetCredential(ctx, acct.ID); err == nil && cred.RefreshToken != "" {
+		t.Error("the replaced client's refresh token was kept for gmail:home")
+	}
+}
+
+func TestReplaceKeepsTheBundlesDefault(t *testing.T) {
+	b := newBundleHarness(t)
+	b.seedAccount("gmail", "zeta", "1009", vault.Credential{Kind: vault.KindOAuth2, AccessToken: "ya29.zeta"})
+	file, passphrase, _ := b.export()
+	target := b.elsewhere()
+	if r := b.importAt(target, file, passphrase, "--key-file"); r.code != ExitOK {
+		t.Fatalf("import: exit %d, stderr %s", r.code, r.stderr)
+	}
+	ctx := context.Background()
+	s := openVaultAt(t, b.deps.env, target)
+	if err := s.SetDefaultAccount(ctx, "gmail", "zeta"); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := b.importAt(target, file, passphrase, "--replace"); r.code != ExitOK {
+		t.Fatalf("--replace: exit %d, stderr %s", r.code, r.stderr)
+	}
+	if d, err := s.DefaultAccount(ctx, "gmail"); err != nil || d != "work" {
+		t.Errorf("gmail default = %q, %v; want the bundle's gmail:work", d, err)
+	}
 }

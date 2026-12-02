@@ -241,13 +241,12 @@ func selectAccounts(all []vault.Account, only []string) ([]vault.Account, error)
 		return all, nil
 	}
 	var out []vault.Account
-	for _, ref := range only {
+	for n, ref := range only {
 		i := slices.IndexFunc(all, func(a vault.Account) bool { return a.Provider+":"+a.Alias == ref })
 		if i < 0 {
-			if _, alias, _ := strings.Cut(ref, ":"); vault.LooksLikeCredential(ref) || vault.LooksLikeCredential(alias) {
-				ref = "<app>:<alias>" // a token typed where an alias belongs is never repeated
-			}
-			return nil, &Error{Code: "unknown-account", Exit: ExitUsage, Message: "no account " + ref + " (see `addition accounts list`)"}
+			// The entry is not repeated: a token pasted where an alias belongs must not reach stderr.
+			return nil, &Error{Code: "unknown-account", Exit: ExitUsage, Message: fmt.Sprintf(
+				"--only entry %d names no account here (see `addition accounts list`)", n+1)}
 		}
 		if !slices.ContainsFunc(out, func(a vault.Account) bool { return a.ID == all[i].ID }) {
 			out = append(out, all[i])
@@ -274,8 +273,12 @@ func writeBundle(cmd *cobra.Command, o exportOptions, data []byte) error {
 		if err != nil {
 			return fail(err)
 		}
+		created, statErr := f.Stat()
 		if err := writeAndSync(f, data); err != nil {
-			_ = os.Remove(o.output)
+			// Remove only the file this export created, never one swapped in at that path since.
+			if now, err := os.Lstat(o.output); statErr == nil && err == nil && os.SameFile(created, now) {
+				_ = os.Remove(o.output)
+			}
 			return fail(err)
 		}
 		return nil
@@ -534,6 +537,9 @@ func (plan importPlan) apply(ctx context.Context, tx *vault.Tx) (importSummary, 
 		if _, err := tx.UpdateAccount(ctx, a); err != nil {
 			return summary, err
 		}
+		if err := forgetRefreshToken(ctx, tx, a.ID); err != nil {
+			return summary, err
+		}
 		summary.NeedsReauth = append(summary.NeedsReauth, a.Provider+":"+a.Alias)
 	}
 	for _, a := range plan.accounts {
@@ -557,13 +563,35 @@ func (plan importPlan) apply(ctx context.Context, tx *vault.Tx) (importSummary, 
 			}
 		}
 		summary.Accounts++
-		if plan.defaults[a.Provider] == a.Alias {
-			if _, err := tx.DefaultAccount(ctx, a.Provider); errors.Is(err, vault.ErrNotFound) {
-				if err := tx.SetDefaultAccount(ctx, a.Provider, a.Alias); err != nil {
-					return summary, err
-				}
+	}
+	return summary, plan.applyDefaults(ctx, tx)
+}
+
+// applyDefaults runs after every account is in place, since replacing an account clears its default.
+func (plan importPlan) applyDefaults(ctx context.Context, tx *vault.Tx) error {
+	for _, a := range plan.accounts {
+		if plan.defaults[a.Provider] != a.Alias {
+			continue
+		}
+		if _, err := tx.DefaultAccount(ctx, a.Provider); errors.Is(err, vault.ErrNotFound) {
+			if err := tx.SetDefaultAccount(ctx, a.Provider, a.Alias); err != nil {
+				return err
 			}
 		}
 	}
-	return summary, nil
+	return nil
+}
+
+// forgetRefreshToken drops a refresh token issued to a client that was replaced: it can never refresh again,
+// and a reconnect that returns none must not fall back to it.
+func forgetRefreshToken(ctx context.Context, tx *vault.Tx, accountID int64) error {
+	cred, err := tx.GetCredential(ctx, accountID)
+	if errors.Is(err, vault.ErrNotFound) || err == nil && cred.RefreshToken == "" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cred.RefreshToken = ""
+	return tx.PutCredential(ctx, accountID, cred)
 }
