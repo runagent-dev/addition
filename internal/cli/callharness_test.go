@@ -16,6 +16,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/runagent-dev/addition/internal/testfakes"
 )
 
 type apiRequest struct {
@@ -223,7 +225,7 @@ var pathPrefixBlock = regexp.MustCompile(`(?m)^  allowed_path_prefixes:\n(?:    
 func pointAppRoutesAt(t *testing.T, src fs.FS, app, host string) fs.FS {
 	t.Helper()
 	return editProvider(t, src, app, func(data []byte) []byte {
-		data = allowHost(data, host)
+		data = testfakes.AllowHost(data, host)
 		return baseURLLine.ReplaceAll(data, []byte(`  base_url: "https://`+host+`"`))
 	})
 }
