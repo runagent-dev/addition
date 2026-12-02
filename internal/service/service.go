@@ -67,6 +67,9 @@ func New(d Deps) *Service {
 	if d.Env.Now == nil {
 		d.Env.Now = time.Now
 	}
+	if d.LoopbackTimeout == 0 {
+		d.LoopbackTimeout = 5 * time.Minute
+	}
 	if d.VerifyTimeout == 0 {
 		d.VerifyTimeout = 15 * time.Second
 	}

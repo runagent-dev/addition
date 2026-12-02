@@ -24,7 +24,7 @@ const MaxErrorBody = 1 << 20
 const sniffLength = 512
 
 // CallOptions describe one `addition call`. Body, when set, supplies the request body; Status, when set, gets
-// the upstream status before any body byte is written; Notices receives JSON notices such as a failed audit write.
+// the upstream status as soon as the response arrives, before any body byte; Notices receives JSON notices such as a failed audit write.
 type CallOptions struct {
 	App     string
 	Account string
@@ -319,19 +319,17 @@ func capBody(data []byte, limit int64) ([]byte, error) {
 // deliver writes the final response: a success body to w or the -o file, anything else as an upstream failure.
 // Everything derived from the response passes the echo guard, so an access token never leaves addition.
 func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out *outputFile, status func(int)) (*SavedFile, error) {
-	if status == nil {
-		status = func(int) {}
+	if status != nil {
+		status(resp.Status)
 	}
 	guard := proxy.NewEchoGuard(resp.Tokens)
 	if mayHaveBody(method, resp.Status) && hasContentCoding(resp.Header) {
 		return nil, unsupportedEncoding(resp.Status)
 	}
 	if resp.Status < 200 || resp.Status > 299 {
-		status(resp.Status)
 		return nil, deliverFailure(ctx, w, resp, guard)
 	}
 	if out != nil {
-		status(resp.Status)
 		return out.save(ctx, resp, guard)
 	}
 	body := bufio.NewReaderSize(guard.Reader(resp.Body), sniffLength)
@@ -342,7 +340,6 @@ func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Respon
 	if len(head) > 0 && !isTextual(resp.Header.Get("Content-Type"), head) {
 		return nil, binaryResponse()
 	}
-	status(resp.Status)
 	return nil, copyBody(ctx, w, body)
 }
 

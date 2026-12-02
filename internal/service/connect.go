@@ -24,6 +24,8 @@ type ConnectOptions struct {
 	NoBrowser bool
 	Token     TokenSource
 	Notices   io.Writer
+	// TokenFlagsConflict is set by the cli when both --token-stdin and --token-env were given.
+	TokenFlagsConflict bool
 }
 
 // TokenSource yields the API token the caller was given; the service never reads stdin or the environment itself.
@@ -124,6 +126,8 @@ func chooseMethod(p *catalog.Provider, f ConnectOptions) (string, error) {
 	switch {
 	case f.Method != "" && f.Method != catalog.MethodOAuth2 && f.Method != catalog.MethodAPIKey:
 		return "", usageError("--method must be oauth2 or api_key")
+	case f.TokenFlagsConflict:
+		return "", usageError("use only one of --token-stdin and --token-env")
 	case f.tokenFlags() && f.Method == catalog.MethodOAuth2, f.tokenFlags() && f.NoBrowser:
 		return "", usageError("--token-stdin and --token-env give an API token; they do not combine with OAuth (--method oauth2, --no-browser)")
 	case f.NoBrowser && f.Method == catalog.MethodAPIKey:
@@ -212,7 +216,12 @@ func (s *Service) connectViaLoopback(ctx context.Context, notices io.Writer, st 
 func (s *Service) awaitCallback(ctx context.Context, notices io.Writer, lb *oauth.Loopback, authorizeURL string) (oauth.Callback, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.d.LoopbackTimeout)
 	defer cancel()
-	launcher := s.d.OpenBrowser(authorizeURL)
+	var launcher <-chan error
+	if s.d.OpenBrowser != nil {
+		launcher = s.d.OpenBrowser(authorizeURL)
+	} else if notices != nil {
+		_ = writeJSON(notices, map[string]string{"notice": "open-browser-failed", "authorize_url": authorizeURL})
+	}
 	for {
 		select {
 		case cb := <-lb.Received():

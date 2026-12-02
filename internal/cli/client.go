@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+
 	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/service"
@@ -27,7 +29,7 @@ func newClientAddCmd(s *service.Service) *cobra.Command {
 			"and pass the JSON file it downloads. The secret is sealed in the vault; re-adding replaces it.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			added, err := s.AddClient(cmd.Context(), args[0], file)
+			added, err := s.AddClient(cmd.Context(), args[0], service.ClientFile{Name: file, Read: func() ([]byte, error) { return os.ReadFile(file) }})
 			if err != nil {
 				return err
 			}

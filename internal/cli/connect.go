@@ -58,10 +58,8 @@ func newConnectCmd(s *service.Service, d deps) *cobra.Command {
 			if f.Alias == "" {
 				return usageError("connect needs --as <alias>")
 			}
-			if tokenStdin && tokenEnv != "" {
-				return usageError("use only one of --token-stdin and --token-env")
-			}
 			f.App, f.Notices = args[0], cmd.ErrOrStderr()
+			f.TokenFlagsConflict = tokenStdin && tokenEnv != ""
 			f.Token = tokenSource(d, tokenStdin, tokenEnv, cmd.InOrStdin())
 			out, err := s.Connect(cmd.Context(), f)
 			if out.Pending != nil {

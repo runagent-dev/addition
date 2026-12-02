@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/catalog"
@@ -19,8 +18,14 @@ type ClientAdded struct {
 	Replaced bool   `json:"replaced"`
 }
 
+// ClientFile is a downloaded OAuth client JSON: Name for messages, Read for its bytes. The service never opens a path itself.
+type ClientFile struct {
+	Name string
+	Read func() ([]byte, error)
+}
+
 // AddClient stores the OAuth client in file for the identity root provider, replacing any there.
-func (s *Service) AddClient(ctx context.Context, providerID, file string) (ClientAdded, error) {
+func (s *Service) AddClient(ctx context.Context, providerID string, file ClientFile) (ClientAdded, error) {
 	c, err := s.loadCatalog()
 	if err != nil {
 		return ClientAdded{}, err
@@ -64,8 +69,12 @@ func badClientFile(format string, args ...any) *Error {
 }
 
 // readDesktopClient parses Google's downloaded client JSON, accepting only "Desktop app" clients.
-func readDesktopClient(path string) (vault.OAuthClient, error) {
-	data, err := os.ReadFile(path)
+func readDesktopClient(file ClientFile) (vault.OAuthClient, error) {
+	path := file.Name
+	if file.Read == nil {
+		return vault.OAuthClient{}, badClientFile("no client file given")
+	}
+	data, err := file.Read()
 	if err != nil {
 		return vault.OAuthClient{}, badClientFile("read client file: %v", err)
 	}

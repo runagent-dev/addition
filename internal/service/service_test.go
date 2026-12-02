@@ -232,3 +232,39 @@ func TestReadTokenLineWithoutAReaderIsATypedError(t *testing.T) {
 		t.Errorf("err = %v, want empty-token", err)
 	}
 }
+
+const desktopClientJSON = `{"installed":{"client_id":"svc.apps.googleusercontent.com","client_secret":"GOCSPX-svc-test"}}`
+
+func TestAddClientTakesTheClientJSONAsBytes(t *testing.T) {
+	s := newTestService(t)
+
+	added, err := s.AddClient(context.Background(), "google", service.ClientFile{
+		Name: "upload", Read: func() ([]byte, error) { return []byte(desktopClientJSON), nil },
+	})
+
+	if err != nil || added.ClientID != "svc.apps.googleusercontent.com" || added.Replaced {
+		t.Fatalf("added = %+v, err = %v", added, err)
+	}
+}
+
+// A caller with no browser launcher gets the authorize URL as a notice instead of a crash.
+func TestOAuthConnectWithoutABrowserLauncherReportsTheURL(t *testing.T) {
+	s := newTestService(t)
+	if _, err := s.AddClient(context.Background(), "google", service.ClientFile{
+		Name: "upload", Read: func() ([]byte, error) { return []byte(desktopClientJSON), nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	var notices bytes.Buffer
+
+	_, err := s.Connect(ctx, service.ConnectOptions{App: "gmail", Alias: "work", Notices: &notices})
+
+	if err == nil {
+		t.Fatal("connect finished without a callback")
+	}
+	if !strings.Contains(notices.String(), `"authorize_url"`) {
+		t.Errorf("notices = %q, want the authorize URL", notices.String())
+	}
+}
