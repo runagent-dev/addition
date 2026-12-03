@@ -336,8 +336,19 @@ func (in *inviteSession) admit(ctx context.Context, tx *vault.Tx) error {
 	return nil
 }
 
-// dropLapsed removes invites past their time and the clients that never got a yes.
+// dropLapsed removes invites and clients past their time, and the clients that never got a yes.
 func dropLapsed(ctx context.Context, tx *vault.Tx, now time.Time) error {
+	clients, err := allRecords[clientRecord](ctx, tx, vault.BrokerClient)
+	if err != nil {
+		return err
+	}
+	for _, c := range clients {
+		if c.expired(now) {
+			if err := removeClient(ctx, tx, c); err != nil {
+				return err
+			}
+		}
+	}
 	invites, err := allRecords[inviteRecord](ctx, tx, vault.BrokerInvite)
 	if err != nil {
 		return err

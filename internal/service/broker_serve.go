@@ -144,8 +144,13 @@ func (b *Broker) Execute(ctx context.Context, access *BrokerAccess, body []byte)
 	}
 	response := b.run(ctx, client, request)
 	// A client removed while its operation ran gets nothing of it.
-	if request.Op != brokerchan.OpLogout && b.live(client.ID)(context.WithoutCancel(ctx), b.store) != nil {
-		return nil, nil, ErrBrokerDenied
+	if request.Op != brokerchan.OpLogout {
+		switch err := b.live(client.ID)(context.WithoutCancel(ctx), b.store); {
+		case errors.Is(err, errClientGone):
+			return nil, nil, ErrBrokerDenied
+		case err != nil:
+			return nil, nil, err
+		}
 	}
 	return b.keys.SealResponse(nil, access.Header.Hash(), request.ReplyKey, response)
 }
@@ -185,6 +190,8 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 	return client, err
 }
 
+var errClientGone = remoteDenied()
+
 // live fails once the client was removed.
 func (b *Broker) live(id string) func(context.Context, BrokerReader) error {
 	return func(ctx context.Context, r BrokerReader) error {
@@ -193,7 +200,7 @@ func (b *Broker) live(id string) func(context.Context, BrokerReader) error {
 			return vaultError(err)
 		}
 		if !found {
-			return remoteDenied()
+			return errClientGone
 		}
 		return nil
 	}

@@ -22,6 +22,8 @@ var onThinClient = map[string]string{
 	"accounts": forwarded, "accounts list": forwarded, "accounts show": forwarded, "accounts check": forwarded,
 }
 
+var diagnosesVault = map[string]bool{"doctor": true, "ui": true}
+
 // remoteTarget is the broker this run's forwarded command goes to; nil runs it here.
 type remoteTarget struct{ broker *service.Remote }
 
@@ -34,8 +36,8 @@ func (t *remoteTarget) route(cmd *cobra.Command, s *service.Service) error {
 	}
 	broker, err := s.Remote(cmd.Context())
 	if err != nil {
-		// A vault that cannot be inspected is for the command itself to report, unless it might have forwarded.
-		if typed := asError(err); kind != forwarded && typed.Code != "remote-ambiguous" && typed.Code != "invalid-remote" {
+		// A vault that cannot be inspected is what these two exist to report.
+		if code := asError(err).Code; diagnosesVault[path] && code != "remote-ambiguous" && code != "invalid-remote" {
 			return nil
 		}
 		return err

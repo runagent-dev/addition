@@ -41,7 +41,8 @@ func invalidRemote(message string) *Error {
 // that cannot be read, or one beside accounts of this machine's own, is an error.
 func (s *Service) Remote(ctx context.Context) (*Remote, error) {
 	value, named := s.lookupEnv(remoteEnv)
-	state, err := vault.Inspect(ctx, s.d.Env)
+	// An interrupted command reports that itself, so this short read is not cancelled.
+	state, err := vault.Inspect(context.WithoutCancel(ctx), s.d.Env)
 	if err != nil {
 		return nil, vaultError(err)
 	}
