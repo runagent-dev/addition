@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -156,11 +157,12 @@ type operationPreview struct {
 	Digest     string `json:"digest"`
 }
 
-// previewDigest names exactly what a call would send, and the connection it would use.
-func previewDigest(built service.OperationRequest, target, connection string) string {
+// previewDigest signs exactly what a call would send, and the connection it would use.
+func (s *Server) previewDigest(built service.OperationRequest, target, connection string) string {
 	data, _ := json.Marshal([]string{built.Op, built.Method, target, built.Body, connection})
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	mac := hmac.New(sha256.New, s.digestKey)
+	mac.Write(data)
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // previewOperation answers what a call would send and through which connection, without sending anything.
@@ -181,7 +183,7 @@ func (s *Server) previewOperation(id string) handler {
 		}
 		s.respondOperation(w, r, operationPreview{Op: built.Op, App: built.App, Account: form.Account, Identity: connected.Identity,
 			Effect: built.Effect, Method: built.Method, URL: target, Body: built.Body, Connection: connected.ID,
-			Digest: previewDigest(built, target, connected.ID)}, err)
+			Digest: s.previewDigest(built, target, connected.ID)}, err)
 	}
 }
 
@@ -233,7 +235,7 @@ func (s *Server) callOperation(id string) handler {
 				s.respondOperation(w, r, nil, err)
 				return
 			}
-			if form.Digest != previewDigest(built, target, form.Connection) {
+			if !hmac.Equal([]byte(form.Digest), []byte(s.previewDigest(built, target, form.Connection))) {
 				writeAPIError(w, http.StatusBadRequest, "confirmation-mismatch",
 					"this is not the request that was previewed; nothing was sent, so review it again")
 				return

@@ -4,6 +4,7 @@ package uiserver
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -97,6 +98,8 @@ type Server struct {
 	calls     sync.WaitGroup
 	stopping  context.Context
 	stopCalls context.CancelFunc
+	// digestKey signs preview digests, so only this launch's preview can issue one.
+	digestKey []byte
 	// lastCallLogRow reads the newest call-log row's id; tests make it fail.
 	lastCallLogRow func(context.Context) (int64, error)
 }
@@ -118,6 +121,8 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	}
 	s.authorizations = newAuthorizations(s.now)
 	s.stopping, s.stopCalls = context.WithCancel(context.Background())
+	s.digestKey = make([]byte, sha256.Size)
+	_, _ = rand.Read(s.digestKey) // never fails
 	s.lastCallLogRow = s.svc.LastCallLogRow
 	// Reads never upgrade the vault, so the server does it once now; one that fails shows on the pages.
 	_ = s.svc.PrepareVault(context.Background())

@@ -441,3 +441,37 @@ test("a body that was not read to its end does not claim to know its size", asyn
   await click(button("Send"));
   expect(container.textContent).toContain("first 3 of at least 1048614 bytes");
 });
+
+const sendCall = () => ({ method: "POST", url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/send" });
+
+async function confirmSend() {
+  await type(field("Body"), '{"raw":"aGk"}');
+  await click(button("Review"));
+  await click(button("Confirm and send"));
+}
+
+test.each([
+  ["a server error", 503, { code: "upstream-error", message: "HTTP 503" }, true],
+  ["a response that failed after success", 200, { code: "network", message: "read timed out" }, true],
+  ["a rejection", 400, { code: "upstream-error", message: "HTTP 400" }, false],
+])("a write answered with %s says whether to check Activity first", async (_, status, error, warns) => {
+  callAnswer.body = { request: sendCall(), status, error };
+  await openOperation(sendOp.op);
+  await confirmSend();
+  expect((container.textContent ?? "").includes("check Activity before sending again")).toBe(warns);
+});
+
+test("a write still being sent cannot be sent again after leaving its form", async () => {
+  holdCall = true;
+  await openOperation(sendOp.op);
+  await confirmSend();
+  await click(button("← Operations"));
+  await click(container.querySelector(`[data-op="${sendOp.op}"]`)!);
+  await type(field("Body"), '{"raw":"aGk"}');
+  expect(button("Review").disabled).toBe(true);
+  expect(container.textContent).toContain("still being sent");
+
+  await act(async () => held?.());
+  await settle();
+  expect(button("Review").disabled).toBe(false);
+});

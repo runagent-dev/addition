@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, useSyncExternalStore } from "react";
 import { HeadersView } from "./Activity";
 import {
   APIError,
@@ -213,6 +213,29 @@ function formFor(operation: Operation, account: string, values: Record<string, s
   return body.trim() ? { account, params, body } : { account, params };
 }
 
+// Writes still being sent, by operation; leaving a form does not end one.
+const writing = new Set<string>();
+const writingWatchers = new Set<() => void>();
+
+function setWriting(op: string, on: boolean) {
+  if (on) writing.add(op);
+  else writing.delete(op);
+  writingWatchers.forEach((changed) => changed());
+}
+
+function watchWriting(changed: () => void) {
+  writingWatchers.add(changed);
+  return () => void writingWatchers.delete(changed);
+}
+
+// A write may have taken effect unless it plainly succeeded or the provider rejected it.
+function mayHaveApplied({ status, error }: CallResult): boolean {
+  if (status >= 400 && status < 500) return false;
+  return status >= 300 || error !== undefined;
+}
+
+const checkFirst = "The call may have been sent: check Activity before sending again.";
+
 function TryIt({ operation, accounts }: { operation: Operation; accounts: Account[] }) {
   const [chosen, setChosen] = useState<string>();
   const [values, setValues] = useState<Record<string, string>>({});
@@ -222,6 +245,7 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<"Checking…" | "Sending…">();
   const inFlight = useRef(false);
+  const stillSending = useSyncExternalStore(watchWriting, () => writing.has(operation.op)) && busy === undefined;
 
   // A confirmation holds only for the accounts it was previewed against; a token refresh does not change them.
   const accountsNow = JSON.stringify(accounts.map(({ expires_at: _, ...rest }) => rest));
@@ -256,7 +280,7 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
     } catch (e) {
       // A write is repeated only knowingly; a read only when the server never answered, as it may still be running.
       const maybeSent = doing === "Sending…" && (e instanceof APIError ? changes && !e.notSent : true);
-      setError(maybeSent ? `${message(e)}. The call may have been sent: check Activity before sending again.` : message(e));
+      setError(maybeSent ? `${message(e)}. ${checkFirst}` : message(e));
     } finally {
       inFlight.current = false;
       setBusy(undefined);
@@ -267,10 +291,18 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
       setReview(undefined);
       setResult(undefined);
       const confirmation = confirmed && { confirm: true, connection: confirmed.connection, digest: confirmed.digest };
-      setResult(await callOperation(operation.op, { ...form, ...confirmation }));
+      if (changes) setWriting(operation.op, true);
+      try {
+        const answer = await callOperation(operation.op, { ...form, ...confirmation });
+        setResult(answer);
+        if (changes && mayHaveApplied(answer)) setError(checkFirst);
+      } finally {
+        if (changes) setWriting(operation.op, false);
+      }
     });
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    if (stillSending) return;
     const form = formFor(operation, account, values, body);
     if (!changes) void send(form);
     else
@@ -317,13 +349,18 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
             </label>
           )}
           <div className="actions">
-            <button type="submit" className="primary" disabled={busy !== undefined}>
+            <button type="submit" className="primary" disabled={busy !== undefined || stillSending}>
               {busy ?? (changes ? "Review" : "Send")}
             </button>
           </div>
         </fieldset>
       </form>
       {error && <p className="banner banner-fail">{error}</p>}
+      {stillSending && (
+        <p className="banner banner-warn">
+          This operation is still being sent. Its outcome will show in <a href="#activity">Activity</a>.
+        </p>
+      )}
       {confirmable && (
         <Confirm
           preview={confirmable.preview}

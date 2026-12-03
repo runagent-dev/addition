@@ -241,7 +241,7 @@ All routes need the session like the rest of the API, and every answer passes th
   literal text of another route of the app (any method) is refused. A file id `trash` would otherwise turn a one-file
   delete into emptying the trash.
 - `preview` answers the method, URL and body that would be sent, the account's `identity` and `connection`, and a
-  `digest` (SHA-256 over the operation id, method, URL, body and connection), and sends and logs nothing. The page
+  `digest` (HMAC-SHA-256, keyed per launch, over the operation id, method, URL, body and connection), and sends and logs nothing. The page
   shows it, with the identity the server answered, before any operation whose effect is not `read`.
 - `/call` refuses such an operation without `confirm: true`, that `connection` and that `digest`
   (`confirmation-required`), refuses a request that no longer gives the digest (`confirmation-mismatch`), and refuses,

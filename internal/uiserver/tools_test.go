@@ -2,8 +2,10 @@ package uiserver_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -630,6 +632,23 @@ func (f *toolsFixture) confirmed(op, form string) string {
 
 func withFields(object, fields string) string {
 	return strings.TrimSuffix(object, "}") + "," + fields + "}"
+}
+
+func TestAConfirmedWriteNeedsADigestTheServerIssued(t *testing.T) {
+	f := newToolsFixture(t)
+	status, text := f.post("/api/v1/operations/"+sendMessage+"/preview", `{"account":"work","body":"{}"}`)
+	var preview struct{ Method, URL, Body, Connection string }
+	if status != http.StatusOK || json.Unmarshal([]byte(text), &preview) != nil {
+		t.Fatalf("preview: %d %s", status, text)
+	}
+	data, _ := json.Marshal([]string{sendMessage, preview.Method, preview.URL, preview.Body, preview.Connection})
+	computed := sha256.Sum256(data)
+	made := withFields(`{"account":"work","body":"{}"}`,
+		`"confirm":true,"connection":"`+preview.Connection+`","digest":"`+hex.EncodeToString(computed[:])+`"`)
+	f.wantError("/api/v1/operations/"+sendMessage+"/call", made, 400, "confirmation-mismatch")
+	if n := len(f.requests()); n != 0 {
+		t.Errorf("sent %d requests on a digest the server never issued", n)
+	}
 }
 
 func TestAConfirmedCallRefusesAnAliasThatNowNamesAnotherConnection(t *testing.T) {
