@@ -242,6 +242,9 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
+			if errors.Is(err, ErrBusy) {
+				return "", err
+			}
 			lastErr = err
 			continue
 		}
@@ -261,6 +264,9 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 		case err != nil:
 			if ctx.Err() != nil {
 				return "", ctx.Err()
+			}
+			if errors.Is(err, ErrBusy) {
+				return "", err
 			}
 			lastErr = err
 		case status == http.StatusOK:
@@ -489,6 +495,9 @@ func (s *S3) deleteObject(ctx context.Context, target *url.URL) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if errors.Is(err, ErrBusy) {
+				return err
+			}
 			lastErr = err
 			continue
 		case status == http.StatusNotFound:
@@ -502,6 +511,9 @@ func (s *S3) deleteObject(ctx context.Context, target *url.URL) error {
 		case err != nil:
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, ErrBusy) {
+				return err
 			}
 			lastErr = err
 		case status == http.StatusNoContent || status == http.StatusOK || status == http.StatusNotFound:
@@ -547,6 +559,9 @@ func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, lim
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
 			}
+			if errors.Is(err, ErrBusy) {
+				return 0, nil, err
+			}
 			lastErr = err
 			continue
 		}
@@ -577,6 +592,9 @@ func (s *S3) once(ctx context.Context, method string, u *url.URL, body []byte, l
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return 0, nil, busyFrom(resp.Header, s.now())
+	}
 	if err != nil {
 		return 0, nil, transportError(err)
 	}

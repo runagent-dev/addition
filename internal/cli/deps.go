@@ -56,6 +56,8 @@ type deps struct {
 	syncTimeout, syncCommandTimeout time.Duration
 	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
 	resolveMailbox                  func(ctx context.Context, location string) (string, error)
+	// watchJitter replaces the random spread of `sync watch`'s waits.
+	watchJitter func(time.Duration) time.Duration
 }
 
 func productionDeps() deps {
@@ -100,6 +102,7 @@ func (d deps) serviceDeps() service.Deps {
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
 		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,
+		WatchJitter: d.watchJitter,
 	}
 }
 

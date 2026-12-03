@@ -133,8 +133,25 @@ sealed in each device's vault and never sync; when `AWS_ACCESS_KEY_ID`/`AWS_SECR
 `--s3-credentials <file>` given to a command wins over both for that command. Keep the mailbox off your only machine: after a loss it may be the
 last copy.
 
-Commands push and pull on their own; `addition sync` does it now. Removing a device cannot take back what it already
-read, so `sync rotate` walks you through each credential: it revokes by API where the provider allows (the whole
+Commands push and pull on their own; `addition sync` does it now, and `addition sync watch` keeps a machine current
+in the foreground (a push a few seconds after any local write, a pull every `--interval`, default 5 minutes, JSON
+lines on stdout; one per vault, stopped with Ctrl-C). Run it under your own supervisor if you want it always on, for
+example a systemd user unit:
+
+```ini
+# ~/.config/systemd/user/addition-sync.service, then: systemctl --user enable --now addition-sync
+[Service]
+ExecStart=%h/.local/bin/addition sync watch
+Restart=on-failure
+RestartPreventExitStatus=6
+[Install]
+WantedBy=default.target
+```
+
+It exits 6 (`device-removed`) when the device was removed from its group, which is why the unit does not restart on
+6; on macOS a launchd agent running `addition sync watch` works too. Nothing is installed for you.
+
+Removing a device cannot take back what it already read, so `sync rotate` walks you through each credential: it revokes by API where the provider allows (the whole
 Google grant, with every app under it), opens the provider's page where only you can act (GitHub's authorized apps,
 token pages, OAuth client consoles), and reconnects; run it again to resume. An account whose refresh token rotates
 (Slack) refreshes only on one home device, which `addition sync home <app>:<alias>` moves. Like export, setting up

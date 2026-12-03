@@ -304,6 +304,9 @@ func (r *Remote) do(ctx context.Context, method, path, query string, body []byte
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return 0, nil, busyFrom(resp.Header, r.now()) // asking again at once only spends more of the rate
+		}
 		if err != nil {
 			lastErr = transportError(err)
 			continue

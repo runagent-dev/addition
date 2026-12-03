@@ -916,6 +916,43 @@ token and a SigV4 vector, made independently of the Go code.
   rotating account whose home was another device shows `refresh-owned-elsewhere` naming the old id until `sync home`
   moves it.
 
+### 5.11 What S1e pins
+
+S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runlock`).
+
+- **What it is:** a foreground process the user runs, under their own supervisor if they want (systemd, launchd,
+  tmux); nothing is installed. It is not human-only, but it never prompts and never takes a human-only step: no
+  join, approve, remove, takeover, move or rotation. It needs a configured group (`sync-not-configured` otherwise).
+- **One per vault:** an exclusive OS lock on `<data dir>/sync-watch.lock`, dropped by the OS if the process dies; a
+  second watch fails with `sync-watch-running` (exit 2). `<data dir>/sync-watch.json` (replaced by a rename) holds
+  the pid, start and last activity, no secret. `sync status` reports `watcher: {running, pid, started_at,
+  last_activity}` from a shared-lock probe it drops at once (the watch tries its lock three times, so a probe never
+  keeps it out) and that record; nothing about it reaches the mailbox.
+- **When it works:** it polls `PRAGMA data_version` every second; a commit by any process (an agent command, `addition
+  ui`, its own pulls) schedules a push 2 seconds after the vault goes quiet, at most 10 seconds after the first write,
+  and the push runs only when this device has unpushed ops. It pulls (then pushes, as `addition sync`) at start and
+  every `--interval` (default 5 minutes, at least 10 seconds), each wait spread by up to a tenth either way.
+- **Failures:** a failed step waits 5 s, doubling to at most 10 minutes, spread the same way, and longer when the
+  mailbox asked: a 429's `Retry-After` (seconds or an HTTP date, capped at 15 minutes) reaches the engine as
+  `mailbox.BusyError` without being asked again at once, and `mailbox serve` sends `Retry-After: 1`. The
+  upload's own patience (§5.10) waits at least as long. A success resets the backoff.
+- **Locks and deadlines:** each step is the engine's push or pull, which holds the vault writer lock only inside its
+  own short transactions and never across a mailbox request, bounded like an explicit sync command (a minute); agent
+  commands keep their own 2-second sync deadline beside it.
+- **Stopping:** SIGINT or SIGTERM abandons the step in flight (every write it made is its own transaction; a sealed
+  op not yet acknowledged is sent, byte for byte, by the next push), prints `stopped` and exits 0.
+- **Events,** one JSON line each on stdout, with `event` and `at`, naming devices and groups and never an account,
+  provider or secret: `started` (group, device, mailbox, `pull_interval_s`), `pulled` and `pushed` (the `sync`
+  report), `error` (`error: {code, message}` as the envelope, `retry_in_ms`), `takeover` (new primary, count),
+  `halted` (membership halted; accounts keep syncing), `misbehaving` (devices proven to equivocate), `rotation`
+  (steps left when the list grew; `sync rotate` is the person's), `moved` (the new mailbox; it keeps watching the old
+  group and follows once the person rejoins: a `joined` event names the new group), `waiting` (a join this device
+  has not finished), `removed` (with the way back), `stopped`. Each membership event is told once per group.
+- **Removal** (by a remove or a takeover): `removed`, then the error envelope `device-removed` on stderr, exit 6.
+- **Bucket credentials:** the mailbox is opened again for every step. A watch started with `AWS_ACCESS_KEY_ID` in its
+  environment keeps using what that environment held; one started without uses the sealed copy, which a later
+  command with fresh variables replaces, so a renewed session token reaches it.
+
 ## 6. S2 — the broker
 
 For machines that should hold no credentials at all: CI, throwaway servers, shared boxes.
@@ -1008,7 +1045,7 @@ earlier ones.
 | S1b | Folder mailbox and pairing | mailbox interface, folder backend, membership chain with the primary (pending/accept/confirm, handover, takeover with its new epoch), epochs and the key chain, op headers and sealing, cutoffs and rebuilding state, the §5.4 list and exposure rule (takeovers remove devices), home devices and `sync home` for rotating accounts, equivocation, `sync conflicts` / `sync pick` for alias and client collisions, push after every local write, push-and-pull before account reads, invite/join/approve, `sync remove`, recovery key and recovery join, `sync`, `sync status`, `sync devices`; rotating refresh tokens kept out of every op |
 | S1c | Removal walk-through | the guided rotation steps of §5.4 per provider (`sync rotate`, §5.9), provider rotation pages, Slack classified, the old home revoking per-token tokens. First release with sync (decision 9) |
 | S1d | Network mailboxes | `addition mailbox serve` (setup code, signatures, invite tokens), S3-compatible backend, `sync move` with rejoining |
-| S1e | Background sync | `sync watch` |
+| S1e | Background sync | `sync watch` (§5.11) |
 | S2a | Broker | `addition serve`, `serve invite` (and `--unattended` for CI), `serve clients` (list, remove), the sealed channel, `remote login/logout`, forwarded `call` and tools, grants |
 | S2b | Connect through a broker | paste-back OAuth and token connections via the broker |
 | H1 | Hosted mailbox | the service, accounts, limits; no client change beyond sign-in and a URL |

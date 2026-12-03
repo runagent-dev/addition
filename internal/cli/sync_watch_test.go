@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,6 +111,25 @@ func (w *watchRun) tick() {
 	w.wake <- struct{}{}
 	w.parked = false
 	w.park()
+}
+
+// untilUploading lets rounds run until one starts an upload, which then holds it.
+func (w *watchRun) untilUploading(max int, putting <-chan struct{}) {
+	w.t.Helper()
+	for range max {
+		w.park()
+		w.wake <- struct{}{}
+		w.parked = false
+		select {
+		case <-putting:
+			return
+		case <-w.asleep:
+			w.parked = true
+		case <-time.After(30 * time.Second):
+			w.t.Fatalf("the watch is stuck; events:\n%s", w.out.String())
+		}
+	}
+	w.t.Fatalf("the watch never started the upload: %s", w.out.String())
 }
 
 // until ticks until pred holds over the events, or fails after max rounds.
@@ -398,16 +415,7 @@ func TestSyncWatchNeverBlocksCommandsAndStopsCleanlyMidUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = st.Close()
-	for range 10 {
-		w.tick()
-		select {
-		case <-putting:
-			goto uploading
-		default:
-		}
-	}
-	t.Fatalf("the watch never started the upload: %s", w.out.String())
-uploading:
+	w.untilUploading(10, putting)
 	s.deps.syncTimeout = 200 * time.Millisecond
 	if r := s.run("accounts", "list"); r.code != ExitOK {
 		t.Fatalf("accounts list while the watch uploads: %d %s", r.code, r.stderr)
@@ -476,7 +484,7 @@ func TestSyncWatchFollowsAMoveWithGuidanceAndNeverJoins(t *testing.T) {
 	w.until(5, "a first pull", has("pulled"))
 	r.tty.Reset()
 	r.atTerminal()
-	r.mustRun("sync", "move", filepath.Join(privateTempDir(t), "moved"))
+	r.mustRun("sync", "move", privateTempDir(t))
 	if key := recoveryKeyText.FindString(r.tty.String()); key != "" {
 		r.secrets = append(r.secrets, key, strings.ReplaceAll(key, "-", ""))
 	}

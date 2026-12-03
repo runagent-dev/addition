@@ -289,6 +289,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "1") // the bucket refills by the second
+	}
 	if c.body == nil && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close") // refused before its body was read: never drain it
 	}

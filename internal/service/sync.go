@@ -992,6 +992,8 @@ type SyncStatusResult struct {
 	Rotation  RotationSummary `json:"rotation"`
 	Conflicts int             `json:"conflicts"`
 	Warnings  []string        `json:"warnings"`
+	// Watcher is the `addition sync watch` keeping this vault current, if one runs.
+	Watcher WatcherStatus `json:"watcher"`
 }
 
 func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
@@ -1032,6 +1034,7 @@ func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
 	}
 	out.Conflicts = len(conflicts)
 	out.Warnings = statusWarnings(st, out)
+	out.Watcher = s.watcherStatus()
 	return out, nil
 }
 

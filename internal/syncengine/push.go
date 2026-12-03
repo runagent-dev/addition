@@ -189,6 +189,9 @@ func (e *Engine) putPatiently(ctx context.Context, group string, blob []byte) er
 		if !errors.Is(err, mailbox.ErrBusy) || attempt == 3 {
 			return err
 		}
+		if asked, _ := mailbox.RetryAfter(err); asked > wait {
+			wait = asked
+		}
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
