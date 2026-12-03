@@ -142,10 +142,12 @@ func newSyncRotateCmd(s *service.Service) *cobra.Command {
 		Annotations: map[string]string{syncAnnotation: syncWrites},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncRotate(cmd.Context())
-			if err != nil {
-				return err
+			if out != nil { // every item, even when a revocation failed
+				if werr := writeJSON(cmd.OutOrStdout(), out); werr != nil {
+					return werr
+				}
 			}
-			return writeJSON(cmd.OutOrStdout(), out)
+			return err
 		},
 	}
 }

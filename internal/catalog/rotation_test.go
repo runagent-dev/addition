@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"io/fs"
+	"slices"
 	"strings"
 	"testing"
 
@@ -77,5 +78,43 @@ func TestSlackIsClassifiedAsRotatingInItsOwnFile(t *testing.T) {
 	if !p.OAuth2.RotatesRefreshTokens() || p.OAuth2.RevokesGrant() || p.OAuth2.RevokeURL == "" {
 		t.Errorf("slack: rotates %v, grant-wide %v, revoke %q; want a rotating, per-token revocable provider",
 			p.OAuth2.RotatesRefreshTokens(), p.OAuth2.RevokesGrant(), p.OAuth2.RevokeURL)
+	}
+}
+
+func TestRotationURLsNeedAHostNameAndErrorsNeverEchoThem(t *testing.T) {
+	for _, raw := range []string{"https://:443/x", "https:///path", "https://secret-token@example.com/x"} {
+		_, err := Load(providerFS(map[string]string{"base.yaml": baseProvider + "rotation:\n  app_access_url: \"" + raw + "\"\n"}))
+		if err == nil {
+			t.Errorf("%q was accepted", raw)
+			continue
+		}
+		if strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), "secret-token") {
+			t.Errorf("the error echoes the URL: %v", err)
+		}
+	}
+}
+
+func TestRevokeTokenKindsAreDataAndDecideWhatIsSent(t *testing.T) {
+	for _, bad := range []string{"[]", "[\"id\"]", "[\"access\", \"access\"]", "\"access\""} {
+		block := strings.Replace(baseProvider, "  revoke_url: \"https://example.com/revoke\"\n",
+			"  revoke_url: \"https://example.com/revoke\"\n  revoke_token_kinds: "+bad+"\n", 1)
+		if _, err := Load(providerFS(map[string]string{"base.yaml": block})); err == nil || !strings.Contains(err.Error(), "revoke_token_kinds") {
+			t.Errorf("revoke_token_kinds %s: err = %v", bad, err)
+		}
+	}
+	accessOnly := &OAuth2{RevokeURL: "https://x.example/revoke", RevokeTokenKinds: []string{TokenKindAccess}}
+	if got := accessOnly.RevocableToken("a", "r"); got != "a" {
+		t.Errorf("an access-only endpoint gets %q", got)
+	}
+	if got := accessOnly.RevocableToken("", "r"); got != "" || accessOnly.RevokesRefreshTokenAlone() {
+		t.Errorf("an access-only endpoint was offered the refresh token: %q", got)
+	}
+	both := &OAuth2{RevokeURL: "https://x.example/revoke"}
+	if got := both.RevocableToken("a", "r"); got != "r" || !both.RevokesRefreshTokenAlone() {
+		t.Errorf("the default prefers the refresh token: %q", got)
+	}
+	slack := mustProvider(t, shipped(t), "slack")
+	if slices.Equal(slack.OAuth2.RevokeTokenKinds, []string{TokenKindAccess}) == false {
+		t.Errorf("slack revoke_token_kinds = %v, want [access] (auth.revoke revokes access tokens)", slack.OAuth2.RevokeTokenKinds)
 	}
 }

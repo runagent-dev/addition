@@ -448,9 +448,9 @@ remove the primary itself, hand the role over first, or take it over (which remo
   its provider. A rotating provider's account that has a refresh token syncs as metadata only, with its **home device**; its refresh token stays there
   (decision 6). Other devices get `refresh-owned-elsewhere` (exit 3) and use it through a broker (S2) on its home
   device. Moving it is `addition sync home <app>:<alias>` on the new device: a fresh OAuth consent there (a new,
-  independent refresh token), then a signed change naming the new home. The old home drops its own token when it
-  sees the change, and revokes it only where the provider revokes per token; where revocation is grant-wide it does
-  not, since that would take the new home's token down too. The account record stays, so nothing is deleted, and the two tokens are different,
+  independent refresh token), then a signed change naming the new home. The old home keeps its own token parked and unusable when it
+  sees the change, and `sync rotate` revokes it on a person's yes only where the provider revokes it per token; where
+  revocation is grant-wide it does not, since that would take the new home's token down too (§5.9). The account record stays, so nothing is deleted, and the two tokens are different,
   so there is nothing to race.
 - Invariant 6 (refresh under lock) still holds inside each device.
 
@@ -600,7 +600,7 @@ independently of the Go code.
   `credentials.refresh_home`; a call that would need to refresh it fails with `refresh-owned-elsewhere` (exit 3).
   `sync home <app>:<alias>` is a fresh consent on this device; a grant without a refresh token is refused
   (`no-refresh-token`) and the home stays. The old home keeps its parked token sealed and marked superseded when it sees the move (a rebuild that voids the move
-  hands it back); S1c then revokes it where the provider revokes per token and drops it (§5.9). The credential history records every device that ever
+  hands it back); S1c makes revoking it a rotation item a person confirms (§5.9). The credential history records every device that ever
   kept a connection's refresh token, and `sync remove` lists every account whose home ever was the removed device, every OAuth client the op log ever set
   (replaced ones too) and the accounts no longer stored, each with its step; `sync status` names the records the exposure
   rule listed the same way (`exposed_steps`).
@@ -650,37 +650,59 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
 
 - **Provider data:** each provider YAML may carry `rotation: {app_access_url, token_page_url, client_console_url}`,
   https pages from the vendor's own documentation (cited in the YAML). The catalog refuses any other key and any URL
-  that is not https or holds credentials; every shipped provider has the pages its auth methods need (a missing token
-  page falls back to `api_key.create_url`). Which step applies still comes from the existing fields: `revoke_url`
-  present or not, `revoke_scope` (`token` or `grant`), `refresh_token_rotates`, and the credential's kind.
+  that is not https, has no host name or holds credentials, and its errors never repeat the URL. Every shipped
+  provider has the pages its auth methods need (a missing token page falls back to `api_key.create_url`).
+  `oauth2.revoke_token_kinds` lists the tokens the revoke endpoint accepts, preferred first (missing means refresh,
+  then access): Google takes both, Slack's `auth.revoke` access tokens only, so a refresh token never goes there.
+  Which step applies comes from `revoke_url`, `revoke_scope`, `revoke_token_kinds`, `refresh_token_rotates` and the
+  credential's kind. Whether a revocation took effect is the provider adapter's call (invariant 8): Slack's HTTP 200
+  counts only with `"ok": true, "revoked": true`.
 - **Actions:** every list entry (`sync remove`'s `exposed`, `sync status`'s `exposed_steps`) carries an `action` and,
-  for page steps, its `url`: `revoke-and-reconnect` (per-token revoke endpoint), `revoke-grant-and-reconnect`
-  (grant-wide: `accounts remove --revoke --and-siblings`), `revoke-on-page-and-reconnect` (no revoke endpoint, or a
-  rotating account whose home is or was the removed device), `rotate-token-and-reconnect` (a stored API token),
-  `revoke-app-access` and `delete-tokens` (credentials no longer stored), `rotate-client-secret` (current and
-  replaced OAuth clients).
-- **`addition sync rotate`** is human-only. It syncs, then takes the list once per removal (a remove or takeover
-  change on the line, by its hash) and once per newly exposed record, and keeps it with each item's state
-  (`pending`, `revoked`, `done`) sealed in this device's `sync_state`, which never leaves it. Taking the list once means a
-  reconnect made while following it is not listed again; a later removal lists everything again. For each item not
-  done it shows the step and asks `y`, `d` (done already), `s` (skip) or `q`. `y` revokes by API (refusing to remove
-  the account unless the provider confirms the revocation, `revoke-failed`), marks grant siblings `revoked` so only
-  their reconnect is left, opens the provider page (`OpenPage`; the address is always printed) and asks the person to
-  confirm, and reconnects with `connect` (a fresh consent, or the new token at the prompt). Each state is stored as it
-  is reached, so an interrupted run resumes after the last step that finished. An item whose account was removed or
-  reconnected since the list was taken gets the app-access page instead of a revocation that would hit the new grant.
-  Its stdout is every item with its state, and `remaining`.
+  for page steps, its `url`: `revoke-and-reconnect`, `revoke-grant-and-reconnect`, `revoke-on-page-and-reconnect` (no
+  revoke endpoint for a token held, or a rotating account whose home is or was the removed device),
+  `rotate-token-and-reconnect`, `revoke-app-access` and `delete-tokens` (credentials no longer stored),
+  `rotate-client-secret`, and `revoke-old-home-token`. URLs come only from the catalog, never from an op.
+- **What a removal lists:** only what its removed devices could open: every connection and client set by an op
+  sealed under an epoch they held, or written by them. Ops this device sealed only after it knew of the removal, and
+  ops another device sealed under the new epoch, are never on it, however late this device learns of the removal, so
+  the list needs no snapshot taken at any moment: it is a function of the epochs the ops were sealed under. A device
+  removed while still pending (a word mismatch included) never held a group key; its removal lists nothing and
+  exposes nothing.
+- **Items** are keyed by what they rotate: an account's (record id, connection id), a client's (root, client id), a
+  kept token's connection id. A late exposure is matched by its op's connection id or client, never by record alone,
+  so two exposed connections of one record are two items and a stored connection never stands in for an exposed one.
+  An item already planned is never added again.
+- **`addition sync rotate`** is human-only. It syncs first: only an unreachable mailbox lets it go on, saying the list
+  may be stale; any other sync failure stops it with its code. Then for each item not done it shows the step (every
+  synced string stripped of control characters) and asks `y`, `d`, `s` or `q`. The plan and each item's state
+  (`pending`, `revoking`, `revoked`, `done`) are sealed in this device's `sync_state`, which never leaves it.
+  - A revocation by API reads the account and credential in one snapshot and goes ahead only on the planned
+    (record, connection); otherwise the person gets the app-access page, and nothing newer is revoked. A grant-wide
+    one first lists every account it takes down, computed fresh, and needs a typed yes. `revoking` is stored, with the
+    connections it reaches, under the writer lock that re-checks the planned connection; `revoked` is stored in one
+    transaction with marking each reached account needs-reauth, matched by connection id, never alias. A run
+    interrupted while `revoking` sends the request again if the planned connection is still the account's (a 400
+    from the provider then confirms it), or takes it as sent once the account has moved on.
+  - A failed revocation puts the item back to pending; the run continues and then exits 5 `revoke-failed`, with every
+    item still on stdout.
+  - Reconnecting is the normal reconnect with the planned connection as its precondition (`account-changed`
+    otherwise, which counts as done): the record, subject and scopes stay, and a consent by another account is refused.
+    Nothing is deleted first.
+  - A client item is done only once its exposed secret is no longer the vault's current one for that root; the walk
+    can take the new `client_secret.json` and `client add` it there and then.
 - **`sync status`** adds `rotation: {remaining, steps}` and a warning while steps remain; `sync remove` and `sync`
-  take the list too, so it is fixed as soon as this device sees the removal.
-- **Old home:** after every pull (`sync`, `sync rotate`, the pull before a read), a refresh token this device kept for
-  an account whose home moved elsewhere is revoked where the provider revokes per token, never grant-wide, then
-  dropped, with an audit row when revoked. A network failure keeps it for the next pull; a provider's refusal drops it
-  unrevoked. A rebuild that later voids the move finds no token to hand back: the account needs a reconnect there.
+  refresh the plan too.
+- **Old home (refines §5.5):** when a home move arrives, the old home's token stays parked, superseded and unusable;
+  nothing is revoked or dropped on sight, so a forged move by a peer costs nothing and a move later voided hands the
+  token back. The token becomes a rotation item: `revoke-old-home-token` where the provider revokes a refresh token by
+  itself (a revoke endpoint, `revoke_scope: token`, refresh among `revoke_token_kinds`), otherwise the app-access page,
+  with the warning that it signs the new home out too. On a yes, the walk re-checks under the writer lock that the
+  token is still parked and superseded, revokes it, then drops it with an audit row; a move undone meanwhile ends the
+  item with nothing revoked.
 - **Slack:** `refresh_token_rotates: true`, explicitly. Token rotation is opt-in per Slack app and "may not be turned
   off once it's turned on"; with it, each refresh returns a new refresh token and the redeemed one stops working
   (docs.slack.dev, using token rotation). Without it Slack issues no refresh token and the access token never expires,
-  so such accounts sync like any non-refreshable credential. `auth.revoke` revokes the one token it is given, so
-  Slack stays a per-token revoker.
+  so such accounts sync like any non-refreshable credential. `auth.revoke` revokes the one access token it is given.
 
 ## 6. S2 — the broker
 

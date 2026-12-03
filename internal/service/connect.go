@@ -35,6 +35,29 @@ type ConnectOptions struct {
 	// (or [::1], localhost);
 	// empty picks a free port for a redirect the person pastes back.
 	RedirectURI string
+	// Expect, when set, is the connection this must replace: the account keeps that record and connection
+	// until the commit, or nothing is stored (`account-changed`).
+	Expect *ExpectedConnection
+}
+
+// ExpectedConnection names one connection of an account.
+type ExpectedConnection struct {
+	Record     string
+	Connection string
+}
+
+// check refuses when acct is no longer the expected connection.
+func (e *ExpectedConnection) check(acct vault.Account, err error) error {
+	if e == nil {
+		return nil
+	}
+	if err != nil && !errors.Is(err, vault.ErrNotFound) {
+		return err
+	}
+	if err != nil || acct.RecordID != e.Record || acct.ConnectionID != e.Connection {
+		return &Error{Code: "account-changed", Exit: ExitUsage, Message: "the account was reconnected or removed meanwhile, so nothing was changed"}
+	}
+	return nil
 }
 
 // TokenSource yields the API token the caller was given; the service never reads stdin or the environment itself.
@@ -66,6 +89,7 @@ type connectTarget struct {
 	scopes        []string
 	accountScopes []string
 	needRefresh   bool
+	expect        *ExpectedConnection
 }
 
 // Connect connects an account of f.App: with a token, through the browser and a loopback listener, or with
@@ -106,7 +130,10 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, err
 	}
 	target.scopes = unionScopes(target.accountScopes, provider.OAuth2.DefaultScopes)
-	target.needRefresh = f.RequireRefreshToken
+	target.needRefresh, target.expect = f.RequireRefreshToken, f.Expect
+	if err := f.Expect.check(st.GetAccount(ctx, provider.ID, f.Alias)); err != nil {
+		return ConnectOutcome{}, err
+	}
 	if f.NoBrowser {
 		pending, err := s.startTwoStep(ctx, st, target, f.RedirectURI)
 		return ConnectOutcome{Pending: pending}, err
@@ -538,6 +565,9 @@ type savedAccount struct {
 // view of its scopes.
 func saveAccount(ctx context.Context, tx *vault.Tx, t connectTarget, auth oauth.Authorization, r ConnectResult, subject string) (savedAccount, error) {
 	existing, err := tx.GetAccount(ctx, r.Provider, r.Alias)
+	if err := t.expect.check(existing, err); err != nil {
+		return savedAccount{}, err
+	}
 	if errors.Is(err, vault.ErrNotFound) {
 		acct, err := tx.CreateAccount(ctx, vault.Account{Provider: r.Provider, Alias: r.Alias, Identity: r.Identity, Subject: subject, Scopes: r.Scopes})
 		return savedAccount{account: acct, created: true}, err

@@ -188,6 +188,9 @@ func validateOAuth2(o fieldChecker) {
 	if _, present := o.fields["revoke_scope"]; present {
 		o.oneOf("revoke_scope", revokeScopeToken, revokeScopeGrant)
 	}
+	if _, present := o.fields["revoke_token_kinds"]; present {
+		validateRevokeTokenKinds(o)
+	}
 	o.boolean("refresh_supported")
 	if _, present := o.fields["refresh_token_rotates"]; present {
 		o.boolean("refresh_token_rotates")
@@ -217,6 +220,21 @@ func validateOAuth2(o fieldChecker) {
 			id.nonEmptyString("subject_field")
 			id.onlyKeys("url", "field", "subject_field")
 		}
+	}
+}
+
+// validateRevokeTokenKinds checks oauth2.revoke_token_kinds: the token kinds the revoke endpoint accepts.
+func validateRevokeTokenKinds(o fieldChecker) {
+	list, ok := o.fields["revoke_token_kinds"].([]any)
+	seen := map[any]bool{}
+	for _, v := range list {
+		if v != TokenKindAccess && v != TokenKindRefresh || seen[v] {
+			ok = false
+		}
+		seen[v] = true
+	}
+	if !ok || len(list) == 0 {
+		o.fail("revoke_token_kinds", "must list access and/or refresh, each once")
 	}
 }
 
@@ -308,8 +326,8 @@ func (c fieldChecker) pageURL(key string) {
 		return
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
-		c.fail(key, "must be an https URL without credentials, got %q", raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
+		c.fail(key, "must be an https URL with a host name and without credentials") // never echoed: it may hold one
 	}
 }
 

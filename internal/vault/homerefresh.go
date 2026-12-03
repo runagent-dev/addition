@@ -205,6 +205,7 @@ func (o ops) parkedConnections(ctx context.Context) ([]string, error) {
 type SupersededToken struct {
 	ConnectionID string
 	Provider     string
+	Record       string
 	Token        string
 }
 
@@ -221,7 +222,7 @@ func (s *Store) SupersededRefreshTokens(ctx context.Context) ([]SupersededToken,
 			return nil, err
 		}
 		if found && p.Superseded {
-			out = append(out, SupersededToken{ConnectionID: id, Provider: p.Provider, Token: p.Token})
+			out = append(out, SupersededToken{ConnectionID: id, Provider: p.Provider, Record: p.Record, Token: p.Token})
 		}
 	}
 	return out, nil
@@ -229,30 +230,51 @@ func (s *Store) SupersededRefreshTokens(ctx context.Context) ([]SupersededToken,
 
 // DropSupersededRefreshToken deletes the parked token t names, only while it is still that token and still
 // superseded, and audits a revocation when the provider revoked it. It reports whether it dropped it.
-func (s *Store) DropSupersededRefreshToken(ctx context.Context, t SupersededToken, revoked bool) (bool, error) {
-	dropped := false
-	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
-		ctx := tx.Settle(ctx)
-		p, found, err := tx.parked(ctx, t.ConnectionID)
-		if err != nil || !found || !p.Superseded || p.Token != t.Token {
-			return err
-		}
-		if _, err := tx.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, t.ConnectionID); err != nil {
-			return err
-		}
-		dropped = true
-		if !revoked {
-			return nil
-		}
-		var accountID int64
-		err = tx.q.QueryRowContext(ctx, `SELECT id FROM accounts WHERE record_id = ?`, p.Record).Scan(&accountID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return tx.Audit(ctx, RevokeEvent{AccountID: accountID})
-	})
-	return dropped, err
+func (t *Tx) DropSupersededRefreshToken(ctx context.Context, st SupersededToken, revoked bool) (bool, error) {
+	p, found, err := t.parked(ctx, st.ConnectionID)
+	if err != nil || !found || !p.Superseded || p.Token != st.Token {
+		return false, err
+	}
+	if _, err := t.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, st.ConnectionID); err != nil {
+		return false, err
+	}
+	if !revoked {
+		return true, nil
+	}
+	var accountID int64
+	err = t.q.QueryRowContext(ctx, `SELECT id FROM accounts WHERE record_id = ?`, p.Record).Scan(&accountID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, t.Audit(ctx, RevokeEvent{AccountID: accountID})
+}
+
+// ClientOpIsCurrent reports whether the OAuth client the op at (author, seq) set is still this vault's client for
+// its root with the same secret; false when the op is gone or the client was replaced or given a new secret.
+func (o ops) ClientOpIsCurrent(ctx context.Context, author string, seq int64) (bool, error) {
+	op, found, err := o.OpAt(ctx, author, seq)
+	if err != nil || !found || op.Body.Kind != OpClient {
+		return false, err
+	}
+	var f ClientFields
+	if err := json.Unmarshal(op.Body.Fields, &f); err != nil {
+		return false, fmt.Errorf("%w: a client op is malformed", ErrCorrupt)
+	}
+	current, err := o.GetOAuthClient(ctx, f.Root)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && current.ClientID == f.ClientID && current.ClientSecret == f.ClientSecret, err
+}
+
+// SupersededFor returns the superseded token parked for a connection, if it is still parked and superseded.
+func (o ops) SupersededFor(ctx context.Context, connectionID string) (SupersededToken, bool, error) {
+	p, found, err := o.parked(ctx, connectionID)
+	if err != nil || !found || !p.Superseded {
+		return SupersededToken{}, false, err
+	}
+	return SupersededToken{ConnectionID: connectionID, Provider: p.Provider, Record: p.Record, Token: p.Token}, true, nil
 }

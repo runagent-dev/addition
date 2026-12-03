@@ -301,8 +301,10 @@ func Revoke(ctx context.Context, hc *http.Client, p *catalog.Provider, token str
 	if err != nil {
 		return err
 	}
-	if !isSuccess(status) {
-		return &ProviderError{Op: OpRevoke, Status: status, Code: allowlisted(defaultAdapter{}.errorCode(parseBody(body, "json")))}
+	adapter := adapterFor(p.ID)
+	parsed := parseBody(body, "json")
+	if !isSuccess(status) || adapter.isErrorBody(parsed) || !adapter.revokeConfirmed(parsed) {
+		return &ProviderError{Op: OpRevoke, Status: status, Code: allowlisted(adapter.errorCode(parsed))}
 	}
 	return nil
 }

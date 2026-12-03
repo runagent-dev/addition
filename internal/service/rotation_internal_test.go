@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/runagent-dev/addition/internal/syncengine"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
@@ -29,7 +30,7 @@ func TestEachCredentialTypeGetsItsRotationStepAndPage(t *testing.T) {
 	if err := st.RemoveAccount(ctx, "clickup", "old"); err != nil {
 		t.Fatal(err)
 	}
-	steps, err := exposureList(ctx, c, st, map[string]bool{"gone-device": true})
+	steps, err := exposureList(ctx, c, st, map[string]bool{"gone-device": true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,5 +66,44 @@ func TestEachCredentialTypeGetsItsRotationStepAndPage(t *testing.T) {
 		if !seen[key] {
 			t.Errorf("%s is not on the list", key)
 		}
+	}
+}
+
+// An exposure names one connection: a stored connection of the same record neither stands in for it nor hides it,
+// and two exposed connections of one record are two items.
+func TestExposuresAreMatchedByConnectionNotRecord(t *testing.T) {
+	c, st := exposureFixture(t)
+	ctx := context.Background()
+	acct, _ := st.CreateAccount(ctx, vault.Account{Provider: "slack", Alias: "team", Identity: "t@example", Subject: "U1"})
+	if err := st.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: "xoxp-first"}); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := st.GetAccount(ctx, "slack", "team")
+	if err := st.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: "xoxp-second"}); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := st.GetAccount(ctx, "slack", "team")
+	if first.ConnectionID == second.ConnectionID {
+		t.Fatal("a reconnect kept the connection id")
+	}
+	old := syncengine.Exposure{Record: first.RecordID, Kind: "connection", Connection: first.ConnectionID, Provider: "slack", Alias: "team", Credential: "oauth2"}
+	steps, err := exposedSteps(ctx, c, st, []syncengine.Exposure{old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || steps[0].Stored || steps[0].Action != ActionRevokeAppAccess {
+		t.Errorf("the old connection's exposure gave %+v, want its own no-longer-stored step only", steps)
+	}
+	both := []syncengine.Exposure{old, {Record: second.RecordID, Kind: "connection", Connection: second.ConnectionID, Provider: "slack", Alias: "team", Credential: "oauth2"}}
+	steps, err = exposedSteps(ctx, c, st, both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, s := range steps {
+		ids[newRotationEntry(s).ID] = true
+	}
+	if len(steps) != 2 || len(ids) != 2 {
+		t.Errorf("two exposed connections of one record gave %d steps, %d items", len(steps), len(ids))
 	}
 }

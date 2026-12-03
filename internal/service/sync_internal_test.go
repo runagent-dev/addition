@@ -53,7 +53,7 @@ func exposureFixture(t *testing.T) (*catalog.Catalog, *vault.Store) {
 
 func TestTheRemovalListNamesReplacedClients(t *testing.T) {
 	c, st := exposureFixture(t)
-	steps, err := exposureList(context.Background(), c, st, map[string]bool{})
+	steps, err := exposureList(context.Background(), c, st, map[string]bool{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,13 +73,16 @@ func TestStatusNamesExposedClientsAndDeletedAccounts(t *testing.T) {
 	ctx := context.Background()
 	history, _ := st.ClientHistory(ctx)
 	accounts, _ := st.CredentialHistory(ctx)
-	var oldClient string
+	var oldClient vault.ClientHistoryEntry
 	for _, h := range history {
 		if strings.HasPrefix(h.ClientID, "old-client") {
-			oldClient = h.Records[0]
+			oldClient = h
 		}
 	}
-	exposed := []syncengine.Exposure{{Record: oldClient, Kind: "client"}, {Record: accounts[0].AccountRecordID, Kind: "connection"}}
+	exposed := []syncengine.Exposure{
+		{Record: oldClient.Records[0], Kind: "client", Provider: oldClient.Root, ClientID: oldClient.ClientID},
+		{Record: accounts[0].AccountRecordID, Kind: "connection", Connection: accounts[0].ConnectionID},
+	}
 	steps, err := exposedSteps(ctx, c, st, exposed)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +100,7 @@ func TestStatusNamesExposedClientsAndDeletedAccounts(t *testing.T) {
 func TestStatusGivesStepsForExposedOpsThatNeverEnteredTheHistory(t *testing.T) {
 	c, st := exposureFixture(t)
 	exposed := []syncengine.Exposure{
-		{Record: "00000000-0000-4000-8000-0000000000e1", Kind: "connection", Provider: "github", Alias: "refused", Credential: "oauth2"},
+		{Record: "00000000-0000-4000-8000-0000000000e1", Kind: "connection", Provider: "github", Alias: "refused", Credential: "oauth2", Connection: "00000000-0000-4000-8000-0000000000c1"},
 		{Record: "00000000-0000-4000-8000-0000000000e2", Kind: "client", Provider: "google", ClientID: "refused-client.apps.googleusercontent.com"},
 	}
 	steps, err := exposedSteps(context.Background(), c, st, exposed)

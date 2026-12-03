@@ -38,6 +38,9 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 	} else if conflict {
 		return nil, aliasConflict(provider.ID, f.Alias)
 	}
+	if err := f.Expect.check(st.GetAccount(ctx, provider.ID, f.Alias)); err != nil {
+		return nil, err
+	}
 	token, err := s.readToken(ctx, provider, f)
 	if err != nil {
 		return nil, err
@@ -52,7 +55,7 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 	if err != nil {
 		return nil, err
 	}
-	result, err := storeTokenAccount(ctx, st, provider, f.Alias, token, who)
+	result, err := storeTokenAccount(ctx, st, provider, f.Alias, token, who, f.Expect)
 	if err != nil {
 		return nil, commitError(err)
 	}
@@ -239,10 +242,13 @@ func readIdentity(ctx context.Context, resp *proxy.Response, identity *catalog.A
 
 // storeTokenAccount creates the account, or rebinds the alias to the same subject, and replaces
 // its credential with the token, in one transaction with the connect audit row.
-func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias, token string, who oauth.Identity) (ConnectResult, error) {
+func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias, token string, who oauth.Identity, expect *ExpectedConnection) (ConnectResult, error) {
 	who.Display = scrub(who.Display, secretForms([]string{token}))
 	result := ConnectResult{Provider: provider.ID, Alias: alias, Identity: who.Display, Scopes: []string{}, Method: catalog.MethodAPIKey}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if err := expect.check(tx.GetAccount(ctx, provider.ID, alias)); err != nil {
+			return err
+		}
 		acct, created, err := bindTokenAccount(ctx, tx, provider, alias, who)
 		if err != nil {
 			return err

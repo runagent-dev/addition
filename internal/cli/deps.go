@@ -46,6 +46,8 @@ type deps struct {
 	afterRemoveSelection func()
 	// beforeCallLog runs just before a call's started event is written.
 	beforeCallLog func()
+	// beforeRotationRevoke and afterRotationRevoke run around the revocation `sync rotate` sends.
+	beforeRotationRevoke, afterRotationRevoke func()
 	// loopbackProviders is for tests: providers may list host:port API hosts and be reached over http.
 	loopbackProviders bool
 	// syncWait bounds how long `sync join` and `sync approve` wait for the other device; nil is the default.
@@ -93,6 +95,7 @@ func (d deps) serviceDeps() service.Deps {
 		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
 		AfterRemoveSelection: d.afterRemoveSelection,
 		BeforeCallLog:        d.beforeCallLog, Caller: d.observeCaller,
+		BeforeRotationRevoke: d.beforeRotationRevoke, AfterRotationRevoke: d.afterRotationRevoke,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
 		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,

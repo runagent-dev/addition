@@ -178,7 +178,6 @@ func (s *Service) syncBeforeRead(ctx context.Context, c *catalog.Catalog, st *va
 		s.syncFailed.Store(true)
 		return false
 	}
-	s.settleMovedHomes(ctx, c, st)
 	return true
 }
 
@@ -796,52 +795,23 @@ func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncRes
 	if err != nil {
 		return nil, syncError(err)
 	}
-	steps, err := exposureList(ctx, ss.catalog, ss.store, map[string]bool{id: true})
-	if err != nil {
-		return nil, err
-	}
 	status, err := ss.engine.Status(ctx)
 	if err != nil {
 		return nil, syncError(err)
 	}
-	if _, err := refreshRotationPlan(ctx, ss.catalog, ss.store, status); err != nil {
+	steps := []ExposureStep{}
+	for _, r := range status.Removals {
+		if slices.Contains(r.Devices, id) {
+			if steps, err = removalSteps(ctx, ss.engine, ss.catalog, ss.store, r); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := refreshRotationPlan(ctx, ss.engine, ss.catalog, ss.store, status); err != nil {
 		return nil, err
 	}
 	return &RemoveSyncResult{Removed: id, Cutoff: removed.Seq, Epoch: removed.Epoch, Exposed: steps,
 		Next: "run `addition sync` on every remaining device before connecting anything new, then `addition sync rotate` at a terminal to work through this list"}, nil
-}
-
-// exposedSteps names the records the exposure rule listed, current, deleted or replaced, with their steps.
-func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, exposed []syncengine.Exposure) ([]ExposureStep, error) {
-	removed := map[string]bool{}
-	records := map[string]bool{}
-	for _, x := range exposed {
-		records[x.Record] = true
-		for _, d := range x.Removed {
-			removed[d] = true
-		}
-	}
-	all, err := exposureList(ctx, c, st, removed)
-	if err != nil {
-		return nil, err
-	}
-	out := []ExposureStep{}
-	named := map[string]bool{}
-	for _, step := range all {
-		if slices.ContainsFunc(step.records, func(r string) bool { return records[r] }) {
-			out = append(out, step)
-			for _, r := range step.records {
-				named[r] = true
-			}
-		}
-	}
-	for _, x := range exposed {
-		if !named[x.Record] && x.Provider != "" {
-			out = append(out, stepFromExposure(c, x)) // the op never entered this device's history: its own body says what to rotate
-			named[x.Record] = true
-		}
-	}
-	return out, nil
 }
 
 // SyncPrimary hands the primary role to another device, or, with take, takes it with the recovery key.
@@ -899,9 +869,8 @@ func (s *Service) SyncNow(ctx context.Context) (*syncengine.Report, error) {
 	if err != nil {
 		return nil, syncError(err)
 	}
-	s.settleMovedHomes(ctx, ss.catalog, ss.store)
 	if status, err := ss.engine.Status(ctx); err == nil {
-		_, _ = refreshRotationPlan(ctx, ss.catalog, ss.store, status)
+		_, _ = refreshRotationPlan(ctx, ss.engine, ss.catalog, ss.store, status)
 	}
 	return &r, nil
 }
@@ -942,7 +911,7 @@ func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
 	if out.ExposedSteps, err = exposedSteps(ctx, ss.catalog, ss.store, st.Exposed); err != nil {
 		return nil, err
 	}
-	plan, err := refreshRotationPlan(ctx, ss.catalog, ss.store, st)
+	plan, err := refreshRotationPlan(ctx, ss.engine, ss.catalog, ss.store, st)
 	if err != nil { // a busy vault only delays taking a new list; show what is already planned
 		if plan, err = loadRotationPlan(ctx, ss.store); err != nil {
 			return nil, vaultError(err)

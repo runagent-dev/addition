@@ -7,6 +7,8 @@ oauth2:
   token_url: "https://oauth2.googleapis.com/token"
   revoke_url: "https://oauth2.googleapis.com/revoke"
   revoke_scope: "grant"
+  # "The token can be an access token or a refresh token": https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke
+  revoke_token_kinds: ["refresh", "access"]
   refresh_supported: true
   refresh_token_rotates: false   # Google returns the same refresh token on refresh
   pkce_supported: true

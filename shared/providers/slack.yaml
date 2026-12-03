@@ -6,6 +6,8 @@ oauth2:
   authorize_url: "https://slack.com/oauth/v2/authorize"
   token_url: "https://slack.com/api/oauth.v2.access"
   revoke_url: "https://slack.com/api/auth.revoke"
+  # "This method revokes an access token": https://docs.slack.dev/reference/methods/auth.revoke
+  revoke_token_kinds: ["access"]
   refresh_supported: true
   # Token rotation is opt-in per Slack app and "may not be turned off once it's turned on"; with it, every refresh
   # returns a new refresh token and the redeemed one stops working. Without it the access token never expires and

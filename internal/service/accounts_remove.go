@@ -231,9 +231,10 @@ func (a *accountSession) revoke(ctx context.Context, s *Service, acct vault.Acco
 		out.Error = "the provider no longer supports OAuth"
 		return out
 	}
-	token := cred.RefreshToken
+	token := provider.OAuth2.RevocableToken(cred.AccessToken, cred.RefreshToken)
 	if token == "" {
-		token = cred.AccessToken
+		out.Error = "the provider's revoke endpoint does not take any token this account holds; revoke it on the provider's page"
+		return out
 	}
 	if err := oauth.Revoke(ctx, s.d.HTTPClient, provider, token); err != nil {
 		out.Error = err.Error()

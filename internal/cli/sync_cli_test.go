@@ -71,6 +71,12 @@ func state(t *testing.T, r result) string {
 // pairOther runs invite, join and approve between the primary and the other machine, as two people would.
 func (s *syncHarness) pairOther() {
 	s.t.Helper()
+	s.pairAt(s.other)
+}
+
+// pairAt pairs the machine whose data dir is home with the primary.
+func (s *syncHarness) pairAt(home string) {
+	s.t.Helper()
 	s.tty.Reset()
 	s.atTerminal()
 	s.mustRun("sync", "invite")
@@ -81,7 +87,7 @@ func (s *syncHarness) pairOther() {
 	s.secrets = append(s.secrets, code)
 
 	s.atTerminal(code)
-	if r := s.runAt(s.other, "sync", "join", "--mailbox", s.folder, "--key-file"); r.code != ExitOK || state(s.t, r) != "waiting-for-approval" {
+	if r := s.runAt(home, "sync", "join", "--mailbox", s.folder, "--key-file"); r.code != ExitOK || state(s.t, r) != "waiting-for-approval" {
 		s.t.Fatalf("join: exit %d %s %s", r.code, r.stdout, r.stderr)
 	}
 	s.tty.Reset()
@@ -92,7 +98,7 @@ func (s *syncHarness) pairOther() {
 	primaryWords := s.words()
 	s.tty.Reset()
 	s.atTerminal("yes")
-	if r := s.runAt(s.other, "sync", "join", "--mailbox", s.folder); r.code != ExitOK || state(s.t, r) != "waiting-for-confirm" {
+	if r := s.runAt(home, "sync", "join", "--mailbox", s.folder); r.code != ExitOK || state(s.t, r) != "waiting-for-confirm" {
 		s.t.Fatalf("join after enroll: exit %d %s %s", r.code, r.stdout, r.stderr)
 	}
 	if got := s.words(); got != primaryWords {
@@ -103,7 +109,7 @@ func (s *syncHarness) pairOther() {
 	if r := s.mustRun("sync", "approve"); state(s.t, r) != "approved" {
 		s.t.Fatalf("approve: %s", r.stdout)
 	}
-	if r := s.runAt(s.other, "sync"); r.code != ExitOK {
+	if r := s.runAt(home, "sync"); r.code != ExitOK {
 		s.t.Fatalf("sync on the new machine: %s %s", r.stdout, r.stderr)
 	}
 }
