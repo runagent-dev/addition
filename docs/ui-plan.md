@@ -221,6 +221,32 @@ from several machines is `docs/sync-plan.md` (export/import, encrypted sync, a b
 | Guide | the embedded recipes |
 | Settings | retention, allowed hosts, idle timeout |
 
+### 8.1 Tools, Try it and Guide
+
+All routes need the session like the rest of the API, and every answer passes the credential scrubber.
+
+- `GET /api/v1/operations?q=&app=&effect=`: `addition search` (at most 25 results; with no `q`, the apps).
+  `GET /api/v1/operations/<op>`: `addition describe`; an unknown id is a `404`. Curated toolkit tools are not listed:
+  search holds the imported operations only.
+- `POST /api/v1/operations/<op>/preview` and `/call` take `{"account","params":{name:[values]},"body"}` (`/call` also
+  `confirm`) and never a method, path or header. The server builds the request: a param named in `{}` is consumed by
+  the path with everything but unreserved characters percent-encoded; one whose pattern spans segments
+  (`^spaces/[^/]+$`) keeps its slashes and must match; empty, `.` and `..` segments are refused. Other params go to
+  the query, a list repeating its name. `account` is required, as an alias of the operation's app.
+- `preview` answers the method, URL and body that would be sent, and sends and logs nothing. The page shows it before
+  any operation whose effect is not `read`; `/call` refuses such an operation without `confirm: true`
+  (`confirmation-required`).
+- `/call` goes through the same `service.Call` as `addition call`. A response answers
+  `{"request","status","headers","body","error","notices"}`; a call that got none answers the error envelope. Text
+  bodies are capped at 256 KiB, binary ones give their size only, nothing is written to a file and no file is
+  uploaded. The request is limited to 64 KiB like every API request.
+- The call log records the claimed agent `addition-ui`, and as observed the server's own process (`addition ui` and
+  its pid), with no working directory.
+- A call does not stop when the browser disconnects: what was sent cannot be taken back, so its outcome is logged.
+  It ends after 2 minutes or when the server stops, which waits for a started token refresh to commit.
+- `GET /api/v1/guide`: `{"index","topics"}`; `GET /api/v1/guide/<topic>`: `{"id","body"}`, both Markdown. The page
+  renders the subset the guide uses as React elements; only `https` links are clickable and no image is loaded.
+
 ## 9. Packaging
 
 - **npm shim (M7c).** `@addition/cli` is a zero-dependency Node script: it picks the archive for the platform from

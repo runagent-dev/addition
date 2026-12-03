@@ -165,6 +165,10 @@ func TestSearchesAndDescribesTheImportedOperations(t *testing.T) {
 	if len(found.Results) == 0 || slices.ContainsFunc(found.Results, func(r service.SearchResult) bool { return r.App != "gmail" || r.Effect != "read" }) {
 		t.Errorf("filtered results = %+v", found.Results)
 	}
+	resp := f.b.get("/api/v1/operations/" + sendMessage)
+	if body := readBody(t, resp); !strings.Contains(body, `"Schema":"Message"`) || !strings.Contains(body, `"Name":"raw"`) {
+		t.Errorf("the page reads these keys of a body: %s", body)
+	}
 	var described service.DescribeOutput
 	getInto(t, f.b, "/api/v1/operations/"+getMessage, &described)
 	if described.Method != "GET" || described.App != "gmail" || len(described.Params) == 0 {
@@ -223,8 +227,8 @@ func TestAPreviewShowsWhatWouldBeSentAndSendsNothing(t *testing.T) {
 
 func TestACallGoesThroughTheProxyAndIsLoggedAsTheUI(t *testing.T) {
 	f := newToolsFixture(t)
-	answer := f.call(getMessage, `{"account":"work","params":{"id":["a b"],"metadataHeaders":["Subject","From"]}}`)
-	want := sentRequest{method: "GET", host: "gmail.googleapis.com", path: "/gmail/v1/users/me/messages/a%20b",
+	answer := f.call(getMessage, `{"account":"work","params":{"id":["a@b"],"metadataHeaders":["Subject","From"]}}`)
+	want := sentRequest{method: "GET", host: "gmail.googleapis.com", path: "/gmail/v1/users/me/messages/a%40b",
 		query: "metadataHeaders=Subject&metadataHeaders=From", auth: "Bearer " + testAccessToken}
 	if sent := f.requests(); len(sent) != 1 || sent[0] != want {
 		t.Fatalf("sent %+v, want %+v", sent, want)
@@ -298,7 +302,7 @@ func TestNoCredentialAProviderEchoesReachesThePage(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Echo", r.Header.Get("Authorization")+" "+testRefreshToken)
 		w.Header().Set("Set-Cookie", "session=abc")
-		w.Header()["x-"+testRefreshToken] = []string{"1"}
+		w.Header().Set("X-"+testClientSecret, "1")
 		_, _ = io.WriteString(w, `{"refresh":"`+testRefreshToken+`","secret":"`+testClientSecret+`"}`)
 	})
 	answer := f.call(listMessages, asWork)
@@ -306,7 +310,7 @@ func TestNoCredentialAProviderEchoesReachesThePage(t *testing.T) {
 		t.Errorf("answer = %+v %+v", answer, answer.Body)
 	}
 	for name := range answer.Headers {
-		if strings.Contains(strings.ToLower(name), strings.ToLower(testRefreshToken)) {
+		if strings.Contains(strings.ToLower(name), strings.ToLower(testClientSecret)) {
 			t.Errorf("a header name holds a token: %s", name)
 		}
 	}
@@ -318,6 +322,56 @@ func TestNoCredentialAProviderEchoesReachesThePage(t *testing.T) {
 	answer = f.call(listMessages, asWork)
 	if answer.Error == nil || answer.Error.Code != "credential-echo" || answer.Body != nil {
 		t.Errorf("an echoed access token: %+v %+v", answer, answer.Body)
+	}
+}
+
+// expire leaves the account's access token expired, so the next call refreshes first.
+func (f *toolsFixture) expire() {
+	f.t.Helper()
+	st := f.store()
+	defer st.Close()
+	acct, err := st.GetAccount(context.Background(), "gmail", "work")
+	if err == nil {
+		err = st.PutCredential(context.Background(), acct.ID, vault.Credential{AccessToken: testAccessToken, RefreshToken: testRefreshToken,
+			TokenType: "Bearer", ExpiresAt: f.clock.Now().Add(-time.Minute)})
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+const rotated = `{"access_token":"ya29.refreshed","refresh_token":"1//rotated","expires_in":3600,"token_type":"Bearer"}`
+
+func TestATokenRotatedAwayDuringTheCallIsStillRedacted(t *testing.T) {
+	f := newToolsFixture(t)
+	f.expire()
+	f.answers(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Host == "oauth2.googleapis.com" {
+			_, _ = io.WriteString(w, rotated)
+			return
+		}
+		w.Header().Set("X-Old", testRefreshToken)
+		_, _ = io.WriteString(w, `{"old":"`+testRefreshToken+`","new":"1//rotated"}`)
+	})
+	answer := f.call(listMessages, asWork)
+	if answer.Body == nil || strings.Contains(answer.Body.Text, "1//rotated") || answer.Headers["X-Old"][0] != "[redacted]" {
+		t.Errorf("answer = %+v %+v", answer, answer.Body)
+	}
+}
+
+func TestARefusedRefreshDoesNotRepeatWhatTheProviderEchoed(t *testing.T) {
+	f := newToolsFixture(t)
+	f.expire()
+	f.answers(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_request","error_description":"bad `+testRefreshToken+` `+testClientSecret+`"}`)
+	})
+	status, body := f.post("/api/v1/operations/"+listMessages+"/call", asWork)
+	var env envelope
+	if status == http.StatusOK || json.Unmarshal([]byte(body), &env) != nil || env.Error.Code != "refresh-rejected" {
+		t.Errorf("answer = %d %s", status, body)
 	}
 }
 
@@ -424,6 +478,15 @@ func TestACallRenewsTheIdleSession(t *testing.T) {
 	}
 }
 
+// gate is a fake provider's hold on a request: it closes reached, then waits on release. unblock closes release,
+// and a test that ends early does so too, so closing the provider cannot hang.
+func gate(t *testing.T) (reached, release chan struct{}, unblock func()) {
+	reached, release = make(chan struct{}), make(chan struct{})
+	unblock = sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	return reached, release, unblock
+}
+
 // abandon posts a call and hangs up once reached says the provider has it.
 func (f *toolsFixture) abandon(op string, reached <-chan struct{}) {
 	f.t.Helper()
@@ -472,7 +535,7 @@ func (f *toolsFixture) finishedCall() service.CallDetail {
 
 func TestAHungUpBrowserDoesNotAbandonACallInFlight(t *testing.T) {
 	f := newToolsFixture(t)
-	reached, release := make(chan struct{}), make(chan struct{})
+	reached, release, unblock := gate(t)
 	f.answers(func(w http.ResponseWriter, _ *http.Request) {
 		close(reached)
 		<-release
@@ -480,7 +543,7 @@ func TestAHungUpBrowserDoesNotAbandonACallInFlight(t *testing.T) {
 		_, _ = io.WriteString(w, `{}`)
 	})
 	f.abandon(listMessages, reached)
-	close(release)
+	unblock()
 	if call := f.finishedCall(); call.Outcome != service.OutcomeFinished {
 		t.Errorf("outcome = %s", call.Outcome)
 	}
@@ -498,7 +561,7 @@ func TestAHungUpBrowserDoesNotLoseAStartedRefresh(t *testing.T) {
 		TokenType: "Bearer", ExpiresAt: f.clock.Now().Add(-time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	reached, release := make(chan struct{}), make(chan struct{})
+	reached, release, unblock := gate(t)
 	f.answers(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Host != "oauth2.googleapis.com" {
@@ -510,7 +573,7 @@ func TestAHungUpBrowserDoesNotLoseAStartedRefresh(t *testing.T) {
 		_, _ = io.WriteString(w, `{"access_token":"ya29.refreshed","refresh_token":"1//rotated","expires_in":3600,"token_type":"Bearer"}`)
 	})
 	f.abandon(listMessages, reached)
-	close(release)
+	unblock()
 	f.finishedCall()
 	cred, err := st.GetCredential(context.Background(), acct.ID)
 	if err != nil || cred.RefreshToken != "1//rotated" {

@@ -11,6 +11,8 @@ export default defineConfig({
   },
   server: {
     proxy: { "/api": "http://127.0.0.1:8787", "/login": "http://127.0.0.1:8787" },
+    // A test renders every page of the embedded guide.
+    fs: { allow: [".", "../shared/guide"] },
   },
   test: {
     environment: "jsdom",

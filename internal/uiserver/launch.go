@@ -31,6 +31,8 @@ const (
 	// streamsGrace is how much longer than shutdownGrace stopping waits for event streams to end before
 	// releasing the lock regardless.
 	streamsGrace = 10 * time.Second
+	// callsGrace is how long stopping waits for calls to end: a started token refresh must finish and commit.
+	callsGrace = 45 * time.Second
 )
 
 // shutdownGrace is how long stopping waits for requests before closing their connections; a variable for tests.
@@ -323,7 +325,7 @@ func (i *Instance) NewLogin() (Login, error) {
 	return login, nil
 }
 
-// Serve answers requests until ctx ends, then stops the server, waits for every event stream to end and
+// Serve answers requests until ctx ends, then stops the server, waits for every event stream and call to end and
 // releases the lock. For a server another process runs it returns nil at once.
 func (i *Instance) Serve(ctx context.Context) error {
 	if !i.owned {
@@ -348,25 +350,32 @@ func (i *Instance) Serve(ctx context.Context) error {
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
 	defer cancel()
 	endRequests()
+	i.server.stopCalls()
 	if srv.Shutdown(shutdown) != nil {
 		_ = srv.Close()
 	}
-	streamsEnded := make(chan struct{})
-	go func() {
-		i.server.streamsDone.Wait()
-		close(streamsEnded)
-	}()
-	grace := time.NewTimer(streamsGrace)
-	defer grace.Stop()
-	select {
-	case <-streamsEnded:
-	case <-grace.C:
-	}
+	waitFor(&i.server.streamsDone, streamsGrace)
+	waitFor(&i.server.calls, callsGrace)
 	i.server.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+// waitFor waits for group, but no longer than limit.
+func waitFor(group *sync.WaitGroup, limit time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		group.Wait()
+		close(done)
+	}()
+	grace := time.NewTimer(limit)
+	defer grace.Stop()
+	select {
+	case <-done:
+	case <-grace.C:
+	}
 }
 
 // Close stops listening and releases the lock without serving; Serve calls it when it ends.

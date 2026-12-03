@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/shared"
 )
@@ -60,16 +61,16 @@ func TestAnOperationRequestRefusesWhatTheSchemaDoesNotAllow(t *testing.T) {
 		params               params
 	}{
 		{name: "unknown operation", op: "gmail.users.nothing", code: "unknown-operation"},
-		{name: "missing path param", op: "gmail.users.messages.get", code: "bad-params"},
-		{name: "empty path param", op: "gmail.users.messages.get", params: params{"id": {""}}, code: "bad-params"},
-		{name: "dot path param", op: "gmail.users.messages.get", params: params{"id": {".."}}, code: "bad-params"},
-		{name: "dot segment in a name", op: "chat.spaces.get", params: params{"name": {"spaces/.."}}, code: "bad-params"},
-		{name: "a name of another shape", op: "chat.spaces.get", params: params{"name": {"spaces/a/members/" + secret}}, code: "bad-params"},
-		{name: "unknown param", op: "gmail.users.messages.list", params: params{secret: {"x"}}, code: "bad-params"},
-		{name: "outside the enum", op: "gmail.users.messages.get", params: params{"id": {"m1"}, "format": {secret}}, code: "bad-params"},
-		{name: "not an integer", op: "gmail.users.messages.list", params: params{"maxResults": {secret}}, code: "bad-params"},
-		{name: "not a boolean", op: "gmail.users.messages.list", params: params{"includeSpamTrash": {secret}}, code: "bad-params"},
-		{name: "two values for one", op: "gmail.users.messages.list", params: params{"q": {"a", "b"}}, code: "bad-params"},
+		{name: "missing path param", op: "gmail.users.messages.get", code: "usage"},
+		{name: "empty path param", op: "gmail.users.messages.get", params: params{"id": {""}}, code: "usage"},
+		{name: "dot path param", op: "gmail.users.messages.get", params: params{"id": {".."}}, code: "usage"},
+		{name: "dot segment in a name", op: "chat.spaces.get", params: params{"name": {"spaces/.."}}, code: "usage"},
+		{name: "a name of another shape", op: "chat.spaces.get", params: params{"name": {"spaces/a/members/" + secret}}, code: "usage"},
+		{name: "unknown param", op: "gmail.users.messages.list", params: params{secret: {"x"}}, code: "usage"},
+		{name: "outside the enum", op: "gmail.users.messages.get", params: params{"id": {"m1"}, "format": {secret}}, code: "usage"},
+		{name: "not an integer", op: "gmail.users.messages.list", params: params{"maxResults": {secret}}, code: "usage"},
+		{name: "not a boolean", op: "gmail.users.messages.list", params: params{"includeSpamTrash": {secret}}, code: "usage"},
+		{name: "two values for one", op: "gmail.users.messages.list", params: params{"q": {"a", "b"}}, code: "usage"},
 		{name: "a body the operation does not take", op: "gmail.users.messages.list", body: `{}`, code: "bad-data"},
 		{name: "a body that is not JSON", op: "gmail.users.messages.send", body: `{` + secret, code: "bad-data"},
 	}
@@ -98,5 +99,48 @@ func TestATargetURLIsCheckedLikeACall(t *testing.T) {
 		if _, err := s.TargetURL("gmail", path, nil); !errors.As(err, &typed) || typed.Exit != service.ExitUsage {
 			t.Errorf("%s: err = %v, want a refusal", path, err)
 		}
+	}
+}
+
+func TestEveryImportedOperationBuildsAnAllowedTarget(t *testing.T) {
+	s := service.New(service.Deps{CatalogFS: shared.FS})
+	catalogue, err := catalog.Load(shared.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := strings.NewReplacer("^", "", "$", "", "[^/]+", "x1", ".*", "x1/y2")
+	built := 0
+	for _, id := range catalogue.OperationProviders() {
+		set, _, err := catalogue.Operations(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range set.Operations {
+			in := service.OperationInput{Params: params{}}
+			for _, p := range op.Params {
+				switch {
+				case p.Pattern != "" && p.In == "path":
+					in.Params[p.Name] = []string{sample.Replace(p.Pattern)}
+				case !p.Required || p.Default != "":
+				case len(p.Enum) > 0:
+					in.Params[p.Name] = p.Enum[:1]
+				case p.Type == "boolean":
+					in.Params[p.Name] = []string{"true"}
+				default:
+					in.Params[p.Name] = []string{"1"}
+				}
+			}
+			request, err := s.OperationRequest(op.ID, in)
+			if err == nil {
+				_, err = s.TargetURL(request.App, request.Path, request.Query)
+			}
+			if err != nil {
+				t.Errorf("%s: %v", op.ID, err)
+			}
+			built++
+		}
+	}
+	if built < 200 {
+		t.Errorf("built only %d operations", built)
 	}
 }

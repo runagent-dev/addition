@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,6 +134,8 @@ func TestStoppingTheServerWaitsForAStartedRefreshToCommit(t *testing.T) {
 		<-release
 		_, _ = io.WriteString(w, `{"access_token":"access-two","refresh_token":"refresh-two","expires_in":3600,"token_type":"Bearer"}`)
 	})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	go func() { _, _, _ = c.listMessages() }()
 	select {
 	case <-reached:
@@ -148,7 +151,7 @@ func TestStoppingTheServerWaitsForAStartedRefreshToCommit(t *testing.T) {
 		t.Fatal("the server stopped while a refresh was in flight")
 	case <-time.After(500 * time.Millisecond):
 	}
-	close(release)
+	unblock()
 	select {
 	case <-c.served:
 	case <-time.After(10 * time.Second):

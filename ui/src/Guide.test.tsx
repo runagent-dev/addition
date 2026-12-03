@@ -68,7 +68,8 @@ test("lists the topics and reads one", async () => {
   await settle();
   expect(all("h3")).toContain("Addition: overview");
   const topic = container.querySelector<HTMLButtonElement>('[data-topic="gmail"]');
-  expect(topic?.textContent).toContain("Gmail recipes");
+  expect(topic?.textContent).toBe("gmail");
+  expect(topic?.title).toBe("Gmail recipes");
   await act(async () => topic?.click());
   await settle();
   expect(all(".guide-text h3")).toEqual(["Gmail"]);

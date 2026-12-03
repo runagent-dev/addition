@@ -86,6 +86,12 @@ func (s *Server) routes(path string) (methods map[string]handler, found bool) {
 	if path == "/api/v1/log" || strings.HasPrefix(path, "/api/v1/log/") {
 		return s.logRoutes(path)
 	}
+	if path == "/api/v1/operations" || strings.HasPrefix(path, "/api/v1/operations/") {
+		return s.operationRoutes(path)
+	}
+	if path == "/api/v1/guide" || strings.HasPrefix(path, "/api/v1/guide/") {
+		return s.guideRoutes(path)
+	}
 	return s.accountRoutes(path)
 }
 

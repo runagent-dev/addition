@@ -412,15 +412,7 @@ func isLoggableText(contentType string, data []byte) bool {
 // textOrDigest keeps data as scrubbed text up to MaxLoggedBody beside the body's size and digest, or only
 // those when it is not text or text is not allowed. complete is false when data is less than the whole body.
 func textOrDigest(data []byte, size int64, complete bool, digest string, secrets *secretMatcher, textAllowed bool) *RecordedBody {
-	if len(data) > MaxLoggedBody+redactLookahead {
-		data, complete = data[:MaxLoggedBody+redactLookahead], false
-	}
-	data = []byte(secrets.redact(string(data)))
-	truncated := !complete || len(data) > MaxLoggedBody
-	data = trimPartialRune(data[:min(len(data), MaxLoggedBody)], truncated)
-	if trimmed := secrets.trim(string(data), truncated); len(trimmed) < len(data) {
-		data, truncated = []byte(trimmed), true
-	}
+	data, truncated := scrubCut(data, complete, MaxLoggedBody, secrets)
 	if !utf8.Valid(data) {
 		return &RecordedBody{Bytes: size, SHA256: digest, Binary: true, Truncated: truncated}
 	}
@@ -428,6 +420,20 @@ func textOrDigest(data []byte, size int64, complete bool, digest string, secrets
 		return &RecordedBody{Bytes: size, SHA256: digest, Truncated: truncated}
 	}
 	return &RecordedBody{Text: string(data), Bytes: size, SHA256: digest, Truncated: truncated}
+}
+
+// scrubCut is data with secrets replaced, then cut to limit bytes, and whether any of the body is missing.
+func scrubCut(data []byte, complete bool, limit int, secrets *secretMatcher) ([]byte, bool) {
+	if len(data) > limit+redactLookahead {
+		data, complete = data[:limit+redactLookahead], false
+	}
+	data = []byte(secrets.redact(string(data)))
+	truncated := !complete || len(data) > limit
+	data = trimPartialRune(data[:min(len(data), limit)], truncated)
+	if trimmed := secrets.trim(string(data), truncated); len(trimmed) < len(data) {
+		data, truncated = []byte(trimmed), true
+	}
+	return data, truncated
 }
 
 // trimPartialRune drops a rune the cap cut in half, so a truncated text body stays valid UTF-8.

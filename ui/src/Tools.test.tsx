@@ -57,7 +57,8 @@ const sendOp = {
   effect: "write",
   scopes_any_of: [],
   params: [{ name: "userId", in: "path", type: "string", required: true, default: "me" }],
-  body: { schema: "Message", fields: [{ name: "raw", type: "string" }] },
+  // The keys `addition describe` prints for a body.
+  body: { Schema: "Message", Fields: [{ Name: "raw", Type: "string" }] },
   call: "addition call gmail -a <alias> POST /gmail/v1/users/me/messages/send",
 };
 
@@ -229,6 +230,8 @@ test("a read is sent at once, as a person's action, and its response shown", asy
 
 test("a write shows what will be sent and waits for confirmation", async () => {
   await openOperation(sendOp.op);
+  expect(container.textContent).toContain("Body (JSON, Message)");
+  expect(container.textContent).toContain("Fields: raw (string)");
   await type(field("Body"), '{"raw":"aGk"}');
   await click(button("Review"));
   expect(posts().map((r) => r.path)).toEqual([`/api/v1/operations/${sendOp.op}/preview`]);
@@ -307,6 +310,28 @@ test("a call that got no response says why", async () => {
   await type(field("id"), "m1");
   await click(button("Send"));
   expect(container.textContent).toContain("gmail:work must be reconnected");
+});
+
+test("a lost connection warns that the call may still have been sent", async () => {
+  await openOperation(listOp.op);
+  await type(field("id"), "m1");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => Promise.reject(new TypeError("Failed to fetch"))),
+  );
+  await click(button("Send"));
+  expect(container.textContent).toContain("Failed to fetch");
+  expect(container.textContent).toContain("check Activity before sending again");
+});
+
+test("a preview in progress does not claim to be sending", async () => {
+  await openOperation(sendOp.op);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>(() => {})),
+  );
+  await click(button("Review"));
+  expect(button("Checking…").disabled).toBe(true);
 });
 
 test("an app with no account says so instead of offering to send", async () => {

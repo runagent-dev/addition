@@ -37,6 +37,8 @@ type CallOptions struct {
 	Force   bool
 	Status  func(status int)
 	Notices io.Writer
+	// Reply, when set, keeps the response for showing; nothing is then written to Call's writer.
+	Reply *Reply
 }
 
 // BodySource yields the request body, at most limit bytes; the service never reads stdin or local files itself.
@@ -214,9 +216,17 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	s.recordCall(ctx, f.Notices, a.store, acct, req.method, resp.Status)
 	body := captureBody(resp, req.out != nil && resp.Status >= 200 && resp.Status <= 299)
 	resp.Body = body
-	saved, err := deliver(ctx, w, req.method, resp, req.out)
+	var saved *SavedFile
+	if f.Reply != nil {
+		err = f.Reply.receive(ctx, req.method, resp)
+	} else {
+		saved, err = deliver(ctx, w, req.method, resp, req.out)
+	}
 	failure := sealCallError(ctx, err)
 	calls.finish(ctx, resp, body, failure)
+	if f.Reply != nil {
+		calls.show(ctx, f.Reply, resp, body, failure)
+	}
 	if failure != nil {
 		return saved, failure
 	}
