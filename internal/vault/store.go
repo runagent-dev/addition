@@ -318,11 +318,45 @@ func (o ops) GetAccount(ctx context.Context, provider, alias string) (Account, e
 	return a, err
 }
 
+// ErrAccountReplaced is an alias that now names another record than the one asked for.
+var ErrAccountReplaced = errors.New("the alias names another account now")
+
+// AccountOfRecord is provider:alias only while it is still that record; no other account's row is read.
+// An empty record takes whichever the alias names.
+func (o ops) AccountOfRecord(ctx context.Context, provider, alias, record string) (Account, error) {
+	var current string
+	err := o.q.QueryRowContext(ctx, `SELECT record_id FROM accounts WHERE provider = ? AND alias = ?`, provider, alias).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, fmt.Errorf("account %s/%s: %w", provider, alias, ErrNotFound)
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	if record != "" && current != record {
+		return Account{}, ErrAccountReplaced
+	}
+	return o.GetAccount(ctx, provider, alias)
+}
+
 // ListAccounts returns accounts ordered by provider then alias; an empty provider lists all.
 func (o ops) ListAccounts(ctx context.Context, provider string) ([]Account, error) {
-	rows, err := o.q.QueryContext(ctx,
-		`SELECT `+accountColumns+` FROM accounts WHERE ? = '' OR provider = ? ORDER BY provider, alias`,
-		provider, provider)
+	return o.accounts(ctx, `? = '' OR provider = ?`, provider, provider)
+}
+
+// AccountsByRecord returns the accounts with those record ids, ordered the same; no other account is read.
+func (o ops) AccountsByRecord(ctx context.Context, records []string) ([]Account, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(records))
+	for i, record := range records {
+		args[i] = record
+	}
+	return o.accounts(ctx, `record_id IN (?`+strings.Repeat(`, ?`, len(records)-1)+`)`, args...)
+}
+
+func (o ops) accounts(ctx context.Context, where string, args ...any) ([]Account, error) {
+	rows, err := o.q.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE `+where+` ORDER BY provider, alias`, args...)
 	if err != nil {
 		return nil, err
 	}

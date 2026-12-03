@@ -3,11 +3,15 @@ package cli
 import (
 	"github.com/spf13/cobra"
 
+	"github.com/runagent-dev/addition/internal/brokerchan"
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newAccountsCmd(s *service.Service) *cobra.Command {
+func newAccountsCmd(s *service.Service, target *remoteTarget) *cobra.Command {
 	list := func(cmd *cobra.Command, _ []string) error {
+		if target.broker != nil {
+			return target.run(cmd, brokerchan.OpAccountsList, nil)
+		}
 		rows, err := s.ListAccounts(cmd.Context())
 		if err != nil {
 			return err
@@ -28,6 +32,9 @@ func newAccountsCmd(s *service.Service) *cobra.Command {
 		&cobra.Command{
 			Use: "show <app>:<alias>", Short: "Show one account as JSON", Args: cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
+				if target.broker != nil {
+					return target.run(cmd, brokerchan.OpAccountsShow, brokerchan.RefArgs{Ref: args[0]})
+				}
 				row, err := s.ShowAccount(cmd.Context(), args[0])
 				if err != nil {
 					return err
@@ -46,7 +53,7 @@ func newAccountsCmd(s *service.Service) *cobra.Command {
 			},
 		},
 		newAccountsRemoveCmd(s),
-		newAccountsCheckCmd(s),
+		newAccountsCheckCmd(s, target),
 	)
 	return cmd
 }
@@ -80,7 +87,7 @@ func newAccountsRemoveCmd(s *service.Service) *cobra.Command {
 }
 
 // newAuthCmd is the deprecated `addition auth check`, hidden from help and running `addition accounts check`.
-func newAuthCmd(s *service.Service) *cobra.Command {
+func newAuthCmd(s *service.Service, target *remoteTarget) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:    "auth",
 		Short:  "Deprecated: use `addition accounts check`",
@@ -88,11 +95,11 @@ func newAuthCmd(s *service.Service) *cobra.Command {
 		Args:   cobra.NoArgs,
 		RunE:   func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newAccountsCheckCmd(s))
+	cmd.AddCommand(newAccountsCheckCmd(s, target))
 	return cmd
 }
 
-func newAccountsCheckCmd(s *service.Service) *cobra.Command {
+func newAccountsCheckCmd(s *service.Service, target *remoteTarget) *cobra.Command {
 	var live bool
 	check := &cobra.Command{
 		Use:   "check [<app>:<alias>] [--live]",
@@ -105,6 +112,9 @@ func newAccountsCheckCmd(s *service.Service) *cobra.Command {
 			"ok, needs-reauth, token-rejected or network. A refresh is recorded like any other.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if target.broker != nil {
+				return target.run(cmd, brokerchan.OpAccountsCheck, brokerchan.CheckArgs{Refs: args, Live: live})
+			}
 			rows, err := s.CheckAccounts(cmd.Context(), service.CheckOptions{Refs: args, Live: live})
 			if err != nil {
 				return err

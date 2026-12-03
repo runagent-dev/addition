@@ -32,6 +32,10 @@ type deps struct {
 	// stdin replaces the process's standard input when set; sleep replaces waiting between retries.
 	stdin io.Reader
 	sleep func(ctx context.Context, d time.Duration) error
+	// until replaces waiting for a time, such as an invite's expiry.
+	until func(ctx context.Context, t time.Time) error
+	// ipv6Loopback replaces the probe for [::1], where `serve` puts its web UI.
+	ipv6Loopback func(ctx context.Context) bool
 	// prompter reads a secret from a person at a terminal; nil means there is none, and nothing is ever asked.
 	prompter secretPrompter
 	// tty receives what only the person at the terminal may see, such as a generated passphrase; nil opens the terminal.
@@ -56,6 +60,10 @@ type deps struct {
 	syncTimeout, syncCommandTimeout time.Duration
 	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
 	resolveMailbox                  func(ctx context.Context, location string) (string, error)
+	// brokerHTTPClient is for tests: it stands between a thin client and its broker.
+	brokerHTTPClient *http.Client
+	// brokerReady is for tests: it gets the address `serve` listens on once it does.
+	brokerReady func(url string)
 	// watchJitter replaces the random spread of `sync watch`'s waits.
 	watchJitter func(time.Duration) time.Duration
 	// beforeWatchStatus runs in `sync watch` between reading the config and the membership.
@@ -94,7 +102,7 @@ func (d deps) service() *service.Service { return service.New(d.serviceDeps()) }
 func (d deps) serviceDeps() service.Deps {
 	return service.Deps{
 		CatalogFS: d.catalogFS, GuideFS: d.guideFS, Env: d.env, HTTPClient: d.httpClient,
-		OpenBrowser: d.openBrowser, OpenPage: d.openPage, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
+		OpenBrowser: d.openBrowser, OpenPage: d.openPage, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Until: d.until, Prompter: d.prompter,
 		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
 		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
 		AfterRemoveSelection: d.afterRemoveSelection,
@@ -104,7 +112,7 @@ func (d deps) serviceDeps() service.Deps {
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
 		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,
-		WatchJitter: d.watchJitter, BeforeWatchStatus: d.beforeWatchStatus,
+		WatchJitter: d.watchJitter, BeforeWatchStatus: d.beforeWatchStatus, BrokerHTTPClient: d.brokerHTTPClient,
 	}
 }
 

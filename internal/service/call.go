@@ -41,6 +41,11 @@ type CallOptions struct {
 	Reply *Reply
 	// Connection, when set, is the connection a person confirmed; the call is refused if the account names another.
 	Connection string
+	// Grant, when set, makes the call for a broker client; Forward then holds its response for sealing.
+	Grant   *Grant
+	Forward *Forward
+	// Caller, when set, is who the call log records instead of whoever Deps.Caller sees.
+	Caller *Caller
 }
 
 // BodySource yields the request body, at most limit bytes; the service never reads stdin or local files itself.
@@ -51,12 +56,26 @@ type callRequest struct {
 	method string
 	header http.Header
 	body   []byte
-	out    *outputFile
+	out    bodySink
+	caller *Caller
+	grant  *Grant
+}
+
+// bodySink takes a 2xx body instead of the writer: the -o file, or a broker's hold for its client's.
+type bodySink interface {
+	save(ctx context.Context, resp *proxy.Response, guard *proxy.EchoGuard) (*SavedFile, error)
+	discard()
+}
+
+func (r callRequest) discard() {
+	if r.out != nil {
+		r.out.discard()
+	}
 }
 
 // prepareCall checks the request before the vault is opened. On failure it returns what it had read, for the call log.
 func (s *Service) prepareCall(ctx context.Context, f CallOptions) (callRequest, error) {
-	var req callRequest
+	req := callRequest{caller: f.Caller, grant: f.Grant}
 	method, err := proxy.ParseMethod(f.Method)
 	if err != nil {
 		return req, callRequestError(err)
@@ -83,9 +102,14 @@ func (s *Service) prepareCall(ctx context.Context, f CallOptions) (callRequest, 
 		if !s.d.LocalFiles {
 			return req, &Error{Code: "bad-output", Exit: ExitUsage, Message: "this caller cannot write responses to local files"}
 		}
-		if req.out, err = openOutputFile(f.Output, f.Force, s.d.LinkInDirectory); err != nil {
+		out, err := openOutputFile(f.Output, f.Force, s.d.LinkInDirectory)
+		if err != nil {
 			return req, err
 		}
+		req.out = out
+	}
+	if f.Forward != nil && f.Forward.Save {
+		req.out = f.Forward
 	}
 	return req, nil
 }
@@ -103,10 +127,10 @@ func (s *Service) refuseUnsent(ctx context.Context, f CallOptions, req callReque
 	}
 	defer a.store.Close()
 	var acct vault.Account
-	provider, appErr := a.app(ctx, f.App, f.Account)
+	provider, appErr := a.appFor(ctx, f)
 	if appErr != nil {
 		provider = nil
-	} else if found, accountErr := a.callAccount(ctx, provider, f.Account); accountErr == nil {
+	} else if found, accountErr := a.accountFor(ctx, provider, f); accountErr == nil {
 		acct = found
 	}
 	s.newCallLog(ctx, a, provider, acct, req, f.Notices).refuse(ctx, a.catalog, nil, f.Path, failure)
@@ -147,7 +171,10 @@ func (s *Service) connectedAppsHint(ctx context.Context) string {
 // Output set the body goes to that file instead, and the result describes it.
 func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedFile, error) {
 	req, err := s.prepareCall(ctx, f)
-	defer req.out.discard()
+	defer req.discard()
+	if f.Forward != nil {
+		w = &f.Forward.stdout
+	}
 	if err != nil {
 		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
@@ -157,12 +184,12 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		return nil, err
 	}
 	defer a.store.Close()
-	provider, err := a.app(ctx, f.App, f.Account)
+	provider, err := a.appFor(ctx, f)
 	if err != nil {
 		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
 	}
-	acct, err := a.callAccount(ctx, provider, f.Account)
+	acct, err := a.accountFor(ctx, provider, f)
 	if err != nil {
 		s.refuseUnsent(ctx, f, req, err)
 		return nil, err
@@ -177,6 +204,9 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	switch {
 	case err != nil:
 		refusal = requestFailure(err)
+	case f.Grant != nil && reachesOAuthEndpoint(provider, target):
+		refusal = &Error{Code: "path-not-allowed", Exit: ExitUsage,
+			Message: "a broker client may not call the provider's own OAuth endpoints"}
 	case f.Connection != "" && f.Connection != acct.ConnectionID:
 		refusal = connectionChanged(acct)
 	}
@@ -187,6 +217,9 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 
 	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct,
 		Connection: f.Connection, Now: s.now}
+	if f.Grant != nil {
+		tokens.Permit = f.Grant.permitExchange
+	}
 	calls.obtained = tokens.Obtained
 	token, err := tokens.Access(ctx)
 	if err != nil {
@@ -197,11 +230,17 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		return nil, failure
 	}
 	if err := calls.start(ctx, target, token); err != nil {
+		if errors.Is(err, errClientGone) {
+			calls.refuse(ctx, a.catalog, target, f.Path, errClientGone)
+		}
 		return nil, err
 	}
 	engine := &proxy.Engine{
 		Client: s.d.HTTPClient, API: provider.API, AuthMethod: tokens.AuthMethod(), AllowCleartext: s.d.LoopbackProviders,
 		Renewer: tokens, Now: s.now, Sleep: s.d.Sleep,
+	}
+	if f.Grant != nil {
+		f.Grant.watch(s, a.store, engine, tokens)
 	}
 	resp, err := engine.Do(ctx, proxy.Request{Method: req.method, URL: target, Header: req.header, Body: req.body}, token)
 	attempted, sent := errors.AsType[*proxy.Attempted](err)
@@ -238,6 +277,9 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		saved, err = deliver(ctx, w, req.method, resp, req.out)
 	}
 	failure := sealCallError(ctx, err)
+	if f.Grant != nil {
+		failure = calls.withholdSecrets(ctx, f.Forward, failure)
+	}
 	calls.finish(ctx, resp, body, failure)
 	if f.Reply != nil {
 		calls.show(ctx, f.Reply, target, resp, body, failure)
@@ -319,6 +361,9 @@ func requestFailure(err error) *Error {
 
 // callFailure maps token and transport failures to exit codes. Every message is addition's own.
 func callFailure(acct vault.Account, provider *catalog.Provider, err error) *Error {
+	if typed, ok := errors.AsType[*Error](err); ok {
+		return typed
+	}
 	var refused *oauth.ProviderError
 	var tokenNet *oauth.NetworkError
 	var apiNet *proxy.NetworkError
@@ -470,7 +515,7 @@ func capBody(data []byte, limit int64) ([]byte, error) {
 
 // deliver writes the final response: a success body to w or the -o file, anything else as an upstream failure.
 // Everything derived from the response passes the echo guard, so an access token never leaves addition.
-func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out *outputFile) (*SavedFile, error) {
+func deliver(ctx context.Context, w io.Writer, method string, resp *proxy.Response, out bodySink) (*SavedFile, error) {
 	guard := proxy.NewEchoGuard(resp.Tokens)
 	if mayHaveBody(method, resp.Status) && hasContentCoding(resp.Header) {
 		return nil, unsupportedEncoding(resp.Status)
@@ -567,6 +612,9 @@ func copyBody(ctx context.Context, dst io.Writer, src io.Reader) error {
 	_, err := io.Copy(dst, watched)
 	if watched.err != nil {
 		return readFailure(ctx, watched.err)
+	}
+	if typed, ok := errors.AsType[*Error](err); ok {
+		return typed
 	}
 	if err != nil {
 		return &Error{Code: "output", Exit: ExitInternal, Message: "writing output: " + err.Error()}

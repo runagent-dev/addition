@@ -286,8 +286,11 @@ func (j Joining) expires() time.Time {
 	return j.RequestedAt.Add(InviteLifetime)
 }
 
+// ConfigKey is the sync-state row that holds the group this vault is in.
+const ConfigKey = "config"
+
 const (
-	keyConfig       = "config"
+	keyConfig       = ConfigKey
 	keyChanges      = "changes"
 	keyHead         = "head"
 	keyInvites      = "invites"

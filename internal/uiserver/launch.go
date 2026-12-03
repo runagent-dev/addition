@@ -55,6 +55,7 @@ type instanceInfo struct {
 	Port       int      `json:"port"`
 	AllowHosts []string `json:"allow_hosts"`
 	HTTPSProxy bool     `json:"https_proxy"`
+	OnlyHost   bool     `json:"only_host"`
 }
 
 // Instance is a running UI server: this process's own, or the one another launch already started.
@@ -87,6 +88,25 @@ type Login struct {
 	Page string
 }
 
+// ErrRunning is a data dir whose UI lock another process holds.
+var ErrRunning = errors.New("another process holds the UI lock")
+
+// Reserve keeps any UI from starting for cfg's data dir until release is called, without running one.
+func Reserve(cfg Config) (release func(), err error) {
+	home, err := service.New(cfg.withDefaults().Service).PrepareDataDir()
+	if err != nil {
+		return nil, err
+	}
+	lock, err := tryLock(filepath.Join(home, lockFile))
+	switch {
+	case errors.Is(err, errLocked):
+		return nil, ErrRunning
+	case err != nil:
+		return nil, unavailable("cannot take the UI lock in the data dir")
+	}
+	return func() { unlock(lock) }, nil
+}
+
 // Launch starts the UI server for cfg, unless one already runs for this data dir; then it returns that one,
 // once it has answered as the instance its record names. The lock that decides this is held until the server stops.
 func Launch(ctx context.Context, cfg Config) (*Instance, error) {
@@ -114,7 +134,8 @@ func Launch(ctx context.Context, cfg Config) (*Instance, error) {
 			return inst, nil
 		}
 		if attempt == findAttempts {
-			return nil, unavailable("another addition ui holds the lock but does not answer; stop it, or try again in a moment")
+			return nil, unavailable("another addition ui, or an `addition serve` without a web UI, holds the lock but does not answer; " +
+				"stop it, or try again in a moment")
 		}
 		if err := wait(ctx, cfg.Service.Sleep, findWait); err != nil {
 			return nil, unavailable("interrupted while looking for the running addition ui")
@@ -150,6 +171,7 @@ func (i *Instance) findRunning(ctx context.Context) bool {
 	}
 	running := i.cfg
 	running.Host, running.Port, running.AllowHosts, running.HTTPSProxy = info.Host, info.Port, info.AllowHosts, info.HTTPSProxy
+	running.OnlyHost = info.OnlyHost
 	i.ignored = differentSettings(i.cfg, running)
 	i.baseURL, i.secret, i.cfg = info.URL, secret, running
 	return true
@@ -256,7 +278,8 @@ func (i *Instance) start(ctx context.Context, cfg Config) error {
 	i.baseURL = "http://" + i.listener.Addr().String()
 	port := i.listener.Addr().(*net.TCPAddr).Port
 	info, _ := json.Marshal(instanceInfo{PID: os.Getpid(), URL: i.baseURL, Instance: i.server.instanceID, Secret: hex.EncodeToString(i.secret),
-		Host: hostname(cfg.Host), Port: port, AllowHosts: normalizedHosts(cfg.AllowHosts), HTTPSProxy: cfg.HTTPSProxy})
+		Host: hostname(cfg.Host), Port: port, AllowHosts: normalizedHosts(cfg.AllowHosts), HTTPSProxy: cfg.HTTPSProxy,
+		OnlyHost: cfg.OnlyHost})
 	if err := writePrivateFile(filepath.Join(i.home, infoFile), info); err != nil {
 		return unavailable("cannot record the running UI in the data dir")
 	}

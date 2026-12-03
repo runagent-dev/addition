@@ -22,16 +22,20 @@ import (
 
 // Deps are the edges of the process the service touches; tests swap them for fakes.
 type Deps struct {
-	CatalogFS   fs.FS
-	GuideFS     fs.FS
-	Env         vault.Env
-	HTTPClient  *http.Client
-	OpenBrowser func(url string) (exited <-chan error)
+	CatalogFS  fs.FS
+	GuideFS    fs.FS
+	Env        vault.Env
+	HTTPClient *http.Client
+	// BrokerHTTPClient reaches a broker; nil sends https through the environment's proxy, loopback http directly.
+	BrokerHTTPClient *http.Client
+	OpenBrowser      func(url string) (exited <-chan error)
 	// OpenPage shows a provider page to the person at the terminal; nil only prints its address.
 	OpenPage        func(url string) error
 	LoopbackTimeout time.Duration
 	// Sleep replaces waiting between retries.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Until waits for the clock to reach t, which ends a prompt nobody answers; nil uses a timer.
+	Until func(ctx context.Context, t time.Time) error
 	// Prompter reads a secret from a person at a terminal; nil means there is none, and nothing is ever asked.
 	Prompter SecretPrompter
 	// Terminal opens where to write what only the person at the keyboard may see; nil means there is no terminal.

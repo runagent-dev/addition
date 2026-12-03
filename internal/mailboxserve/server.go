@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/netserve"
 )
 
 const (
@@ -124,11 +124,6 @@ type setupCode struct {
 	used    bool
 }
 
-type bucket struct {
-	tokens float64
-	last   time.Time
-}
-
 // Server is the handler. One lock serialises requests: a personal mailbox sees a handful of devices.
 type Server struct {
 	cfg    Config
@@ -136,11 +131,11 @@ type Server struct {
 	disk   *disk
 	hosts  map[string]bool
 
-	mu      sync.Mutex
-	groups  map[string]*group
-	setup   *setupCode
-	nonces  map[string]time.Time
-	buckets map[string]*bucket
+	mu     sync.Mutex
+	groups map[string]*group
+	setup  *setupCode
+	nonces map[string]time.Time
+	rate   *netserve.Rate
 	// floor is the newest date a run before this one may have accepted: nothing at or before it is taken.
 	floor time.Time
 	// ceiling is what this run has persisted: always past every date it accepted.
@@ -171,8 +166,9 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mailbox serve cannot use its directory: %w", err)
 	}
-	s := &Server{cfg: cfg, limits: cfg.Limits.withDefaults(), disk: d, groups: map[string]*group{},
-		nonces: map[string]time.Time{}, buckets: map[string]*bucket{}, perIP: map[string]int{},
+	limits := cfg.Limits.withDefaults()
+	s := &Server{cfg: cfg, limits: limits, disk: d, groups: map[string]*group{},
+		nonces: map[string]time.Time{}, rate: netserve.NewRate(limits.PerSecond, limits.Burst, limits.Clients), perIP: map[string]int{},
 		hosts: map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}}
 	if s.floor, err = d.replayFloor(); err != nil {
 		return nil, fmt.Errorf("mailbox serve cannot read its replay record: %w", err)
@@ -360,14 +356,14 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	default:
 		c.route = "list"
 	}
-	addr := s.clientAddr(r)
+	addr := netserve.ClientAddr(r, s.cfg.ClientIPHeader)
 	s.mu.Lock()
 	allowed := s.take(addr, 1)
 	var err error
 	if allowed {
 		err = s.preauth(r, c) // before any body is read or a place held for one
 		if errors.Is(err, errUnauthorized) {
-			s.take(addr, authFailureCost)
+			s.charge(addr, authFailureCost)
 		}
 	}
 	s.mu.Unlock()
@@ -409,7 +405,7 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	defer s.mu.Unlock()
 	status, out, err := s.serve(r, c)
 	if errors.Is(err, errUnauthorized) {
-		s.take(addr, authFailureCost)
+		s.charge(addr, authFailureCost)
 	}
 	return status, out, err
 }
@@ -488,82 +484,16 @@ func (s *Server) admit(addr string, reserve int64) (func(), bool) {
 }
 
 func (s *Server) hostAllowed(host string) bool {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	name := netserve.HostName(host)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.hosts[host]
+	return s.hosts[name]
 }
 
-// clientAddr is who a request counts against: the connection's address, or, only when configured, the last
-// address the reverse proxy in front put in its header.
-func (s *Server) clientAddr(r *http.Request) string {
-	if s.cfg.ClientIPHeader != "" {
-		if values := r.Header.Values(s.cfg.ClientIPHeader); len(values) > 0 {
-			parts := strings.Split(values[len(values)-1], ",")
-			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
-				return addressGroup(ip.String())
-			}
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return addressGroup(host)
-}
+// take spends n tokens of addr's bucket; it reports false when the bucket holds fewer.
+func (s *Server) take(addr string, n float64) bool { return s.rate.Take(addr, n, s.cfg.Now()) }
 
-// addressGroup is what one client counts as: its IPv4 address, or its IPv6 /64, which one host can fill alone.
-func addressGroup(host string) string {
-	ip := net.ParseIP(host)
-	if ip == nil || ip.To4() != nil {
-		return host
-	}
-	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
-}
-
-// take spends n tokens of addr's bucket; it reports false when the bucket is empty. The buckets are capped
-// at Limits.Clients: past it, full ones are forgotten, then the idlest.
-func (s *Server) take(addr string, n float64) bool {
-	now := s.cfg.Now()
-	b, ok := s.buckets[addr]
-	if !ok && len(s.buckets) >= s.limits.Clients {
-		s.forgetBuckets(now)
-	}
-	if !ok {
-		b = &bucket{tokens: float64(s.limits.Burst), last: now}
-		s.buckets[addr] = b
-	}
-	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
-		b.tokens = min(float64(s.limits.Burst), b.tokens+elapsed*s.limits.PerSecond)
-	}
-	b.last = now
-	if b.tokens < n {
-		b.tokens = max(0, b.tokens-n)
-		return false
-	}
-	b.tokens -= n
-	return true
-}
-
-func (s *Server) forgetBuckets(now time.Time) {
-	for addr, b := range s.buckets {
-		if b.tokens+now.Sub(b.last).Seconds()*s.limits.PerSecond >= float64(s.limits.Burst) {
-			delete(s.buckets, addr) // full again: forgetting it changes nothing
-		}
-	}
-	for len(s.buckets) >= s.limits.Clients {
-		idlest, at := "", now
-		for addr, b := range s.buckets {
-			if b.last.Before(at) || idlest == "" {
-				idlest, at = addr, b.last
-			}
-		}
-		delete(s.buckets, idlest)
-	}
-}
+func (s *Server) charge(addr string, n float64) { s.rate.Charge(addr, n, s.cfg.Now()) }
 
 var noncePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 

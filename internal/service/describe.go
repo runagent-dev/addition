@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
@@ -46,11 +47,28 @@ func (s *Service) Describe(id string) (DescribeOutput, error) {
 	return describeEntry(s, entry), nil
 }
 
+// DescribeGranted is Describe within the apps a broker client has an account of.
+func (s *Service) DescribeGranted(ctx context.Context, g *Grant, id string) (DescribeOutput, error) {
+	index, err := s.grantedOperationIndex(ctx, g)
+	if err != nil {
+		return DescribeOutput{}, err
+	}
+	entry, err := operationNamed(index, id)
+	if err != nil {
+		return DescribeOutput{}, err
+	}
+	return describeEntry(s, entry), nil
+}
+
 func (s *Service) findOperation(id string) (opsearch.Entry, error) {
 	index, err := s.loadOperationIndex()
 	if err != nil {
 		return opsearch.Entry{}, err
 	}
+	return operationNamed(index, id)
+}
+
+func operationNamed(index *opsearch.Index, id string) (opsearch.Entry, error) {
 	entry, ok := index.Find(id)
 	if !ok {
 		return opsearch.Entry{}, &Error{Code: "unknown-operation", Exit: ExitUsage, Message: fmt.Sprintf(

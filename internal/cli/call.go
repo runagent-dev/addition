@@ -13,7 +13,7 @@ import (
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newCallCmd(s *service.Service) *cobra.Command {
+func newCallCmd(s *service.Service, target *remoteTarget) *cobra.Command {
 	var f service.CallOptions
 	var data string
 	cmd := &cobra.Command{
@@ -41,6 +41,10 @@ func newCallCmd(s *service.Service) *cobra.Command {
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 && isMethod(args[0]) {
+				if target.broker != nil {
+					return &Error{Code: "app-required", Exit: ExitUsage, Message: "call needs the app first: `addition call <app> <METHOD> <path>`; " +
+						"`addition accounts list` shows what you may use"}
+				}
 				return s.AppRequired(cmd.Context())
 			}
 			if len(args) != 3 {
@@ -51,7 +55,11 @@ func newCallCmd(s *service.Service) *cobra.Command {
 				f.Body = bodySource(data, cmd.InOrStdin())
 			}
 			f.Notices = cmd.ErrOrStderr()
-			saved, err := s.Call(cmd.Context(), f, cmd.OutOrStdout())
+			call := s.Call
+			if target.broker != nil {
+				call = target.broker.Call
+			}
+			saved, err := call(cmd.Context(), f, cmd.OutOrStdout())
 			if err != nil || saved == nil {
 				return err
 			}

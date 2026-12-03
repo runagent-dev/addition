@@ -21,10 +21,12 @@ func (s *Service) Init(ctx context.Context, opts vault.InitOptions) (vault.InitR
 	return res, nil
 }
 
-var vaultErrorCodes = []struct {
+type vaultErrorCode struct {
 	err  error
 	code string
-}{
+}
+
+var vaultErrorCodes = []vaultErrorCode{
 	{vault.ErrKeychainUnavailable, "keychain-unavailable"},
 	{vault.ErrNoMasterKey, "no-master-key"},
 	{vault.ErrWrongMasterKey, "wrong-master-key"},
@@ -37,6 +39,7 @@ var vaultErrorCodes = []struct {
 	{vault.ErrNeedsUpgrade, "vault-needs-upgrade"},
 	{vault.ErrRelativePath, "relative-path"},
 	{vault.ErrInvalidAccount, "invalid-account"},
+	{vault.ErrRemoteLogin, "remote-logged-in"},
 }
 
 // vaultError maps known setup problems to exit 2; anything else is a failure of addition itself.

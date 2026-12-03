@@ -139,6 +139,10 @@ The log is append-only. A call writes `started` before anything leaves the machi
 | Refused by addition (host not allowed, path rule, policy) | `refused` with the reason; nothing was sent |
 | Process died or the output pipe closed first | `started` only; shown as incomplete |
 
+"Leaves the machine" means the machine that sends to the provider. For a call a thin client forwards to its broker
+(`docs/sync-plan.md` §6), that is the broker: it writes `started` before the request goes to the provider, and the
+thin client keeps no log.
+
 If `started` cannot be written (disk full, database locked past its deadline), `addition call` sends nothing and
 fails with code `log-unavailable`, exit `1`. Cancellation still never drops a refresh-token rotation (invariant 6);
 the call log never blocks a refresh, only the API request that follows it.
@@ -155,7 +159,9 @@ the call log never blocks a refresh, only the API request that follows it.
 
 `ADDITION_AGENT=claude-code` (or any name) is stored as the **claimed** name. The log shows it as claimed because the
 caller can set anything. Working directory and the parent process name are recorded as **observed**, best effort
-(not available on every platform). Nothing leaves the machine.
+(not available on every platform). Nothing leaves the machine, with one exception: a call forwarded to the user's own
+broker carries the claimed name, the working directory and the parent process the client observed, sealed to that
+broker, which records them with the client's id and name (`client`). To the broker they are the client's word.
 
 ### 6.5 `addition log`
 

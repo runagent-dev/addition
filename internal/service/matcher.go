@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -154,12 +155,8 @@ func decode(s stream, escapes int) (out stream, at int) {
 	var buf [utf8.UTFMax]byte
 	for i := 0; i < n; {
 		value, size, split := buf[:0], 0, false
-		switch c := s.text[i]; {
-		case at >= 0:
-		case c == '%' && escapes&percentEscapes != 0:
-			value, size, split = percentEscape(s.text[i:], buf[:0])
-		case c == '\\' && escapes&jsonEscapes != 0:
-			value, size, split = jsonEscape(s.text[i:], buf[:0])
+		if at < 0 {
+			value, size, split = readEscape(s.text[i:], escapes, buf[:0])
 		}
 		if split {
 			at = len(out.text)
@@ -175,6 +172,17 @@ func decode(s stream, escapes int) (out stream, at int) {
 		i += size
 	}
 	return out, at
+}
+
+// readEscape reads one of the given escapes at the start of in; a size of 0 is none.
+func readEscape(in []byte, escapes int, out []byte) (value []byte, size int, split bool) {
+	switch {
+	case in[0] == '%' && escapes&percentEscapes != 0:
+		return percentEscape(in, out)
+	case in[0] == '\\' && escapes&jsonEscapes != 0:
+		return jsonEscape(in, out)
+	}
+	return out, 0, false
 }
 
 // percentEscape reads %XX at the start of in; split is an escape the end of in cut.
@@ -408,4 +416,126 @@ func (a *automaton) scan(f *findings, s stream, at int) {
 		}
 	}
 	tail(len(s.text))
+}
+
+// maxEscape is longer than any escape: a JSON surrogate pair takes 12 bytes.
+const maxEscape = 12
+
+// scanSlice is how many bytes appearsIn reads between looks at whether it was cancelled.
+const scanSlice = 64 << 10
+
+// appearsIn reports a text that spells a secret, as redact finds them, decoding it byte by byte so that
+// nothing the size of the text is ever allocated. It fails only when ctx ends first.
+func (m *secretMatcher) appearsIn(ctx context.Context, text []byte) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	found := false
+	root := newLayer(m.exact, decodeDepth, &found)
+	for i, c := range text {
+		if i%scanSlice == 0 && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if root.write(c); found {
+			return true, nil
+		}
+	}
+	root.close()
+	return found, nil
+}
+
+// layer scans one reading of a text and feeds each further decoding of it that may differ from it.
+type layer struct {
+	a       *automaton
+	state   int32
+	found   *bool
+	further []unescaper
+}
+
+func newLayer(a *automaton, depth int, found *bool) layer {
+	l := layer{a: a, found: found}
+	if depth > 0 {
+		for _, escapes := range []int{percentEscapes, jsonEscapes, percentEscapes | jsonEscapes} {
+			u := unescaper{escapes: escapes, out: newLayer(a, depth-1, found)}
+			// A decoding with further ones must also start for the escapes only they read.
+			u.wakes = escapes
+			if depth > 1 {
+				u.wakes = percentEscapes | jsonEscapes
+			}
+			l.further = append(l.further, u)
+		}
+	}
+	return l
+}
+
+func (l *layer) scan(c byte) {
+	l.state = l.a.step(l.state, l.a.fold[c])
+	if l.a.nodes[l.state].match > 0 {
+		*l.found = true
+	}
+}
+
+// write scans c and passes it on. A decoding runs only from an escape marker until it reads like this layer
+// again; until then its state is this layer's.
+func (l *layer) write(c byte) {
+	before := l.state
+	l.scan(c)
+	for i := range l.further {
+		u := &l.further[i]
+		if !u.active {
+			if !(c == '%' && u.wakes&percentEscapes != 0 || c == '\\' && u.wakes&jsonEscapes != 0) {
+				continue
+			}
+			u.out.state = before
+		}
+		u.write(c)
+		u.active = u.n > 0 || u.out.state != l.state || u.out.decoding()
+	}
+}
+
+// decoding reports a further decoding that still differs from this layer.
+func (l *layer) decoding() bool {
+	return slices.ContainsFunc(l.further, func(u unescaper) bool { return u.active })
+}
+
+// close scans an escape the end of the text cut, as written; like redact, no further decoding reads it.
+func (l *layer) close() {
+	for i := range l.further {
+		u := &l.further[i]
+		if !u.active {
+			continue
+		}
+		for _, c := range u.held[:u.n] {
+			u.out.scan(c)
+		}
+		u.out.close()
+	}
+}
+
+// unescaper is decode over a stream: it holds only the escape it is in the middle of.
+type unescaper struct {
+	escapes, wakes int
+	active         bool
+	out            layer
+	held           [maxEscape]byte
+	n              int
+}
+
+func (u *unescaper) write(c byte) {
+	u.held[u.n] = c
+	u.n++
+	var buf [utf8.UTFMax]byte
+	for u.n > 0 {
+		value, size, split := readEscape(u.held[:u.n], u.escapes, buf[:0])
+		if split {
+			return
+		}
+		if size == 0 {
+			value, size = append(buf[:0], u.held[0]), 1
+		}
+		for _, b := range value {
+			u.out.write(b)
+		}
+		u.n = copy(u.held[:], u.held[size:u.n])
+	}
 }

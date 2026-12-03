@@ -68,6 +68,7 @@ func executeContext(ctx context.Context, args []string, stdout, stderr io.Writer
 func newRoot(d deps) *cobra.Command { return newRootFor(d, d.service()) }
 
 func newRootFor(d deps, s *service.Service) *cobra.Command {
+	var target remoteTarget
 	root := &cobra.Command{
 		Use:           "addition",
 		Short:         "Give coding agents authenticated access to your accounts",
@@ -75,21 +76,27 @@ func newRootFor(d deps, s *service.Service) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if agent, _ := d.lookupEnv("ADDITION_AGENT"); agent == "" && s.RequireHuman("addition") == nil {
+			if agent, _ := d.lookupEnv("ADDITION_AGENT"); agent == "" && s.RequireHuman("addition") == nil && runsHere(cmd.Context(), s) {
 				return runUI(cmd.Context(), s, d, uiOptions{host: "127.0.0.1"})
 			}
 			return cmd.Help()
 		},
-		PersistentPreRunE: rejectHiddenCompletion,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if err := rejectHiddenCompletion(cmd, args); err != nil {
+				return err
+			}
+			return target.route(cmd, s)
+		},
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetFlagErrorFunc(safeFlagError)
 	root.SetHelpCommand(newHelpCmd(root))
 	root.AddCommand(
 		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
-		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
+		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s, &target), newAuthCmd(s, &target), newCallCmd(s, &target), newDoctorCmd(s),
 	)
-	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s), newUICmd(s, d), newSyncCmd(s), newMailboxCmd(s, d))
+	root.AddCommand(newGuideCmd(s), newSearchCmd(s, &target), newDescribeCmd(s, &target), newVaultCmd(s), newLogCmd(s), newUICmd(s, d),
+		newSyncCmd(s), newMailboxCmd(s, d), newServeCmd(s, d), newRemoteCmd(s))
 	for _, c := range root.Commands() {
 		switch c.Name() {
 		case "connect", "accounts", "auth", "client", "call", "tools", "vault":
@@ -100,6 +107,12 @@ func newRootFor(d deps, s *service.Service) *cobra.Command {
 		}
 	}
 	return root
+}
+
+// runsHere reports a machine that does not use a broker.
+func runsHere(ctx context.Context, s *service.Service) bool {
+	broker, err := s.Remote(ctx)
+	return err == nil && broker == nil
 }
 
 // newHelpCmd replaces cobra's help, which exits 0 on unknown topics.

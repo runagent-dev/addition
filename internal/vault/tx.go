@@ -27,7 +27,7 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	handle := &Tx{ops: ops{q: tx, key: s.key, vaultID: s.vaultID, now: s.now, journal: newJournal()}}
+	handle := &Tx{ops: ops{q: thinClientGuard{tx}, key: s.key, vaultID: s.vaultID, now: s.now, journal: newJournal()}}
 	if s.guard != nil {
 		if err := s.guard(ctx, handle); err != nil {
 			return err

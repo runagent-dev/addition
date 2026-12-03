@@ -28,11 +28,7 @@ func Listed(s *Server) int {
 func Resolves(s *Server) int64 { return s.disk.resolves.Load() }
 
 // Buckets is how many client addresses the rate limiter remembers.
-func Buckets(s *Server) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.buckets)
-}
+func Buckets(s *Server) int { return s.rate.Len() }
 
 // ChangeBytesUsed is what a group's membership changes take of their budget.
 func ChangeBytesUsed(s *Server, group string) int64 {

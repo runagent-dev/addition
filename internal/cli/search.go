@@ -6,10 +6,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/runagent-dev/addition/internal/brokerchan"
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newSearchCmd(s *service.Service) *cobra.Command {
+func newSearchCmd(s *service.Service, target *remoteTarget) *cobra.Command {
 	var app, effect string
 	limit := service.DefaultSearchLimit
 	cmd := &cobra.Command{
@@ -22,6 +23,10 @@ func newSearchCmd(s *service.Service) *cobra.Command {
 			"Each result names the operation (`op`), what it does, whether it reads, writes or deletes (`effect`), its method and\n" +
 			"path, and the `describe` command that shows everything needed to call it. Run `addition describe <op>`, then `addition call`.",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if target.broker != nil {
+				return target.run(cmd, brokerchan.OpSearch,
+					brokerchan.SearchArgs{Query: strings.Join(args, " "), App: app, Effect: effect, Limit: limit})
+			}
 			out, err := s.Search(service.SearchOptions{Query: strings.Join(args, " "), App: app, Effect: effect, Limit: limit})
 			if err != nil {
 				return err

@@ -1,12 +1,14 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/opsearch"
+	"github.com/runagent-dev/addition/internal/vault"
 )
 
 const (
@@ -58,11 +60,40 @@ func (s *Service) Search(o SearchOptions) (SearchOutput, error) {
 	if err != nil {
 		return SearchOutput{}, err
 	}
+	return searchIndex(index, o)
+}
+
+func searchIndex(index *opsearch.Index, o SearchOptions) (SearchOutput, error) {
 	opt, err := searchOptions(index, o.App, o.Effect, o.Limit)
 	if err != nil {
 		return SearchOutput{}, err
 	}
 	return runSearch(index, o.Query, opt), nil
+}
+
+// SearchGranted is Search over the operations of the apps a broker client has an account of.
+func (s *Service) SearchGranted(ctx context.Context, g *Grant, o SearchOptions) (SearchOutput, error) {
+	index, err := s.grantedOperationIndex(ctx, g)
+	if err != nil {
+		return SearchOutput{}, err
+	}
+	return searchIndex(index, o)
+}
+
+// grantedOperationIndex indexes catalog data alone; the grant only chooses which apps, and nothing syncs.
+func (s *Service) grantedOperationIndex(ctx context.Context, g *Grant) (*opsearch.Index, error) {
+	a, err := s.openReadingSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer a.store.Close()
+	accts, err := a.granted(ctx, g)
+	if err != nil {
+		return nil, err
+	}
+	return s.operationIndex(func(app string) bool {
+		return slices.ContainsFunc(accts, func(acct vault.Account) bool { return acct.Provider == app })
+	})
 }
 
 func searchOptions(index *opsearch.Index, app, effect string, limit int) (opsearch.Options, error) {
@@ -139,12 +170,19 @@ func appNames(index *opsearch.Index) []string {
 }
 
 func (s *Service) loadOperationIndex() (*opsearch.Index, error) {
+	return s.operationIndex(func(string) bool { return true })
+}
+
+func (s *Service) operationIndex(includes func(app string) bool) (*opsearch.Index, error) {
 	c, err := s.loadCatalog()
 	if err != nil {
 		return nil, err
 	}
 	var sets []*catalog.OperationSet
 	for _, id := range c.OperationProviders() {
+		if !includes(id) {
+			continue
+		}
 		set, _, err := c.Operations(id)
 		if err != nil {
 			return nil, &Error{Code: "catalog", Message: err.Error(), Exit: ExitInternal}
