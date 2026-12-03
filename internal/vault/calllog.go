@@ -674,7 +674,7 @@ func (o ops) ExpiredCallsThrough(ctx context.Context) (int64, error) {
 	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
 		return 0, err
 	}
-	return o.purgeBoundary(ctx, end)
+	return o.purgeBoundary(ctx, first.Int64, end, end)
 }
 
 // PurgeStoppedError is a purge that earlier batches had already advanced, Removed rows, when Err stopped it.
@@ -738,14 +738,14 @@ func (o ops) purgeEnd(ctx context.Context, before time.Time) (int64, error) {
 	return end.Int64, err
 }
 
-// purgeBatch removes the oldest rows up to batchEnd, only once those rows and the head verify. more reports
-// rows left before end.
+// purgeBatch removes the oldest rows up to its boundary, only once those rows and the head verify. more
+// reports rows left before end.
 func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more bool, err error) {
 	var first sql.NullInt64
 	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
 		return 0, false, err
 	}
-	last, err := o.batchEnd(ctx, first.Int64, end)
+	last, err := o.purgeBoundary(ctx, first.Int64, min(end, first.Int64+int64(callPurgeBatch)-1), end)
 	if err != nil || last < first.Int64 {
 		return 0, false, err
 	}
@@ -771,56 +771,50 @@ func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more boo
 	return removed, last < end, err
 }
 
-// batchEnd is the last row of the batch starting at first: at most callPurgeBatch rows, no call split and no
-// call in flight losing its start. A call longer than that widens the batch just far enough to take it whole.
-func (o ops) batchEnd(ctx context.Context, first, end int64) (int64, error) {
-	limit := min(end, first+int64(callPurgeBatch)-1)
-	last, err := o.purgeBoundary(ctx, limit)
-	if err != nil || last >= first {
-		return last, err
+// purgeBoundary is where a removal of the oldest rows, from first, may end: the furthest row up to limit that
+// splits no call, else, to get past a call longer than that, the nearest one up to end. A call in flight keeps
+// its start and all after it. The result is below first when no row qualifies.
+func (o ops) purgeBoundary(ctx context.Context, first, limit, end int64) (int64, error) {
+	var inFlight sql.NullInt64
+	if err := o.q.QueryRowContext(ctx, `SELECT min(s.id) FROM call_log s WHERE s.id <= ?1 AND s.event = ?2 AND s.created_at >= ?3
+		AND NOT EXISTS (SELECT 1 FROM call_log c WHERE c.call_id = s.call_id AND c.event IN (?4, ?5))`,
+		end, CallStarted, formatSortable(o.now().Add(-staleIncomplete)), CallFinished, CallFailed).Scan(&inFlight); err != nil {
+		return 0, err
 	}
-	whole, err := o.purgeBoundary(ctx, end)
-	if err != nil || whole < first {
-		return whole, err
+	if inFlight.Valid {
+		end = min(end, inFlight.Int64-1)
+		limit = min(limit, end)
 	}
-	for last = limit; last < whole; {
-		var reach sql.NullInt64
-		if err := o.q.QueryRowContext(ctx, `SELECT max(id) FROM call_log WHERE id <= ?2 AND call_id IN
-			(SELECT call_id FROM call_log WHERE call_id != '' AND id <= ?1)`, last, whole).Scan(&reach); err != nil {
+	rows, err := o.q.QueryContext(ctx, `SELECT min(id), max(id) FROM call_log WHERE call_id IN
+		(SELECT call_id FROM call_log WHERE call_id != '' AND id <= ?1) GROUP BY call_id HAVING min(id) < max(id) ORDER BY 1`, end)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	// from and to span the run of overlapping calls reached so far: ending at from..to-1 would split one.
+	var from, to int64
+	for rows.Next() {
+		var start, finish int64
+		if err := rows.Scan(&start, &finish); err != nil {
 			return 0, err
 		}
-		if reach.Int64 <= last {
+		if start < to {
+			to = max(to, finish)
+			continue
+		}
+		if start > limit {
 			break
 		}
-		last = reach.Int64
+		from, to = start, finish
 	}
-	return min(last, whole), nil
-}
-
-// purgeBoundary moves last down until no call has events on both sides of it and no started row of a
-// call still in flight lies at or before it.
-func (o ops) purgeBoundary(ctx context.Context, last int64) (int64, error) {
-	inFlightSince := formatSortable(o.now().Add(-staleIncomplete))
-	for last > 0 {
-		var split, inFlight sql.NullInt64
-		err := o.q.QueryRowContext(ctx, `SELECT
-			(SELECT min(id) FROM call_log WHERE call_id != '' AND id <= ?1 AND call_id IN (SELECT call_id FROM call_log WHERE id > ?1)),
-			(SELECT min(s.id) FROM call_log s WHERE s.id <= ?1 AND s.event = ?2 AND s.created_at >= ?3
-				AND NOT EXISTS (SELECT 1 FROM call_log c WHERE c.call_id = s.call_id AND c.event IN (?4, ?5)))`,
-			last, CallStarted, inFlightSince, CallFinished, CallFailed).Scan(&split, &inFlight)
-		if err != nil {
-			return 0, err
-		}
-		if !split.Valid && !inFlight.Valid {
-			return last, nil
-		}
-		next := last
-		for _, id := range []sql.NullInt64{split, inFlight} {
-			if id.Valid {
-				next = min(next, id.Int64-1)
-			}
-		}
-		last = next
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
-	return last, nil
+	switch {
+	case limit < from || limit >= to:
+		return limit, nil
+	case from-1 < first && to <= end:
+		return to, nil
+	}
+	return from - 1, nil
 }

@@ -113,6 +113,28 @@ func TestATamperedEndOfALongCallLeavesItsStart(t *testing.T) {
 	}
 }
 
+func TestAPurgeTakesAChainOfOverlappingCallsInOneBatch(t *testing.T) {
+	t.Cleanup(vault.SetCallPurgeBatch(10))
+	s, f := newStore(t)
+	f.now = oldNow
+	const calls = 400
+	appendCall(t, s, "c0", vault.CallStarted, `{}`)
+	for i := 1; i < calls; i++ {
+		appendCall(t, s, fmt.Sprintf("c%d", i), vault.CallStarted, `{}`)
+		appendCall(t, s, fmt.Sprintf("c%d", i-1), vault.CallFinished, `{}`)
+	}
+	appendCall(t, s, fmt.Sprintf("c%d", calls-1), vault.CallFinished, `{}`)
+	f.now = testNow
+
+	removed, err := s.PurgeCalls(context.Background(), cutoff)
+	if err != nil || removed != 2*calls {
+		t.Fatalf("PurgeCalls = %d, %v; want all %d rows", removed, err, 2*calls)
+	}
+	if purges, _ := callEvents(t, s, vault.CallQuery{Events: []string{vault.CallPurged}}); len(purges) != 1 {
+		t.Errorf("%d batches, want one: no point inside the chain splits no call", len(purges))
+	}
+}
+
 func TestAPurgeKeepsALongCallWhoseEndIsStillRetained(t *testing.T) {
 	t.Cleanup(vault.SetCallPurgeBatch(1))
 	s, f := newStore(t)
