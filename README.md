@@ -142,11 +142,18 @@ example a systemd user unit:
 # ~/.config/systemd/user/addition-sync.service, then: systemctl --user enable --now addition-sync
 [Service]
 ExecStart=%h/.local/bin/addition sync watch
+# The same data dir your shell uses; set it if you changed ADDITION_HOME there.
+Environment=ADDITION_HOME=%h/.local/share/addition
 Restart=on-failure
 RestartPreventExitStatus=6
 [Install]
 WantedBy=default.target
 ```
+
+The unit needs the vault's master key the way you set it up at `addition init`: a key in the OS keychain works only
+while your login keyring is unlocked for the user session (a headless server usually has none); `--key-file`'s
+`master.key` in the data dir works as is; `ADDITION_MASTER_KEY` belongs in an `EnvironmentFile=` readable only by
+you, never inline in the unit, which `systemctl show` prints to anyone.
 
 It exits 6 (`device-removed`) when the device was removed from its group, which is why the unit does not restart on
 6; on macOS a launchd agent running `addition sync watch` works too. Nothing is installed for you.

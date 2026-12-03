@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -35,8 +36,22 @@ type watchRun struct {
 // startWatch runs `sync watch` with ADDITION_HOME at home; tweak adjusts that machine's edges first.
 func startWatch(t *testing.T, base deps, home string, tweak func(*deps), args ...string) *watchRun {
 	t.Helper()
+	return startWatchWriting(t, nil, base, home, tweak, args...)
+}
+
+// startWatchWriting is startWatch with stdout going to out as well as to the events the test reads.
+func startWatchWriting(t *testing.T, out io.Writer, base deps, home string, tweak func(*deps), args ...string) *watchRun {
+	t.Helper()
+	start := time.Now()
+	if base.env.Now != nil {
+		start = base.env.Now()
+	}
 	w := &watchRun{t: t, out: &syncBuffer{}, errOut: &syncBuffer{}, done: make(chan int, 1),
-		now: time.Now().UTC().Truncate(time.Second), asleep: make(chan time.Duration), wake: make(chan struct{})}
+		now: start.UTC().Truncate(time.Second), asleep: make(chan time.Duration), wake: make(chan struct{})}
+	stdout := io.Writer(w.out)
+	if out != nil {
+		stdout = out
+	}
 	d := base
 	lookup := base.env.LookupEnv
 	d.env.LookupEnv = func(key string) (string, bool) {
@@ -53,7 +68,7 @@ func startWatch(t *testing.T, base deps, home string, tweak func(*deps), args ..
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.cancel = cancel
-	go func() { w.done <- executeContext(ctx, append([]string{"sync", "watch"}, args...), w.out, w.errOut, d) }()
+	go func() { w.done <- executeContext(ctx, append([]string{"sync", "watch"}, args...), stdout, w.errOut, d) }()
 	t.Cleanup(func() {
 		if !w.exited {
 			w.stop()

@@ -1,6 +1,7 @@
 package mailbox
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -38,4 +39,22 @@ func busyFrom(h http.Header, now time.Time) *BusyError {
 		wait = at.Sub(now)
 	}
 	return &BusyError{RetryAfter: min(wait, MaxRetryAfter)}
+}
+
+// waitOutBusy waits as long as a rate limit asked, within ctx. A wait that would outlast ctx's deadline is
+// handed back at once as a BusyError, so the caller can wait it out itself.
+func waitOutBusy(ctx context.Context, err error) error {
+	wait, _ := RetryAfter(err)
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
+		return &BusyError{RetryAfter: wait}
+	}
+	return pause(ctx, wait)
+}
+
+// NewClient is an HTTP client for one mailbox location that a long-running caller keeps across requests:
+// idle connections close on their own after a while.
+func NewClient() *http.Client {
+	t := defaultTransport()
+	t.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: t}
 }

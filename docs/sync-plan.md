@@ -923,35 +923,53 @@ S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runl
 - **What it is:** a foreground process the user runs, under their own supervisor if they want (systemd, launchd,
   tmux); nothing is installed. It is not human-only, but it never prompts and never takes a human-only step: no
   join, approve, remove, takeover, move or rotation. It needs a configured group (`sync-not-configured` otherwise).
-- **One per vault:** an exclusive OS lock on `<data dir>/sync-watch.lock`, dropped by the OS if the process dies; a
-  second watch fails with `sync-watch-running` (exit 2). `<data dir>/sync-watch.json` (replaced by a rename) holds
-  the pid, start and last activity, no secret. `sync status` reports `watcher: {running, pid, started_at,
-  last_activity}` from a shared-lock probe it drops at once (the watch tries its lock three times, so a probe never
-  keeps it out) and that record; nothing about it reaches the mailbox.
+  `--interval` is from 10 seconds to 24 hours (default 5 minutes); anything else, 0 included, is `usage`.
+- **One per vault:** an exclusive OS lock on `sync-watch.lock` in the data dir as the vault opened it (symlinks
+  resolved then, so retargeting a link later moves nothing), dropped by the OS if the process dies; a second watch
+  fails with `sync-watch-running` (exit 2). The holder writes its pid into the lock file (on Windows the locked byte
+  lies past it), then `sync-watch.json` (replaced by a rename) with the pid, start and last activity, no secret.
+  `sync status` reads the vault alone, never the mailbox, and reports `watcher: {running, pid, started_at,
+  last_activity}`: running only while a shared-lock probe (dropped at once; the watch tries its lock three times, so a
+  probe never keeps it out) finds the lock held and the record's pid is the one in the lock.
 - **When it works:** it polls `PRAGMA data_version` every second; a commit by any process (an agent command, `addition
   ui`, its own pulls) schedules a push 2 seconds after the vault goes quiet, at most 10 seconds after the first write,
-  and the push runs only when this device has unpushed ops. It pulls (then pushes, as `addition sync`) at start and
-  every `--interval` (default 5 minutes, at least 10 seconds), each wait spread by up to a tenth either way.
+  and the push runs only when this device has unpushed ops. It pulls at start and every `--interval`, each wait
+  spread by up to a tenth either way, reports the pull, then pushes what is queued.
+- **One config per step:** a step reads the config once and opens that mailbox and an engine pinned to it
+  (`syncengine.Options.Pinned`): every mailbox request first checks the stored config is still that one, and every
+  upload checks it again under the writer lock, so a move or rejoin landing mid-step ends the step
+  (`ErrConfigChanged`, no backoff) and the next round works on the new config. Nothing of a new group, and no invite
+  token, goes to the old mailbox.
 - **Failures:** a failed step waits 5 s, doubling to at most 10 minutes, spread the same way, and longer when the
   mailbox asked: a 429's `Retry-After` (seconds or an HTTP date, capped at 15 minutes) reaches the engine as
-  `mailbox.BusyError` without being asked again at once, and `mailbox serve` sends `Retry-After: 1`. The
-  upload's own patience (§5.10) waits at least as long. A success resets the backoff.
+  `mailbox.BusyError`; a pull meeting one stops fetching at once (never `mailbox-incomplete`), and an upload whose
+  wait outlasts its step hands the wait back instead of sitting out its deadline. `mailbox serve` sends
+  `Retry-After: 1`. A bucket put's existence check still waits out a 429 a few times for direct callers. A success
+  resets the backoff. Acknowledged uploads and a finished pull are reported even when the rest of the step failed.
+- **Connections:** the watch keeps one HTTP client per mailbox location (idle connections close after 90 s, and all
+  of them when the location changes) and one gate per folder location: while a file-system call it started is still
+  stuck, the next one fails at once as `mailbox-timeout` instead of piling up beside it.
+- **Bucket credentials:** the watch uses the sealed copy, which explicit commands keep current (a renewed session
+  token reaches it), and its own environment only when there is no sealed copy; it never stores credentials.
 - **Locks and deadlines:** each step is the engine's push or pull, which holds the vault writer lock only inside its
   own short transactions and never across a mailbox request, bounded like an explicit sync command (a minute); agent
   commands keep their own 2-second sync deadline beside it.
 - **Stopping:** SIGINT or SIGTERM abandons the step in flight (every write it made is its own transaction; a sealed
-  op not yet acknowledged is sent, byte for byte, by the next push), prints `stopped` and exits 0.
+  op not yet acknowledged is sent, byte for byte, by the next push), prints `stopped` and exits 0. Events are written
+  from their own goroutine: a round waits at most a second for stdout, a queue of 64 then drops events (a `dropped`
+  line counts them once stdout moves), so a stdout nobody reads never keeps the watch, or its lock, from stopping.
 - **Events,** one JSON line each on stdout, with `event` and `at`, naming devices and groups and never an account,
   provider or secret: `started` (group, device, mailbox, `pull_interval_s`), `pulled` and `pushed` (the `sync`
   report), `error` (`error: {code, message}` as the envelope, `retry_in_ms`), `takeover` (new primary, count),
   `halted` (membership halted; accounts keep syncing), `misbehaving` (devices proven to equivocate), `rotation`
-  (steps left when the list grew; `sync rotate` is the person's), `moved` (the new mailbox; it keeps watching the old
-  group and follows once the person rejoins: a `joined` event names the new group), `waiting` (a join this device
-  has not finished), `removed` (with the way back), `stopped`. Each membership event is told once per group.
-- **Removal** (by a remove or a takeover): `removed`, then the error envelope `device-removed` on stderr, exit 6.
-- **Bucket credentials:** the mailbox is opened again for every step. A watch started with `AWS_ACCESS_KEY_ID` in its
-  environment keeps using what that environment held; one started without uses the sealed copy, which a later
-  command with fresh variables replaces, so a renewed session token reaches it.
+  (steps left when the list grew; `sync rotate` is the person's), `moved` (only the new mailbox's kind and host, or
+  that it is a folder: the change is another device's text; it keeps watching the old group and follows once the
+  person rejoins: a `joined` event names the new group), `waiting` (a join this device has not finished), `removed`
+  (with the way back), `dropped`, `stopped`. Each membership event is told once per group; the takeover count's
+  baseline is read from the vault before the first pull.
+- **Removal** (by a remove or a takeover, and ahead of a later move): read from the vault after every step and at
+  start, even when the mailbox could not be opened: `removed`, then the error envelope `device-removed` on stderr,
+  exit 6.
 
 ## 6. S2 — the broker
 

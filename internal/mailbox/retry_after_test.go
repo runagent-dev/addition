@@ -82,3 +82,49 @@ func TestAWaitAskedForIsCapped(t *testing.T) {
 		t.Errorf("a day's Retry-After = %v, %v; want the cap %v", got, ok, mailbox.MaxRetryAfter)
 	}
 }
+
+// A direct caller's put (sync init, join) still waits out a rate-limited existence check a few times.
+func TestS3PutRetriesARateLimitedExistenceCheck(t *testing.T) {
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	limited := 1
+	fake.fail = func(r *http.Request) int {
+		if r.Method == http.MethodHead && limited > 0 {
+			limited--
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	if _, err := box.Put(context.Background(), group, []byte("after a 429")); err != nil {
+		t.Fatalf("a put whose first HEAD was rate limited = %v", err)
+	}
+}
+
+// A wait longer than the caller's deadline is handed back at once, with how long is left to wait.
+func TestS3PutHandsBackAWaitLongerThanTheDeadline(t *testing.T) {
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.fail = func(r *http.Request) int {
+		if r.Method == http.MethodHead {
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	limitedFor(fake, "120")
+	started := time.Now()
+	_, err := box.Put(ctx, group, []byte("rate limited"))
+	if wait, ok := mailbox.RetryAfter(err); !ok || wait != 2*time.Minute {
+		t.Fatalf("a put limited past its deadline = %v (wait %v)", err, wait)
+	}
+	if time.Since(started) > 4*time.Second {
+		t.Error("the put waited instead of handing the wait back")
+	}
+}
+
+func limitedFor(f *fakeS3, seconds string) {
+	f.mu.Lock()
+	f.retryAfter = seconds
+	f.mu.Unlock()
+}

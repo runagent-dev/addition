@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/catalog"
@@ -21,7 +25,9 @@ import (
 
 // `sync watch` timing (docs/sync-plan.md §5.11).
 const (
-	MinWatchInterval = 10 * time.Second
+	MinWatchInterval     = 10 * time.Second
+	MaxWatchInterval     = 24 * time.Hour
+	DefaultWatchInterval = defaultSyncPullInterval
 	// watchDebounce is how long the vault must stay quiet after a local write before it is pushed;
 	// watchMaxDelay bounds that wait while writes keep coming.
 	watchDebounce    = 2 * time.Second
@@ -30,6 +36,10 @@ const (
 	watchBackoffMax  = 10 * time.Minute
 	watchLockFile    = "sync-watch.lock"
 	watchRecordFile  = "sync-watch.json"
+	// watchFlushWait bounds how long a round waits for stdout to take its events; past it they queue, and
+	// past the queue they are dropped and counted.
+	watchFlushWait  = time.Second
+	watchQueuedMost = 64
 )
 
 // WatchOptions are `sync watch`'s: how often it pulls, and where its JSON lines go.
@@ -51,6 +61,7 @@ type WatchEvent struct {
 	Takeovers int64       `json:"takeovers,omitempty"`
 	Devices   []string    `json:"devices,omitempty"`
 	Remaining int         `json:"remaining,omitempty"`
+	Count     int64       `json:"count,omitempty"`
 	Error     *ErrorFrame `json:"error,omitempty"`
 	RetryInMS int64       `json:"retry_in_ms,omitempty"`
 	Message   string      `json:"message,omitempty"`
@@ -77,6 +88,7 @@ const (
 	watchHalted      = "halted"
 	watchMisbehaving = "misbehaving"
 	watchRotation    = "rotation"
+	watchDropped     = "dropped"
 	watchStopped     = "stopped"
 )
 
@@ -98,11 +110,8 @@ type watchRecord struct {
 // interval, backs off while the mailbox fails, and reports each step as a JSON line. It never prompts and
 // never changes membership. A device removed from its group stops it with `device-removed`.
 func (s *Service) SyncWatch(ctx context.Context, o WatchOptions) error {
-	if o.Interval == 0 {
-		o.Interval = defaultSyncPullInterval
-	}
-	if o.Interval < MinWatchInterval {
-		return usageError(fmt.Sprintf("--interval must be at least %v", MinWatchInterval))
+	if o.Interval < MinWatchInterval || o.Interval > MaxWatchInterval {
+		return usageError(fmt.Sprintf("--interval must be between %v and %v", MinWatchInterval, MaxWatchInterval))
 	}
 	c, err := s.loadCatalog()
 	if err != nil {
@@ -120,33 +129,38 @@ func (s *Service) SyncWatch(ctx context.Context, o WatchOptions) error {
 	if err != nil {
 		return syncError(err)
 	}
-	home, err := vault.ResolveHome(s.d.Env)
-	if err != nil {
-		return vaultError(err)
-	}
+	home := st.Home()
 	lock, err := s.claimWatch(ctx, home)
 	if err != nil {
 		return err
 	}
 	defer runlock.Unlock(lock)
+	w := &watch{s: s, catalog: c, store: st, home: home, interval: o.Interval, started: s.now(), group: cfg.Group,
+		out: newEmitter(o.Events, s.now)}
+	w.noteActivity()
 	changes, err := st.WatchChanges(ctx)
 	if err != nil {
 		return vaultError(err)
 	}
 	defer changes.Close()
-	w := &watch{s: s, catalog: c, store: st, changes: changes, home: home, interval: o.Interval,
-		out: json.NewEncoder(o.Events), started: s.now(), group: cfg.Group}
-	w.out.SetEscapeHTML(false)
-	return w.run(ctx)
+	w.changes = changes
+	defer w.closeLink()
+	err = w.run(ctx)
+	w.out.close()
+	return err
 }
 
-// claimWatch takes the vault's watch lock; a status probe holds it only for an instant, so a refusal is
-// tried again before it is believed.
+// claimWatch takes the vault's watch lock and writes this process's id into it; a status probe holds the
+// lock only for an instant, so a refusal is tried again before it is believed.
 func (s *Service) claimWatch(ctx context.Context, home string) (*os.File, error) {
 	name := filepath.Join(home, watchLockFile)
 	for attempt := 0; ; attempt++ {
 		f, err := runlock.TryLock(name)
 		if err == nil {
+			if err := runlock.WriteOwner(f, os.Getpid()); err != nil {
+				runlock.Unlock(f)
+				return nil, &Error{Code: "vault", Exit: ExitInternal, Message: "cannot write the sync watch lock in the data dir"}
+			}
 			return f, nil
 		}
 		if !errors.Is(err, runlock.ErrLocked) {
@@ -166,21 +180,20 @@ func (s *Service) claimWatch(ctx context.Context, home string) (*os.File, error)
 	}
 }
 
-// watcherStatus reads the watch lock and record in the data dir; it changes nothing.
-func (s *Service) watcherStatus() WatcherStatus {
-	home, err := vault.ResolveHome(s.d.Env)
-	if err != nil {
+// watcherStatus reads the watch lock and record in the data dir home; it changes nothing. A record that is
+// not the lock holder's (left by a process that is gone) is not a running watch.
+func watcherStatus(home string) WatcherStatus {
+	name := filepath.Join(home, watchLockFile)
+	if held, err := runlock.Held(name); err != nil || !held {
 		return WatcherStatus{}
 	}
-	if held, err := runlock.Held(filepath.Join(home, watchLockFile)); err != nil || !held {
-		return WatcherStatus{}
-	}
-	out := WatcherStatus{Running: true}
+	owner, ok := runlock.Owner(name)
 	var rec watchRecord
-	if data, err := os.ReadFile(filepath.Join(home, watchRecordFile)); err == nil && json.Unmarshal(data, &rec) == nil {
-		out.PID, out.StartedAt, out.LastActivity = rec.PID, &rec.StartedAt, &rec.LastActivity
+	data, err := os.ReadFile(filepath.Join(home, watchRecordFile))
+	if !ok || err != nil || json.Unmarshal(data, &rec) != nil || rec.PID != owner {
+		return WatcherStatus{}
 	}
-	return out
+	return WatcherStatus{Running: true, PID: rec.PID, StartedAt: &rec.StartedAt, LastActivity: &rec.LastActivity}
 }
 
 // watch is one run of `sync watch`.
@@ -191,8 +204,9 @@ type watch struct {
 	changes  *vault.ChangeWatcher
 	home     string
 	interval time.Duration
-	out      *json.Encoder
+	out      *emitter
 	started  time.Time
+	link     mailboxLink
 
 	nextPull    time.Time
 	pushDue     time.Time
@@ -202,22 +216,46 @@ type watch struct {
 
 	// What the device last reported, so each membership event is told once.
 	group       string
-	checked     bool
 	takeovers   int64
 	halted      bool
 	misbehaving []string
 	movedGroup  string
 	waiting     bool
 	remaining   int
+	baselined   bool
+}
+
+// mailboxLink is what the watch keeps for one mailbox location across steps: one HTTP client, so its
+// connections are reused, and one gate, so a stuck folder call is never joined by another.
+type mailboxLink struct {
+	location string
+	client   *http.Client
+	gate     *mailbox.Gate
+}
+
+func (w *watch) linkFor(location string) mailboxLink {
+	if w.link.location != location || w.link.client == nil {
+		w.closeLink()
+		w.link = mailboxLink{location: location, client: mailbox.NewClient(), gate: &mailbox.Gate{}}
+	}
+	return w.link
+}
+
+func (w *watch) closeLink() {
+	if w.link.client != nil {
+		w.link.client.CloseIdleConnections()
+	}
 }
 
 func (w *watch) run(ctx context.Context) error {
-	if err := w.emit(WatchEvent{Event: watchStarted, Group: w.group, Device: w.device(ctx), Mailbox: w.mailbox(ctx),
+	if err := w.out.emit(WatchEvent{Event: watchStarted, Group: w.group, Device: w.device(ctx), Mailbox: w.mailbox(ctx),
 		IntervalS: int64(w.interval / time.Second)}); err != nil {
 		return err
 	}
+	if err := w.checkLocally(ctx); err != nil { // the baseline, before the first pull can change it
+		return err
+	}
 	w.nextPull = w.s.now()
-	w.noteActivity()
 	for {
 		now := w.s.now()
 		if changed, err := w.changes.Changed(ctx); err == nil && changed {
@@ -235,8 +273,9 @@ func (w *watch) run(ctx context.Context) error {
 				return err
 			}
 		}
+		w.out.flush(ctx)
 		if ctx.Err() != nil || w.s.sleep(ctx, w.s.d.PollInterval) != nil || ctx.Err() != nil {
-			return w.emit(WatchEvent{Event: watchStopped})
+			return w.out.emit(WatchEvent{Event: watchStopped})
 		}
 	}
 }
@@ -252,49 +291,85 @@ func (w *watch) schedulePush(now time.Time) {
 	}
 }
 
-// step runs one push or pull, bounded like an explicit sync command, then, when it reached the mailbox,
-// reports membership news. Only a stop (ctx ended) or this device's removal ends the watch; any other
-// failure waits and tries again.
+// step runs one push or pull on one reading of the config, bounded like an explicit sync command, then
+// reads the device's membership locally, even when the mailbox could not be reached. Only a stop (ctx
+// ended) or this device's removal ends the watch; any other failure waits and tries again.
 func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.Engine) (bool, error)) error {
 	stepCtx, cancel := w.s.commandContext(ctx, false)
 	defer cancel()
-	eng, cfg, err := w.engine(stepCtx)
+	cfg, found, err := syncengine.LoadConfig(stepCtx, w.store)
+	if err == nil && !found {
+		err = syncengine.ErrNotConfigured
+	}
 	if err == nil && cfg.Joining != nil {
 		w.pushDue, w.nextPull = time.Time{}, w.s.now().Add(w.interval)
 		return w.waitForJoin()
 	}
 	w.waiting = false
-	reached := false
+	acted := true
 	if err == nil {
-		reached, err = do(stepCtx, eng)
+		var eng *syncengine.Engine
+		if eng, err = w.engine(stepCtx, cfg); err == nil {
+			acted, err = do(stepCtx, eng)
+		}
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, syncengine.ErrConfigChanged):
+		w.nextPull = w.s.now() // a move or rejoin landed meanwhile: the next round works on the new config
+	case err != nil:
 		if failed := w.failed(err); failed != nil {
 			return failed
 		}
-	} else {
+	default:
 		w.failures, w.retryAt = 0, time.Time{}
 	}
 	w.noteActivity()
-	if eng == nil || !reached && err == nil {
+	if !acted && err == nil {
 		return nil
 	}
-	return w.check(stepCtx, eng, cfg)
+	return w.checkLocally(stepCtx)
 }
 
-func (w *watch) engine(ctx context.Context) (*syncengine.Engine, syncengine.Config, error) {
-	cfg, found, err := syncengine.LoadConfig(ctx, w.store)
-	if err == nil && !found {
-		err = syncengine.ErrNotConfigured
-	}
+// engine opens the mailbox cfg names and an engine pinned to cfg, so nothing it sends can be for another
+// group or mailbox than the one opened.
+func (w *watch) engine(ctx context.Context, cfg syncengine.Config) (*syncengine.Engine, error) {
+	box, err := w.s.openWatchMailbox(ctx, w.store, w.linkFor(cfg.Location))
 	if err != nil {
-		return nil, cfg, err
+		return nil, err
 	}
-	eng, err := w.s.newEngine(ctx, w.catalog, w.store, cfg.Location)
-	return eng, cfg, err
+	pinned := cfg
+	return syncengine.New(syncengine.Options{Store: w.store, Mailbox: box, Rotates: rotationPolicy(w.catalog),
+		IdentityRoot: identityRootOf(w.catalog), Now: w.s.now, Pinned: &pinned}), nil
+}
+
+// openWatchMailbox is openMailbox for a long-running watch: it reuses the link's client and gate, and takes
+// bucket credentials from the sealed copy, which explicit commands keep current, falling back to its own
+// environment only when there is none, and never storing it.
+func (s *Service) openWatchMailbox(ctx context.Context, st *vault.Store, link mailboxLink) (mailbox.Mailbox, error) {
+	if s.d.OpenMailbox != nil {
+		return s.d.OpenMailbox(ctx, link.location)
+	}
+	switch mailbox.KindOf(link.location) {
+	case mailbox.KindFolder:
+		return mailbox.OpenGatedFolder(ctx, link.location, link.gate)
+	case mailbox.KindServe:
+		return mailbox.OpenRemote(link.location, mailbox.RemoteOptions{Client: link.client, Now: s.now})
+	case mailbox.KindS3:
+		creds, err := syncengine.MailboxCredentials(ctx, st, link.location)
+		if errors.Is(err, syncengine.ErrNoMailboxCredentials) {
+			if env, ok := s.environmentBucketCredentials(); ok {
+				creds, err = env, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return mailbox.OpenS3(link.location, creds, mailbox.S3Options{Client: link.client, Now: s.now})
+	}
+	return nil, mailbox.ErrBadLocation
 }
 
 func (w *watch) waitForJoin() error {
@@ -302,7 +377,7 @@ func (w *watch) waitForJoin() error {
 		return nil
 	}
 	w.waiting = true
-	return w.emit(WatchEvent{Event: watchWaiting, Message: "this device's join is not finished",
+	return w.out.emit(WatchEvent{Event: watchWaiting, Message: "this device's join is not finished",
 		Next: "finish it with `addition sync join` at a terminal; the watch carries on once it is confirmed"})
 }
 
@@ -314,26 +389,45 @@ func (w *watch) push(ctx context.Context, eng *syncengine.Engine) (bool, error) 
 		}
 		return false, err
 	}
-	n, err := eng.Push(ctx)
-	if err != nil {
+	if err := w.upload(ctx, eng); err != nil {
 		return true, err
 	}
 	w.pushDue = time.Time{}
-	if n == 0 {
-		return true, nil
-	}
-	return true, w.emit(WatchEvent{Event: watchPushed, Report: &syncengine.Report{Pushed: n}})
+	return true, nil
 }
 
-// pull pulls and pushes whatever is queued, as `addition sync` does.
+// upload pushes and reports what the mailbox acknowledged, even when the push then failed.
+func (w *watch) upload(ctx context.Context, eng *syncengine.Engine) error {
+	n, err := eng.Push(ctx)
+	if n > 0 {
+		if emitErr := w.out.emit(WatchEvent{Event: watchPushed, Report: &syncengine.Report{Pushed: n}}); emitErr != nil {
+			return emitErr
+		}
+	}
+	return err
+}
+
+// pull pulls, reports it, then pushes whatever is queued, as `addition sync` does.
 func (w *watch) pull(ctx context.Context, eng *syncengine.Engine) (bool, error) {
-	report, err := eng.Sync(ctx)
+	report, err := eng.Pull(ctx)
 	if err != nil {
 		return true, err
 	}
-	w.pushDue = time.Time{}
 	w.nextPull = w.s.now().Add(w.jitter(w.interval))
-	return true, w.emit(WatchEvent{Event: watchPulled, Report: &report})
+	if err := w.out.emit(WatchEvent{Event: watchPulled, Report: &report}); err != nil {
+		return true, err
+	}
+	if n, err := eng.Unpushed(ctx); err != nil || n == 0 {
+		if err == nil {
+			w.pushDue = time.Time{}
+		}
+		return true, err
+	}
+	if err := w.upload(ctx, eng); err != nil {
+		return true, err
+	}
+	w.pushDue = time.Time{}
+	return true, nil
 }
 
 // failed reports a failed step and sets when to try again: an exponential backoff from the first failure,
@@ -349,42 +443,54 @@ func (w *watch) failed(err error) error {
 	}
 	w.retryAt = w.s.now().Add(wait)
 	failure := syncError(err)
-	return w.emit(WatchEvent{Event: watchError, Error: &ErrorFrame{Code: failure.Code, Message: failure.Message}, RetryInMS: wait.Milliseconds()})
+	return w.out.emit(WatchEvent{Event: watchError, Error: &ErrorFrame{Code: failure.Code, Message: failure.Message}, RetryInMS: wait.Milliseconds()})
 }
 
+// jitter spreads d by up to a tenth either way, so devices that started together drift apart. d is at
+// most a day, so the arithmetic stays far from overflowing.
 func (w *watch) jitter(d time.Duration) time.Duration {
+	d = min(d, MaxWatchInterval)
 	if w.s.d.WatchJitter != nil {
 		return w.s.d.WatchJitter(d)
 	}
-	return time.Duration(float64(d) * (0.9 + 0.2*rand.Float64())) // spreads devices that started together
+	spread := int64(d / 10)
+	if spread <= 0 {
+		return d
+	}
+	return d - time.Duration(spread) + time.Duration(rand.Int64N(2*spread+1))
 }
 
-// check reads this device's view of its group, locally, and reports what changed since the last look.
-func (w *watch) check(ctx context.Context, eng *syncengine.Engine, cfg syncengine.Config) error {
+// checkLocally reads this device's view of its group from the vault alone and reports what changed since
+// the last look.
+func (w *watch) checkLocally(ctx context.Context) error {
+	cfg, found, err := syncengine.LoadConfig(ctx, w.store)
+	if err != nil || !found || cfg.Joining != nil {
+		return nil
+	}
+	eng := syncengine.New(syncengine.Options{Store: w.store, Rotates: rotationPolicy(w.catalog), IdentityRoot: identityRootOf(w.catalog), Now: w.s.now})
 	st, err := eng.Status(ctx)
 	if err != nil {
 		return nil // a busy vault only delays the news to the next step
 	}
-	first := !w.checked
-	w.checked = true
 	if cfg.Group != w.group {
-		w.group, w.takeovers, w.halted, w.misbehaving, w.remaining = cfg.Group, st.Takeovers, false, nil, 0
-		if err := w.emit(WatchEvent{Event: watchJoined, Group: cfg.Group, Device: st.Device, Mailbox: mailboxText(cfg.Location)}); err != nil {
+		w.group, w.halted, w.misbehaving, w.remaining = cfg.Group, false, nil, 0
+		if err := w.out.emit(WatchEvent{Event: watchJoined, Group: cfg.Group, Device: st.Device, Mailbox: mailboxText(cfg.Location)}); err != nil {
 			return err
 		}
+		w.takeovers = st.Takeovers
 	}
-	if first {
+	if !w.checkedOnce() {
 		w.takeovers = st.Takeovers
 	}
 	if st.Takeovers > w.takeovers {
 		w.takeovers = st.Takeovers
-		if err := w.emit(WatchEvent{Event: watchTakeover, Takeovers: st.Takeovers, Primary: primaryOf(st),
+		if err := w.out.emit(WatchEvent{Event: watchTakeover, Takeovers: st.Takeovers, Primary: primaryOf(st),
 			Message: "the primary role was taken with the recovery key; every other device was removed and may rejoin"}); err != nil {
 			return err
 		}
 	}
-	if st.Role == syncengine.RoleRemoved {
-		if err := w.emit(WatchEvent{Event: watchRemoved, Device: st.Device, Message: "this device was removed from the sync group",
+	if st.Role == syncengine.RoleRemoved || slices.Contains(st.Removed, st.Device) { // removed wins over a later move
+		if err := w.out.emit(WatchEvent{Event: watchRemoved, Device: st.Device, Message: "this device was removed from the sync group",
 			Next: "ask the primary for an invite and run `addition sync join` at a terminal, then start the watch again"}); err != nil {
 			return err
 		}
@@ -393,26 +499,33 @@ func (w *watch) check(ctx context.Context, eng *syncengine.Engine, cfg syncengin
 	}
 	if st.Halted && !w.halted {
 		w.halted = true
-		if err := w.emit(WatchEvent{Event: watchHalted, Message: "membership is halted: the primary signed two different changes on one parent; accounts keep syncing",
+		if err := w.out.emit(WatchEvent{Event: watchHalted, Message: "membership is halted: the primary signed two different changes on one parent; accounts keep syncing",
 			Next: "run `addition sync primary --take` at a terminal on a device you trust"}); err != nil {
 			return err
 		}
 	}
 	if fresh := newEntries(st.Misbehaving, w.misbehaving); len(fresh) > 0 {
 		w.misbehaving = append(w.misbehaving, fresh...)
-		if err := w.emit(WatchEvent{Event: watchMisbehaving, Devices: fresh, Message: "these devices signed two different changes at one place in their log",
+		if err := w.out.emit(WatchEvent{Event: watchMisbehaving, Devices: fresh, Message: "these devices signed two different changes at one place in their log",
 			Next: "remove them on the primary with `addition sync remove <device>` at a terminal"}); err != nil {
 			return err
 		}
 	}
 	if st.Moved != nil && w.movedGroup != cfg.Group {
 		w.movedGroup = cfg.Group
-		if err := w.emit(WatchEvent{Event: watchMoved, Mailbox: mailboxText(st.Moved.Mailbox), Message: "the sync group moved to another mailbox; changes made here wait for the rejoin",
+		if err := w.out.emit(WatchEvent{Event: watchMoved, Mailbox: movedText(st.Moved.Mailbox), Message: "the sync group moved to another mailbox; changes made here wait for the rejoin",
 			Next: "ask the primary for an invite and run `addition sync join` at a terminal; the watch follows once this device rejoins"}); err != nil {
 			return err
 		}
 	}
 	return w.reportRotation(ctx, eng, st)
+}
+
+// checkedOnce marks the first local check, whose takeover count is the baseline.
+func (w *watch) checkedOnce() bool {
+	seen := w.baselined
+	w.baselined = true
+	return seen
 }
 
 // reportRotation refreshes the rotation plan, as `sync` does, and tells when steps were added; it never acts.
@@ -427,8 +540,44 @@ func (w *watch) reportRotation(ctx context.Context, eng *syncengine.Engine, st s
 	if !grew {
 		return nil
 	}
-	return w.emit(WatchEvent{Event: watchRotation, Remaining: remaining, Message: "a device removal left credentials to rotate",
+	return w.out.emit(WatchEvent{Event: watchRotation, Remaining: remaining, Message: "a device removal left credentials to rotate",
 		Next: "run `addition sync rotate` at a terminal"})
+}
+
+// movedText is how a moved change's mailbox, which another device signed, is shown: only its kind and host
+// (or that it is a folder), never the rest of what was written there.
+func movedText(raw string) string {
+	switch mailbox.KindOf(raw) {
+	case mailbox.KindServe:
+		if host, ok := locationHost(raw); ok {
+			return "https://" + host
+		}
+	case mailbox.KindS3:
+		if loc, err := mailbox.ParseS3(raw); err == nil && plainText(loc.Bucket) {
+			return "s3://" + loc.Bucket
+		}
+	}
+	if raw == syncengine.MailboxFolder {
+		return "a shared folder"
+	}
+	return "another mailbox"
+}
+
+// locationHost is the host of a mailbox URL, when it is a plain, printable one.
+func locationHost(raw string) (string, bool) {
+	rest, ok := strings.CutPrefix(raw, "https://")
+	if !ok {
+		rest, ok = strings.CutPrefix(raw, "http://")
+	}
+	host, _, _ := strings.Cut(rest, "/")
+	if !ok || host == "" || strings.ContainsAny(host, "@?#%") || !plainText(host) {
+		return "", false
+	}
+	return host, true
+}
+
+func plainText(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r < 0x21 || r == 0x7f || r > 0x7e })
 }
 
 func primaryOf(st syncengine.Status) string {
@@ -466,15 +615,8 @@ func (w *watch) mailbox(ctx context.Context) string {
 	return mailboxText(cfg.Location)
 }
 
-func (w *watch) emit(e WatchEvent) error {
-	e.At = w.s.now().UTC()
-	if err := w.out.Encode(e); err != nil {
-		return &Error{Code: "output", Exit: ExitInternal, Message: "writing the watch's events failed"} // nobody reads them any more
-	}
-	return nil
-}
-
-// noteActivity records when the watch last worked, for `sync status`; a failure only leaves it older.
+// noteActivity records when the watch last worked, for `sync status`, replacing the record whole; a
+// failure only leaves it older.
 func (w *watch) noteActivity() {
 	data, err := json.Marshal(watchRecord{PID: os.Getpid(), StartedAt: w.started.UTC(), LastActivity: w.s.now().UTC()})
 	if err != nil {
@@ -488,5 +630,102 @@ func (w *watch) noteActivity() {
 	cerr := tmp.Close()
 	if werr != nil || cerr != nil || os.Rename(tmp.Name(), filepath.Join(w.home, watchRecordFile)) != nil {
 		_ = os.Remove(tmp.Name())
+	}
+}
+
+// emitter writes the watch's events from a goroutine of its own, so a stdout nobody reads never holds the
+// watch: a round waits for its events at most watchFlushWait, a full queue drops events and says how many.
+type emitter struct {
+	now     func() time.Time
+	mu      sync.Mutex
+	closed  bool
+	lines   chan []byte
+	pending atomic.Int64
+	drained chan struct{}
+	dropped atomic.Int64
+	failed  atomic.Bool
+}
+
+func newEmitter(out io.Writer, now func() time.Time) *emitter {
+	e := &emitter{now: now, lines: make(chan []byte, watchQueuedMost), drained: make(chan struct{}, 1)}
+	go e.write(out)
+	return e
+}
+
+func (e *emitter) write(out io.Writer) {
+	for line := range e.lines {
+		if n := e.dropped.Swap(0); n > 0 && !e.failed.Load() {
+			note, _ := json.Marshal(WatchEvent{Event: watchDropped, At: e.now().UTC(), Count: n,
+				Message: "stdout did not keep up; these events were not written"})
+			e.put(out, append(note, '\n'))
+		}
+		if !e.failed.Load() {
+			e.put(out, line)
+		}
+		if e.pending.Add(-1) == 0 {
+			select {
+			case e.drained <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (e *emitter) put(out io.Writer, line []byte) {
+	if _, err := out.Write(line); err != nil {
+		e.failed.Store(true)
+	}
+}
+
+func (e *emitter) emit(ev WatchEvent) error {
+	if e.failed.Load() {
+		return &Error{Code: "output", Exit: ExitInternal, Message: "writing the watch's events failed"} // nobody reads them any more
+	}
+	ev.At = e.now().UTC()
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+	e.pending.Add(1)
+	select {
+	case e.lines <- append(line, '\n'):
+	default:
+		e.pending.Add(-1)
+		e.dropped.Add(1)
+	}
+	return nil
+}
+
+// flush waits until every queued event is written, ctx ends, or watchFlushWait passes.
+func (e *emitter) flush(ctx context.Context) {
+	if e.pending.Load() == 0 {
+		return
+	}
+	t := time.NewTimer(watchFlushWait)
+	defer t.Stop()
+	for e.pending.Load() > 0 {
+		select {
+		case <-e.drained:
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			return
+		}
+	}
+}
+
+// close lets queued events out for a moment more, then takes no more.
+func (e *emitter) close() {
+	e.flush(context.Background())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.closed {
+		e.closed = true
+		close(e.lines)
 	}
 }

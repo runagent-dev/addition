@@ -72,6 +72,8 @@ type Engine struct {
 	inviteToken    []byte
 	// afterMovedPublished runs once a move's moved change is out, before this device switches groups.
 	afterMovedPublished func() error
+	// pinned is the one reading of the config this engine may act on; nil reads it afresh each time.
+	pinned *Config
 }
 
 type Options struct {
@@ -83,7 +85,14 @@ type Options struct {
 	IdentityRoot func(provider string) string
 	Now          func() time.Time
 	Random       io.Reader
+	// Pinned is the config the caller opened Mailbox for: once the stored config differs (a move, a rejoin),
+	// the engine fails with ErrConfigChanged before any request, and checks it again under the writer lock
+	// before every upload.
+	Pinned *Config
 }
+
+// ErrConfigChanged is a pinned engine whose device moved to another group or mailbox meanwhile.
+var ErrConfigChanged = errors.New("this device's sync group or mailbox changed while the step ran; it runs again on the new one")
 
 func New(o Options) *Engine {
 	if o.Now == nil {
@@ -92,11 +101,60 @@ func New(o Options) *Engine {
 	if o.Random == nil {
 		o.Random = rand.Reader
 	}
-	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
+	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random, pinned: o.Pinned}
 	if a, ok := o.Mailbox.(mailbox.Authenticated); ok {
 		a.UseCredentials(e.credentials)
 	}
+	if o.Pinned != nil && o.Mailbox != nil {
+		e.box = pinnedBox{Mailbox: o.Mailbox, e: e}
+	}
 	return e
+}
+
+// sameConfig is whether two readings of the config name the same group, mailbox and join.
+func sameConfig(a, b Config) bool {
+	return a.Group == b.Group && a.Location == b.Location && a.Recovering == b.Recovering && (a.Joining == nil) == (b.Joining == nil)
+}
+
+// checkPinned fails when the stored config is no longer the pinned one.
+func (e *Engine) checkPinned(ctx context.Context, s valueStore) error {
+	stored, found, err := getRawConfig(ctx, s)
+	if err != nil {
+		return err
+	}
+	if !found || !sameConfig(stored, *e.pinned) {
+		return ErrConfigChanged
+	}
+	return nil
+}
+
+// pinnedBox lets a request through only while the config is still the one the mailbox was opened for; an
+// upload checks it under the writer lock.
+type pinnedBox struct {
+	mailbox.Mailbox
+	e *Engine
+}
+
+func (p pinnedBox) List(ctx context.Context, group, cursor string) ([]string, string, error) {
+	if err := p.e.checkPinned(ctx, p.e.store); err != nil {
+		return nil, "", err
+	}
+	return p.Mailbox.List(ctx, group, cursor)
+}
+
+func (p pinnedBox) Get(ctx context.Context, group, name string) ([]byte, error) {
+	if err := p.e.checkPinned(ctx, p.e.store); err != nil {
+		return nil, err
+	}
+	return p.Mailbox.Get(ctx, group, name)
+}
+
+func (p pinnedBox) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	err := p.e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return p.e.checkPinned(ctx, tx) })
+	if err != nil {
+		return "", err
+	}
+	return p.Mailbox.Put(ctx, group, blob)
 }
 
 // Config is the device-local sync setup: the group and where this device reaches its mailbox.
@@ -186,6 +244,11 @@ func putJSON(ctx context.Context, s valueStore, key string, v any) error {
 }
 
 func (e *Engine) config(ctx context.Context) (Config, error) {
+	if e.pinned != nil {
+		if err := e.checkPinned(ctx, e.store); err != nil {
+			return Config{}, err
+		}
+	}
 	c, found, err := loadRawConfig(ctx, e.store)
 	if c.Recovering && !e.recovering {
 		found = false
@@ -318,6 +381,8 @@ func (e *Engine) fetch(ctx context.Context, group, name string, incomplete *int)
 		return nil, false, ctx.Err()
 	case errors.Is(err, mailbox.ErrCorrupt):
 		return nil, false, nil
+	case errors.Is(err, mailbox.ErrBusy): // asking for more only spends more of the rate: stop and wait
+		return nil, false, err
 	}
 	*incomplete++
 	return nil, false, nil

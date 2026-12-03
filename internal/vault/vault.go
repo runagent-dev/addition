@@ -167,6 +167,8 @@ func (e *InsecureFileError) Unwrap() error { return e.Err }
 type Store struct {
 	ops
 	db *sql.DB
+	// home is the data dir as Open resolved and checked it.
+	home string
 }
 
 func notInitializedAt(home string) error {
@@ -207,10 +209,13 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db}, nil
+	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db, home: home.path}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Home is the data dir this store was opened in, symlinks resolved when it was opened.
+func (s *Store) Home() string { return s.home }
 
 // initRecords are the meta rows init writes together in one transaction.
 type initRecords struct {

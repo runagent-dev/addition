@@ -192,6 +192,9 @@ func (e *Engine) putPatiently(ctx context.Context, group string, blob []byte) er
 		if asked, _ := mailbox.RetryAfter(err); asked > wait {
 			wait = asked
 		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
+			return &mailbox.BusyError{RetryAfter: wait} // the caller waits it out, past this deadline
+		}
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

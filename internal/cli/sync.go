@@ -308,20 +308,20 @@ func newSyncHomeCmd(s *service.Service) *cobra.Command {
 func newSyncWatchCmd(s *service.Service) *cobra.Command {
 	var o service.WatchOptions
 	cmd := &cobra.Command{
-		Use:   "watch [--interval 5m]",
+		Use:   "watch [--interval <duration>]",
 		Short: "Keep this device current in the foreground: push after local writes, pull on an interval",
 		Long: "Runs until stopped (Ctrl-C or SIGTERM, exit 0), under your own supervisor if you like (systemd,\n" +
 			"launchd, tmux). Pushes a few seconds after a local write (the UI's too), pulls every --interval, and\n" +
 			"backs off while the mailbox fails. Each step is one JSON line on stdout: started, pushed, pulled, error,\n" +
-			"takeover, moved, halted, misbehaving, rotation, removed, stopped. It never prompts and never changes\n" +
-			"membership: a removed device stops it (exit 6, device-removed). One watch runs per vault.",
+			"takeover, moved, joined, waiting, halted, misbehaving, rotation, removed, dropped, stopped. It never prompts\n" +
+			"and never changes membership: a removed device stops it (exit 6, device-removed). One watch runs per vault.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.Events = cmd.OutOrStdout()
 			return s.SyncWatch(cmd.Context(), o)
 		},
 	}
-	cmd.Flags().DurationVar(&o.Interval, "interval", 0, "how often to pull (default 5m, at least 10s)")
+	cmd.Flags().DurationVar(&o.Interval, "interval", service.DefaultWatchInterval, "how often to pull (from 10s to 24h)")
 	return cmd
 }
 

@@ -99,3 +99,31 @@ func TestARetriedPutOfABlobAlreadyThereSyncsItsDirectoryBeforeAcknowledging(t *t
 		t.Error("a blob already there was acknowledged without syncing its directory")
 	}
 }
+
+// A gated folder starts no new call while an earlier one is still stuck: the next one times out at once.
+func TestAGatedFolderNeverPilesUpStalledCalls(t *testing.T) {
+	s := stalled{entered: make(chan struct{}, 4), release: make(chan struct{})}
+	defer close(s.release)
+	gate := &Gate{}
+	box := &Folder{root: t.TempDir(), fs: s, gate: gate}
+	group := strings.Repeat("ab", 32)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, _, err := box.List(ctx, group, ""); done <- err }()
+	<-s.entered
+	cancel()
+	<-done
+	for range 3 {
+		_, _, err := box.List(context.Background(), group, "")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a call while one is stuck = %v", err)
+		}
+	}
+	if len(s.entered) != 0 {
+		t.Errorf("%d more calls reached the stalled file system", len(s.entered))
+	}
+	reopened, err := openGatedFolder(context.Background(), t.TempDir(), s, gate)
+	if reopened != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("opening again through the gate = %v, %v", reopened, err)
+	}
+}

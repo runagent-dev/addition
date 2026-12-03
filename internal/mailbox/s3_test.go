@@ -67,6 +67,8 @@ type fakeS3 struct {
 	failAfterDelete int
 	// conflicts answers this many conditional puts 409 ConditionalRequestConflict.
 	conflicts int
+	// retryAfter goes with every answer fail gives.
+	retryAfter string
 }
 
 type fakeVersion struct {
@@ -94,6 +96,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if f.fail != nil {
 		if code := f.fail(r); code != 0 {
+			if f.retryAfter != "" {
+				w.Header().Set("Retry-After", f.retryAfter)
+			}
 			w.WriteHeader(code)
 			return
 		}

@@ -243,7 +243,9 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 				return "", ctx.Err()
 			}
 			if errors.Is(err, ErrBusy) {
-				return "", err
+				if err := waitOutBusy(ctx, err); err != nil {
+					return "", err
+				}
 			}
 			lastErr = err
 			continue
