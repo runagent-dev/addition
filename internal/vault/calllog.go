@@ -738,15 +738,14 @@ func (o ops) purgeEnd(ctx context.Context, before time.Time) (int64, error) {
 	return end.Int64, err
 }
 
-// purgeBatch removes at most callPurgeBatch of the oldest rows up to end, shrunk so no call loses only some
-// of its events and no call still in flight loses its start, and only once those rows and the head verify.
-// more reports rows left before end.
+// purgeBatch removes at most callPurgeBatch of the oldest rows batchEnd allows, only once those rows and the
+// head verify. more reports rows left before end.
 func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more bool, err error) {
 	var first sql.NullInt64
 	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
 		return 0, false, err
 	}
-	last, err := o.purgeBoundary(ctx, min(end, first.Int64+int64(callPurgeBatch)-1))
+	last, err := o.batchEnd(ctx, first.Int64, end)
 	if err != nil || last < first.Int64 {
 		return 0, false, err
 	}
@@ -770,6 +769,18 @@ func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more boo
 	}
 	_, err = o.appendRow(ctx, CallRecord{Event: CallPurged, PurgedThrough: lastHash, PurgedRows: removed}, head)
 	return removed, last < end, err
+}
+
+// batchEnd is the last row of the batch starting at first. A batch keeps each call whole when it can; one a
+// call is longer than cuts through it, but only among rows this purge removes whole by its end.
+func (o ops) batchEnd(ctx context.Context, first, end int64) (int64, error) {
+	limit := min(end, first+int64(callPurgeBatch)-1)
+	last, err := o.purgeBoundary(ctx, limit)
+	if err != nil || last >= first {
+		return last, err
+	}
+	whole, err := o.purgeBoundary(ctx, end)
+	return min(whole, limit), err
 }
 
 // purgeBoundary moves last down until no call has events on both sides of it and no started row of a
