@@ -1,0 +1,298 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "./App";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+class FakeEventSource {
+  static readonly CLOSED = 2;
+  static last: FakeEventSource | undefined;
+  readyState = 1;
+  private listeners = new Map<string, (() => void)[]>();
+  constructor(readonly url: string) {
+    FakeEventSource.last = this;
+  }
+  addEventListener(name: string, fn: () => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), fn]);
+  }
+  close() {
+    this.readyState = 2;
+  }
+  emit(name: string) {
+    for (const fn of this.listeners.get(name) ?? []) fn();
+  }
+}
+
+const doctor = { ok: true, version: "1.2.3", home: "/data", checks: [], next: null };
+const setup = { initialized: true, can_init: false, problem: null, key_file_supported: true, master_key_from_env: true, secrets_allowed: true };
+
+const call = (id: string, more: object = {}) => ({
+  call_id: id,
+  started_at: "2026-11-20T09:00:00Z",
+  outcome: "finished",
+  app: "gmail",
+  account: "gmail:work",
+  method: "GET",
+  host: "gmail.googleapis.com",
+  path: "/gmail/v1/users/me/messages",
+  status: 200,
+  duration_ms: 12,
+  request_bytes: 0,
+  response_bytes: 15,
+  claimed_agent: "claude-code",
+  ...more,
+});
+
+const xss = `<script>window.pwned = 1</script><img src=x onerror="window.pwned = 1">`;
+
+const details: Record<string, object> = {
+  json: {
+    call_id: "json",
+    outcome: "finished",
+    events: [
+      {
+        id: 1,
+        call_id: "json",
+        event: "started",
+        at: "2026-11-20T09:00:00Z",
+        method: "GET",
+        claimed_agent: "claude-code",
+        details: {
+          path: "/gmail/v1/users/me/messages",
+          query: "q=from:boss",
+          request_headers: { Accept: ["application/json"] },
+          cwd: "/work/repo",
+          parent_process: "claude",
+          parent_pid: 4242,
+        },
+      },
+      {
+        id: 2,
+        call_id: "json",
+        event: "finished",
+        at: "2026-11-20T09:00:01Z",
+        status: 200,
+        details: {
+          response_headers: { "Content-Type": ["application/json"] },
+          response_body: { text: '{"id":"m1","labels":["INBOX"]}', bytes: 30 },
+          attempts: [401, 200],
+        },
+      },
+    ],
+  },
+  binary: {
+    call_id: "binary",
+    outcome: "finished",
+    events: [
+      { id: 3, call_id: "binary", event: "started", at: "2026-11-20T09:00:00Z", details: { path: "/drive/v3/files/x" } },
+      {
+        id: 4,
+        call_id: "binary",
+        event: "finished",
+        at: "2026-11-20T09:00:01Z",
+        status: 200,
+        details: { response_body: { bytes: 2048, sha256: "ab12cd34", binary: true, to_file: true } },
+      },
+    ],
+  },
+  xss: {
+    call_id: "xss",
+    outcome: "finished",
+    events: [
+      { id: 5, call_id: "xss", event: "started", at: "2026-11-20T09:00:00Z", details: { path: "/x" } },
+      {
+        id: 6,
+        call_id: "xss",
+        event: "finished",
+        at: "2026-11-20T09:00:01Z",
+        status: 200,
+        details: { response_headers: { "X-Note": [xss] }, response_body: { text: xss, bytes: xss.length } },
+      },
+    ],
+  },
+};
+
+let pages: Map<string, object>;
+let verification: object;
+let requests: { path: string; background: boolean }[];
+let container: HTMLDivElement;
+let root: Root;
+
+function reply(status: number, body: unknown) {
+  return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
+}
+
+beforeEach(() => {
+  window.location.hash = "#activity";
+  pages = new Map([["", { calls: [call("json"), call("binary", { outcome: "refused", status: 0, reason: "host-not-allowed" })], next: "17" }]]);
+  verification = { ok: true, rows: 8 };
+  requests = [];
+  vi.stubGlobal("EventSource", FakeEventSource);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((path: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      requests.push({ path, background: headers.get("X-Addition-Background") === "1" });
+      if (path === "/api/v1/doctor") return reply(200, doctor);
+      if (path === "/api/v1/accounts") return reply(200, []);
+      if (path === "/api/v1/setup") return reply(200, setup);
+      if (path === "/api/v1/log/verify") return reply(200, verification);
+      if (path.startsWith("/api/v1/log?") || path === "/api/v1/log") {
+        const query = path.slice("/api/v1/log".length).replace(/^\?/, "");
+        return reply(200, pages.get(query) ?? { calls: [], next: null });
+      }
+      const id = decodeURIComponent(path.slice("/api/v1/log/".length));
+      if (path.startsWith("/api/v1/log/") && details[id]) return reply(200, details[id]);
+      return reply(404, { error: { code: "not-found", message: "no such route" } });
+    }),
+  );
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+  window.location.hash = "";
+});
+
+async function settle() {
+  for (let i = 0; i < 20; i++) await act(async () => await Promise.resolve());
+}
+
+async function open() {
+  await act(async () => root.render(<App />));
+  await settle();
+}
+
+const logRequests = () => requests.filter((r) => r.path === "/api/v1/log" || r.path.startsWith("/api/v1/log?"));
+
+function button(label: string): HTMLButtonElement {
+  const found = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+  if (!found) throw new Error(`no button ${label}`);
+  return found;
+}
+
+function field(label: string): HTMLInputElement | HTMLSelectElement {
+  const found = container.querySelector<HTMLInputElement | HTMLSelectElement>(`[aria-label="${label}"]`);
+  if (!found) throw new Error(`no field ${label}`);
+  return found;
+}
+
+async function type(el: HTMLInputElement | HTMLSelectElement, value: string) {
+  const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, value);
+  await act(async () => el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true })));
+}
+
+async function click(el: Element) {
+  await act(async () => (el as HTMLElement).click());
+  await settle();
+}
+
+async function openCall(id: string) {
+  const row = container.querySelector(`[data-call="${id}"]`);
+  if (!row) throw new Error(`no row for ${id}`);
+  await click(row);
+}
+
+test("lists calls newest first with their outcome, and the agent as claimed", async () => {
+  await open();
+  const rows = [...container.querySelectorAll("[data-call]")].map((r) => r.getAttribute("data-call"));
+  expect(rows).toEqual(["json", "binary"]);
+  const text = container.textContent ?? "";
+  expect(text).toContain("finished");
+  expect(text).toContain("refused");
+  expect(text).toContain("host-not-allowed");
+  expect(text).toContain("claimed: claude-code");
+  expect(text).toContain("/gmail/v1/users/me/messages");
+});
+
+test("marks incomplete and start-purged calls", async () => {
+  pages.set("", { calls: [call("open", { outcome: "incomplete", status: 0 }), call("old", { start_purged: true })], next: null });
+  await open();
+  const text = container.textContent ?? "";
+  expect(text).toContain("incomplete");
+  expect(text).toContain("start purged");
+});
+
+test("filters ask the server with the chosen values, and more pages follow the cursor", async () => {
+  pages.set("app=gmail&status=refused&agent=codex&since=2026-11-19", { calls: [call("binary", { outcome: "refused" })], next: null });
+  pages.set("cursor=17", { calls: [call("older")], next: null });
+  await open();
+
+  await click(button("Load more"));
+  expect(logRequests().at(-1)?.path).toBe("/api/v1/log?cursor=17");
+  expect(container.querySelector('[data-call="older"]')).not.toBeNull();
+
+  await type(field("App"), "gmail");
+  await type(field("Outcome"), "refused");
+  await type(field("Agent"), "codex");
+  await type(field("Since"), "2026-11-19");
+  await click(button("Apply"));
+  expect(logRequests().at(-1)?.path).toBe("/api/v1/log?app=gmail&status=refused&agent=codex&since=2026-11-19");
+  const rows = [...container.querySelectorAll("[data-call]")].map((r) => r.getAttribute("data-call"));
+  expect(rows).toEqual(["binary"]);
+});
+
+test("one call shows its request and response, JSON pretty-printed, and the caller as observed", async () => {
+  await open();
+  await openCall("json");
+  const text = container.textContent ?? "";
+  expect(text).toContain("q=from:boss");
+  expect(text).toContain("Accept: application/json");
+  expect(text).toContain("observed");
+  expect(text).toContain("/work/repo");
+  expect(text).toContain("claude (pid 4242)");
+  expect(text).toContain("401 → 200");
+  const pre = [...container.querySelectorAll("pre")].map((p) => p.textContent);
+  expect(pre).toContain(JSON.stringify({ id: "m1", labels: ["INBOX"] }, null, 2));
+});
+
+test("a binary body or one written with -o shows its size and digest only", async () => {
+  await open();
+  await openCall("binary");
+  const text = container.textContent ?? "";
+  expect(text).toContain("2048 bytes");
+  expect(text).toContain("ab12cd34");
+  expect(text).toContain("-o");
+});
+
+test("a logged body is shown as text, never as markup", async () => {
+  await open();
+  await openCall("xss");
+  expect(container.querySelector("script")).toBeNull();
+  expect(container.querySelector("img[onerror]")).toBeNull();
+  expect(container.textContent).toContain(xss);
+  expect((window as { pwned?: number }).pwned).toBeUndefined();
+});
+
+test("live tail reloads on a new call until it is turned off", async () => {
+  await open();
+  const before = logRequests().length;
+  pages.set("", { calls: [call("newest"), call("json")], next: null });
+  await act(async () => FakeEventSource.last?.emit("call-log"));
+  await settle();
+  expect(logRequests().length).toBe(before + 1);
+  expect(logRequests().at(-1)?.background).toBe(true);
+  expect(container.querySelector('[data-call="newest"]')).not.toBeNull();
+
+  await click(field("Live tail"));
+  await act(async () => FakeEventSource.last?.emit("call-log"));
+  await settle();
+  expect(logRequests().length).toBe(before + 1);
+});
+
+test("verify shows whether the chain is intact", async () => {
+  await open();
+  await click(button("Verify"));
+  expect(container.textContent).toContain("intact");
+  expect(container.textContent).toContain("8 rows");
+
+  verification = { ok: false, rows: 0, problem: "the call log was changed outside addition" };
+  await click(button("Verify"));
+  expect(container.textContent).toContain("the call log was changed outside addition");
+});
