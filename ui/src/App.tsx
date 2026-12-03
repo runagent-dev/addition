@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AccountsPage } from "./Accounts";
+import { ActivityPage } from "./Activity";
 import { APIError, eventsURL, getAccounts, getDoctor, getSetup, type Account, type DoctorCheck, type DoctorReport, type Setup } from "./api";
 import { Wizard } from "./Wizard";
 
@@ -15,6 +16,8 @@ interface Overview {
   connected: boolean;
   // changes counts the stream's ready and change events, each a moment the vault may have changed.
   changes: number;
+  // callsLogged counts the stream's call-log events, each a moment a call was logged.
+  callsLogged: number;
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -24,7 +27,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // session is gone, one more check decides: a session the browser has since replaced keeps the page going; else
 // the page shows that the session ended and nothing is loaded or reopened again.
 function useOverview(): Overview {
-  const [state, setState] = useState<Overview>({ session: "loading", connected: false, changes: 0 });
+  const [state, setState] = useState<Overview>({ session: "loading", connected: false, changes: 0, callsLogged: 0 });
   const [stream, setStream] = useState(0);
   const requested = useRef(0);
   const applied = useRef(0);
@@ -122,6 +125,7 @@ function useOverview(): Overview {
       setState((s) => ({ ...s, changes: s.changes + 1 }));
       void load(true);
     });
+    source.addEventListener("call-log", () => setState((s) => ({ ...s, callsLogged: s.callsLogged + 1 })));
     // A lost stream may mean the session ended; a refresh answered 401 says so.
     source.addEventListener("error", () => {
       setState((s) => ({ ...s, connected: false }));
@@ -137,9 +141,9 @@ function useOverview(): Overview {
   return { ...state, reload: () => void load(false) };
 }
 
-type Page = "overview" | "accounts";
+type Page = "overview" | "accounts" | "activity";
 
-const pageOf = (hash: string): Page => (hash === "#accounts" ? "accounts" : "overview");
+const pageOf = (hash: string): Page => (hash === "#accounts" ? "accounts" : hash === "#activity" ? "activity" : "overview");
 
 // usePage follows the page named in the URL's hash, so a reload or a link opens the same page.
 function usePage(): [Page, (page: Page) => void] {
@@ -150,7 +154,7 @@ function usePage(): [Page, (page: Page) => void] {
     return () => window.removeEventListener("hashchange", follow);
   }, []);
   const go = useCallback((next: Page) => {
-    window.location.hash = next === "accounts" ? "#accounts" : "";
+    window.location.hash = next === "overview" ? "" : `#${next}`;
     setPage(next);
   }, []);
   return [page, go];
@@ -242,6 +246,9 @@ export function App() {
             <a href="#accounts" aria-current={page === "accounts" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("accounts"))}>
               Accounts
             </a>
+            <a href="#activity" aria-current={page === "activity" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("activity"))}>
+              Activity
+            </a>
           </nav>
         )}
         {live && <span className={`pill ${overview.connected ? "pill-live" : "pill-off"}`}>{overview.connected ? "Live" : "Reconnecting"}</span>}
@@ -277,6 +284,14 @@ function body(overview: Overview, page: Page, secretsAllowed: boolean) {
           It ends after 30 minutes without use or when the UI stops. Run <code>addition ui</code> again for a new link.
         </SignIn>
       );
+  }
+  if (page === "activity") {
+    return (
+      <>
+        {overview.error && <p className="banner banner-fail">{overview.error}</p>}
+        <ActivityPage callsLogged={overview.callsLogged} />
+      </>
+    );
   }
   if (page === "accounts") {
     return (

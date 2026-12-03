@@ -171,6 +171,19 @@ addition log export -o file.jsonl
 The `export` file is written with mode `0600` and contains the sealed content in plaintext; it is the user's file,
 and the command says so.
 
+### 6.6 The Activity page
+
+The UI session is the human gate (§5), so the page reads the log through the authenticated API, never through a new
+surface. Every answer passes the credential scrubber like any other route.
+
+- `GET /api/v1/log`: `addition log`'s filters (`app`, `account`, `status`, `agent`, `since`, `until`) plus `limit`
+  (1–200, default 50) and `cursor`; answers `{"calls":[…],"next":"<cursor>"|null}`. An unknown parameter is a `400`.
+- `GET /api/v1/log/<call-id>`: `addition log show`; each body's text is capped at 256 KiB once scrubbed, marked
+  `truncated` with `shown_bytes`. An unknown id is a `404`.
+- `GET /api/v1/log/verify`: `{"ok":true,"rows":n}`, or `{"ok":false,"problem":"…"}` for a tampered log.
+- Live tail: the event stream sends `call-log` after a commit that added call-log rows, beside the usual `change`.
+- Bodies are rendered as text only; nothing logged is ever parsed as markup.
+
 ## 7. Remote access
 
 The UI is for your own machine, reached by your own route. Addition runs no relay, tunnel or hosted service.

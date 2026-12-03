@@ -262,7 +262,10 @@ test("a binary body or one written with -o shows its size and digest only", asyn
 });
 
 test("a logged body is shown as text, never as markup", async () => {
+  pages.set("", { calls: [call("xss", { path: xss, reason: xss, claimed_agent: xss })], next: null });
   await open();
+  expect(container.querySelector("script")).toBeNull();
+  expect(container.querySelector("img[onerror]")).toBeNull();
   await openCall("xss");
   expect(container.querySelector("script")).toBeNull();
   expect(container.querySelector("img[onerror]")).toBeNull();

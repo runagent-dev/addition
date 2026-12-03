@@ -208,14 +208,16 @@ type CallQuery struct {
 	// Events, when set, lists the events to return.
 	Events []string
 	// Account, when set, is app:alias or alias, matched against the accounts as the query runs.
-	Account     string
-	CallID      string
-	Provider    string
-	AccountIDs  []int64
-	Agent       string
-	Since       time.Time
-	Until       time.Time
-	AfterID     int64
+	Account    string
+	CallID     string
+	Provider   string
+	AccountIDs []int64
+	Agent      string
+	Since      time.Time
+	Until      time.Time
+	AfterID    int64
+	// BeforeID, when set, keeps rows older than it: a page's cursor.
+	BeforeID    int64
 	Ascending   bool
 	WithDetails bool
 }
@@ -299,6 +301,9 @@ func (q CallQuery) filter() (string, []any) {
 	}
 	if q.AfterID > 0 {
 		add("id > ?", q.AfterID)
+	}
+	if q.BeforeID > 0 {
+		add("id < ?", q.BeforeID)
 	}
 	return strings.Join(clauses, " AND "), args
 }

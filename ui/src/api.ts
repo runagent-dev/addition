@@ -162,3 +162,113 @@ export function removeAccount(a: Account, revoke: boolean, andSiblings: boolean)
   const query = revoke ? (andSiblings ? "?revoke=true&and_siblings=true" : "?revoke=true") : "";
   return request<Removal>("DELETE", accountPath(a.provider, a.alias) + query);
 }
+
+export type Outcome = "finished" | "failed" | "refused" | "incomplete";
+
+export interface CallSummary {
+  call_id: string;
+  started_at: string;
+  outcome: Outcome;
+  app: string;
+  account?: string;
+  operation?: string;
+  method: string;
+  host?: string;
+  path?: string;
+  status?: number;
+  reason?: string;
+  duration_ms: number;
+  request_bytes: number;
+  response_bytes: number;
+  // claimed_agent is whatever ADDITION_AGENT the caller set; nothing checks it.
+  claimed_agent?: string;
+  start_purged?: boolean;
+}
+
+export interface LogPage {
+  calls: CallSummary[];
+  next: string | null;
+}
+
+export interface RecordedBody {
+  text?: string;
+  bytes: number;
+  sha256?: string;
+  truncated?: boolean;
+  binary?: boolean;
+  to_file?: boolean;
+  // shown_bytes is set when the server returned only the first part of the logged text.
+  shown_bytes?: number;
+}
+
+export type HeaderMap = Record<string, string[]>;
+
+export interface CallDetails {
+  path?: string;
+  query?: string;
+  request_headers?: HeaderMap;
+  request_body?: RecordedBody;
+  response_headers?: HeaderMap;
+  response_body?: RecordedBody;
+  cwd?: string;
+  parent_process?: string;
+  parent_pid?: number;
+  reason?: string;
+  error?: string;
+  attempts?: number[];
+}
+
+export interface CallEvent {
+  id: number;
+  call_id: string;
+  event: string;
+  at: string;
+  app?: string;
+  account?: string;
+  operation?: string;
+  method?: string;
+  host?: string;
+  status?: number;
+  duration_ms?: number;
+  claimed_agent?: string;
+  details_withheld?: boolean;
+  details?: CallDetails;
+}
+
+export interface CallDetail {
+  call_id: string;
+  outcome: Outcome;
+  events: CallEvent[];
+}
+
+export interface Verification {
+  ok: boolean;
+  rows: number;
+  problem?: string;
+}
+
+export interface LogFilters {
+  app?: string;
+  account?: string;
+  status?: string;
+  agent?: string;
+  since?: string;
+  until?: string;
+}
+
+const filterKeys = ["app", "account", "status", "agent", "since", "until"] as const;
+
+export function logPath(filters: LogFilters, cursor?: string): string {
+  const query = new URLSearchParams();
+  for (const key of filterKeys) {
+    const value = filters[key]?.trim();
+    if (value) query.set(key, value);
+  }
+  if (cursor) query.set("cursor", cursor);
+  const text = query.toString();
+  return text ? `/api/v1/log?${text}` : "/api/v1/log";
+}
+
+export const getLog = (filters: LogFilters, cursor?: string, background = false) => getJSON<LogPage>(logPath(filters, cursor), background);
+export const getCall = (id: string) => getJSON<CallDetail>(`/api/v1/log/${encodeURIComponent(id)}`, false);
+export const verifyLog = () => getJSON<Verification>("/api/v1/log/verify", false);

@@ -83,6 +83,9 @@ func (s *Server) routes(path string) (methods map[string]handler, found bool) {
 	if state, ok := strings.CutPrefix(path, "/api/v1/connections/"); ok && state != "" && !strings.Contains(state, "/") {
 		return map[string]handler{http.MethodGet: s.connectionStatus(state)}, true
 	}
+	if path == "/api/v1/log" || strings.HasPrefix(path, "/api/v1/log/") {
+		return s.logRoutes(path)
+	}
 	return s.accountRoutes(path)
 }
 
@@ -148,6 +151,11 @@ func ownChecksOnly(report service.DoctorReport) service.DoctorReport {
 // provider once echoed into a stored field cannot carry a token out. The values in also, which the vault may
 // not hold (a token the provider refused), are scrubbed too, and so is an error's message.
 func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, err error, also ...string) {
+	s.respondScrubbed(w, r, v, err, nil, also)
+}
+
+// respondScrubbed is respondRedacted that lets after reshape the scrubbed JSON tree before it is sent.
+func (s *Server) respondScrubbed(w http.ResponseWriter, r *http.Request, v any, err error, after func(any), also []string) {
 	if err != nil {
 		respond(w, nil, s.scrubError(r, err, also))
 		return
@@ -168,7 +176,11 @@ func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, 
 		return
 	}
 	redact := func(text string) string { return service.ScrubSecrets(stored(text), also...) }
-	respond(w, redactStrings(tree, redact), nil)
+	tree = redactStrings(tree, redact)
+	if after != nil {
+		after(tree)
+	}
+	respond(w, tree, nil)
 }
 
 // scrubError is err with every credential the vault holds, and also, replaced in its message.
@@ -202,7 +214,7 @@ func redactStrings(v any, redact func(string) string) any {
 }
 
 // events streams server-sent events: ready once the vault is watched, change after any process commits to it,
-// and session-ended when the session idles out.
+// call-log after a commit that logged a call, and session-ended when the session idles out.
 func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 	stream := http.NewResponseController(w)
 	_ = stream.SetReadDeadline(time.Time{})
@@ -215,6 +227,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	polls := 0
+	var lastRow int64
 	_ = s.svc.WatchVault(r.Context(), func(changed bool) error {
 		polls++
 		// A client that stops reading ends its stream, and the vault watcher with it, at this deadline.
@@ -226,9 +239,14 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 			_ = stream.Flush()
 			return errSessionEnded
 		case polls == 1:
+			lastRow, _ = s.svc.LastCallLogRow(r.Context())
 			_, err = fmt.Fprint(w, "event: ready\ndata: {}\n\n")
 		case changed:
 			_, err = fmt.Fprint(w, "event: change\ndata: {\"topic\":\"vault\"}\n\n")
+			if row, rowErr := s.svc.LastCallLogRow(r.Context()); err == nil && rowErr == nil && row != lastRow {
+				lastRow = row
+				_, err = fmt.Fprint(w, "event: call-log\ndata: {\"topic\":\"call-log\"}\n\n")
+			}
 		case polls%keepAliveEvery == 0:
 			_, err = fmt.Fprint(w, ": keep-alive\n\n")
 		}

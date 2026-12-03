@@ -184,7 +184,10 @@ the `doctor` report and your accounts, updated live while agents work. Its Accou
 do: on first run it creates the vault (keychain or key file), then takes your `client_secret.json` upload, connects
 apps through Google's consent page (the UI itself receives the loopback redirect; from another device you paste the
 address the sign-in tab lands on), stores tokens it has verified, checks, sets defaults and removes accounts, with
-revoking asking first when it would reach other Google apps. It listens on 127.0.0.1 only, and the login
+revoking asking first when it would reach other Google apps. Its Activity page is the call log: filter by app,
+account, outcome, claimed agent or date, watch new calls arrive (live tail), open one call for its full request and
+response (bodies shown as text, JSON indented, binary and `-o` bodies as size and sha256), and verify the hash chain.
+It listens on 127.0.0.1 only, and the login
 link goes to your terminal, works once and expires in 5 minutes; a second `addition ui` gives a new link to the running
 one. From a phone or another machine, forward the port over SSH, or put `tailscale serve --bg <port>` in front of
 `addition ui --port <port> --allow-host <name> --https-proxy`. Like `addition log`, it needs you at a terminal, never an agent.

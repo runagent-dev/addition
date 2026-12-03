@@ -37,6 +37,8 @@ type LogFilter struct {
 	Since   time.Time
 	Until   time.Time
 	Limit   int
+	// Before, when set, lists only calls older than this cursor, which a LogPage's Next gives.
+	Before int64
 }
 
 // LoggedEvent is one call_log row's plain columns.
@@ -158,14 +160,26 @@ func (l *callLogSession) event(r vault.CallRecord) LoggedEvent {
 
 // query turns the filter's app, account and agent into a vault query.
 func (l *callLogSession) query(f LogFilter) vault.CallQuery {
-	return vault.CallQuery{Provider: f.App, Account: f.Account, Agent: f.Agent, Since: f.Since, Until: f.Until}
+	return vault.CallQuery{Provider: f.App, Account: f.Account, Agent: f.Agent, Since: f.Since, Until: f.Until, BeforeID: f.Before}
 }
 
 // CallLog lists calls newest first.
 func (s *Service) CallLog(ctx context.Context, f LogFilter) ([]CallSummary, error) {
+	page, err := s.CallLogPage(ctx, f)
+	return page.Calls, err
+}
+
+// LogPage is one page of calls, newest first; Next is the cursor of the page after it, 0 when there is none.
+type LogPage struct {
+	Calls []CallSummary
+	Next  int64
+}
+
+// CallLogPage lists up to the filter's limit of calls older than its cursor, and the cursor after them.
+func (s *Service) CallLogPage(ctx context.Context, f LogFilter) (LogPage, error) {
 	matches, err := statusMatcher(f.Status)
 	if err != nil {
-		return nil, err
+		return LogPage{}, err
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -173,30 +187,34 @@ func (s *Service) CallLog(ctx context.Context, f LogFilter) ([]CallSummary, erro
 	}
 	l, err := s.openCallLog(ctx)
 	if err != nil {
-		return nil, err
+		return LogPage{}, err
 	}
 	defer l.store.Close()
 	q := l.query(f)
 	q.Events = []string{vault.CallStarted, vault.CallRefused, vault.CallFinished, vault.CallFailed}
-	var out []CallSummary
+	var page LogPage
 	err = l.store.ReadCallLog(ctx, func(v vault.CallLogView) error {
-		calls, err := l.listCalls(ctx, v, q, matches, limit)
+		calls, err := l.listCalls(ctx, v, q, matches, limit+1)
 		if err != nil {
 			return err
 		}
-		out = make([]CallSummary, len(calls))
+		if len(calls) > limit {
+			calls = calls[:limit]
+			page.Next = calls[limit-1].rowID
+		}
+		page.Calls = make([]CallSummary, len(calls))
 		for i, call := range calls {
 			if err := openDetails(ctx, v, &call); err != nil {
 				return err
 			}
-			out[i] = call.CallSummary
+			page.Calls[i] = call.CallSummary
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, vaultError(err)
+		return LogPage{}, vaultError(err)
 	}
-	return out, nil
+	return page, nil
 }
 
 // listCalls picks up to limit calls, newest first, from plain columns only. A closing row whose call still
@@ -235,7 +253,7 @@ func (l *callLogSession) orphan(closing vault.CallRecord) listedCall {
 	call := l.summary(vault.CallRecord{CallID: closing.CallID, CreatedAt: closing.CreatedAt, Provider: closing.Provider,
 		AccountID: closing.AccountID, OperationID: closing.OperationID, Method: closing.Method, Host: closing.Host,
 		ClaimedAgent: closing.ClaimedAgent, Event: vault.CallStarted}, closing)
-	call.firstID, call.StartPurged = 0, true
+	call.firstID, call.rowID, call.StartPurged = 0, closing.ID, true
 	return call
 }
 
@@ -243,11 +261,13 @@ func (l *callLogSession) orphan(closing vault.CallRecord) listedCall {
 type listedCall struct {
 	CallSummary
 	firstID, closingID int64
+	// rowID is the row the call was listed from, the cursor for the calls after it.
+	rowID int64
 }
 
 // summary describes a call from its plain columns: the call's first row (started or refused) and its closing row.
 func (l *callLogSession) summary(first, closing vault.CallRecord) listedCall {
-	call := listedCall{firstID: first.ID, closingID: closing.ID, CallSummary: CallSummary{
+	call := listedCall{firstID: first.ID, closingID: closing.ID, rowID: first.ID, CallSummary: CallSummary{
 		CallID: first.CallID, StartedAt: first.CreatedAt, App: first.Provider, Account: l.accounts[first.AccountID],
 		AccountID: first.AccountID, Operation: first.OperationID, Method: first.Method, Host: first.Host,
 		RequestBytes: first.RequestBytes, ClaimedAgent: first.ClaimedAgent, Outcome: OutcomeIncomplete,
@@ -305,7 +325,7 @@ func statusMatcher(status string) (func(CallSummary) bool, error) {
 // FollowCallLog passes each new event to emit, in order, until ctx ends; ending that way, at any point, is
 // not an error. Only app, account and agent filter it.
 func (s *Service) FollowCallLog(ctx context.Context, f LogFilter, emit func(LoggedEvent) error) error {
-	if f.Status != "" || !f.Since.IsZero() || !f.Until.IsZero() || f.Limit != 0 {
+	if f.Status != "" || !f.Since.IsZero() || !f.Until.IsZero() || f.Limit != 0 || f.Before != 0 {
 		return usageError("--follow takes only --app, --account and --agent")
 	}
 	if err := s.follow(ctx, f, emit); err != nil && ctx.Err() == nil {
@@ -391,6 +411,20 @@ func (s *Service) ShowCall(ctx context.Context, callID string) (CallDetail, erro
 		return CallDetail{}, &Error{Code: "unknown-call", Exit: ExitUsage, Message: "no call with that id is in the log; `addition log` lists them"}
 	}
 	return detail, nil
+}
+
+// LastCallLogRow is the id of the newest call_log row, 0 for an empty log; it only grows as calls are logged.
+func (s *Service) LastCallLogRow(ctx context.Context) (int64, error) {
+	st, err := s.openVault(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer st.Close()
+	id, err := st.LastCallID(ctx)
+	if err != nil {
+		return 0, vaultError(err)
+	}
+	return id, nil
 }
 
 // LogVerification is the result of walking the call log's hash chain.

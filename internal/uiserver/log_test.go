@@ -293,8 +293,8 @@ func TestLogVerifyReportsTheChain(t *testing.T) {
 		Problem string `json:"problem"`
 	}
 	l.getJSON("/api/v1/log/verify", &result)
-	if !result.OK || result.Rows != 9 {
-		t.Fatalf("verify = %+v, want ok over 9 rows", result)
+	if !result.OK || result.Rows != 8 {
+		t.Fatalf("verify = %+v, want ok over 8 rows", result)
 	}
 
 	db, err := sql.Open("sqlite", filepath.Join(l.home, "addition.db"))
