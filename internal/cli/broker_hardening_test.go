@@ -142,3 +142,31 @@ func TestServeNamesItsOwnFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestAStorageFailureAfterACallIsNotARefusal(t *testing.T) {
+	b := newBrokerHarness(t)
+	c := b.unattendedClient()
+	b.api.respond(func(n int, w http.ResponseWriter, r *http.Request) {
+		rawExec(t, b.home, `ALTER TABLE broker_clients RENAME TO broker_clients_gone`)
+		jsonBody(`{"private":"data"}`)(n, w, r)
+	})
+
+	r := c.run("call", "gmail", "GET", profilePath)
+
+	b.wantError(r, ExitUpstreamServer, "broker-error")
+	if r.stdout != "" {
+		t.Errorf("stdout = %q", r.stdout)
+	}
+}
+
+func TestAnExpiredIdentityFreesItsName(t *testing.T) {
+	b := newBrokerHarness(t)
+	b.issue("--allow", "gmail:work", "--name", "ci")
+	b.clock.Advance(16 * time.Minute)
+
+	b.issue("--allow", "gmail:work", "--name", "ci")
+
+	if rows := b.clientRows(); len(rows) != 1 || rows[0]["state"] != "active" {
+		t.Errorf("clients = %v", rows)
+	}
+}
