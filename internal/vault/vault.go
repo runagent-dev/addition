@@ -214,7 +214,7 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db, home: home.path}, nil
+	return &Store{ops: ops{q: thinClientGuard{db}, key: key, vaultID: rec.vaultID, now: env.Now}, db: db, home: home.path}, nil
 }
 
 // OpenReadOnly opens an initialised vault for reading only: it never migrates, removes a file or writes a row,
@@ -265,7 +265,7 @@ func OpenReadOnly(ctx context.Context, env Env) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db, home: home.path}, nil
+	return &Store{ops: ops{q: thinClientGuard{db}, key: key, vaultID: rec.vaultID, now: env.Now}, db: db, home: home.path}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

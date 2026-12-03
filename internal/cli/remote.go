@@ -87,9 +87,10 @@ func newRemoteCmd(s *service.Service) *cobra.Command {
 	logout := &cobra.Command{
 		Use:   "logout [--local]",
 		Short: "End this client's access at the broker and forget its key",
-		Long: "Tell the broker to remove this client, then delete the login here. If the broker cannot be reached the\n" +
-			"login is kept; --local forgets it anyway, and the client then has to be removed on the broker with\n" +
-			"`addition serve clients remove`.",
+		Long: "Tell the broker to remove this client, then delete the login here. The login is deleted only on the\n" +
+			"broker's signed answer: if it cannot be reached, or the request is refused (also when the client was\n" +
+			"already removed there), it is kept. --local forgets it anyway; check on the broker with\n" +
+			"`addition serve clients list` and remove the client if it is still there.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := s.RemoteLogout(cmd.Context(), local)
@@ -99,7 +100,7 @@ func newRemoteCmd(s *service.Service) *cobra.Command {
 			return writeJSON(cmd.OutOrStdout(), res)
 		},
 	}
-	logout.Flags().BoolVar(&local, "local", false, "forget the login even if the broker cannot be reached")
+	logout.Flags().BoolVar(&local, "local", false, "forget the login without the broker's confirmation")
 	cmd.AddCommand(login, logout)
 	return cmd
 }

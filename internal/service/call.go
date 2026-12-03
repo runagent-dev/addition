@@ -217,6 +217,9 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 
 	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct,
 		Connection: f.Connection, Now: s.now}
+	if f.Grant != nil {
+		tokens.Permit = f.Grant.permitExchange
+	}
 	calls.obtained = tokens.Obtained
 	token, err := tokens.Access(ctx)
 	if err != nil {

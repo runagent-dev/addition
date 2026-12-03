@@ -1149,8 +1149,9 @@ the expiry deletes the invite and the pending client.
   newest date pruned, and no request dated at or before the floor is taken, so neither a restart nor a clock set
   back reopens a nonce.
 - A refusal before the seal opens is unsigned: 401 `unauthorized` (unknown, removed, expired or used-up client, bad
-  signature, stale or repeated request), 409 `invite-used`, 413 `too-large`, 421, 429 `busy`. A client treats these
-  as advice only and never deletes its keys on one without being asked to log out.
+  signature, stale or repeated request), 409 `invite-used`, 413 `too-large`, 421, 429 `busy`. Anything on the path
+  can make one, so a client treats it as advice only and never deletes a stored login on it. The broker never
+  answers 403; a client takes one as a proxy's (`broker-error`).
 - The client uses a fresh connection per request, follows no redirect, never retries, and reaches https through
   `HTTPS_PROXY`/`NO_PROXY` like provider calls (loopback http through none). A proxy sees the client id, a time, a
   nonce and sizes; no account, operation or content.
@@ -1173,8 +1174,14 @@ against the accounts as they are at each request:
 - The proxy engine is the one `addition call` uses. Besides the echo guard on the token sent, a response holding any
   other credential the vault knows is withheld (`credential-echo`). A token an API itself creates in a response
   passes, as it would locally.
-- Access ends at once: removal or logout is checked again in the transaction that writes `started`, before a 429
-  or 401 retry, and before the response is sealed.
+- Access ends at once: removal, expiry or logout is checked again in the transaction that writes `started`, under
+  the writer lock before any token exchange (so a 401 renews nothing for an ended client), before a 429 or 401
+  retry, before each `accounts check --live` probe and its identity request, and before the response is sealed.
+- `accounts check --live` reports an account only while its alias still names the granted record; one reassigned
+  during the check is left out, or is `not-granted` when it was named.
+- The operations whose local commands sync (`call`, `accounts` list/show/check) push on the broker before the
+  response is sealed and carry its `sync-pending` or `sync-unavailable` notice, judged for that request alone, in
+  words that name nothing of the broker's.
 - Errors keep their code and exit status. A message that could name a path or another of the broker's records is
   replaced by a fixed one.
 
@@ -1207,12 +1214,17 @@ sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
 - `ADDITION_REMOTE` (set but empty is `invalid-remote`) names the broker without any vault and creates none. If the
   data dir meanwhile holds accounts, a client, a sync group or a stored remote login, the commands above fail with
   `remote-ambiguous` rather than choose.
-- A marked vault refuses to store an account or OAuth client, so a `connect` or UI left running cannot add one.
+- A marked vault refuses to store an account, OAuth client, credential or sync state (database triggers, so every
+  write path), so a `connect`, UI or `sync join` left running cannot add any.
+- Of two `remote login`s running at once, the first to finish is kept; the other fails with `remote-logged-in` and
+  ends its own grant.
 - Output and exit codes match the local commands: stdout is the bytes the broker's command produced, notices and the
   error envelope go to stderr. `-o` is checked before anything is sent and written by the client.
-- `remote logout` ends the client at the broker, then forgets its keys. A broker that answers 401 already does not
-  know it: the keys are forgotten and `broker_confirmed` is false. A broker that cannot be reached is an error that
-  keeps them; `--local` forgets them anyway, leaving the broker to `serve clients remove`.
+- `remote logout` ends the client at the broker, then forgets its keys, and only the broker's sealed and signed
+  answer counts. Anything else is an error that keeps them: a broker that cannot be reached, and a 401, which is
+  unsigned even from the broker that already removed the client. `--local` forgets them anyway
+  (`broker_confirmed` false), leaving the person to check `serve clients list` on the broker. A logout never
+  deletes a login stored after it began (`login-changed`).
 
 **Vault** (migration 009): `broker_state`, `broker_clients`, `broker_invites` (each value sealed with AAD naming
 table and key) and `broker_nonces`; the plain `meta` row `remote_login` marks a thin client. All device-local: never
@@ -1229,15 +1241,19 @@ a started call gets its closing event. A failure of the broker's own storage ans
 `remote-denied`. `remote logout` keeps the login when the broker answers that it could not end it; `--local` is only
 for a stored login, not `ADDITION_REMOTE`.
 
+**Response check.** The scan for other credentials in a response decodes it as a stream and allocates nothing of the
+response's size.
+
 **Limits.** Call request body 8 MiB (`body-too-large`), sealed request 12 MiB, upstream response body 16 MiB
-(`response-too-large`, exit 2). 8 operations in flight, 4 per client, 64 MiB of request bodies in flight; a token
+(`response-too-large`, exit 2). 8 operations in flight, 4 per client, 64 MiB of request bodies in flight; pairing
+requests, unproven until their MAC is read, have places of their own (4, 2 per address); a token
 bucket per address (20 a second, burst 120, a refused credential costs 5) and per client (10 a second, burst 60);
 256 connections, 32 per address; headers 10 s, a request body 1 minute, an operation 5 minutes. 64 accounts a grant,
 16 live invites, 128 clients. `--client-ip-header` as for `mailbox serve`. One log line per request on stderr: time,
 route, status and a shortened client id, never an operation, account or body.
 
 **New errors:** `remote-denied` (3), `not-granted` (6), `remote-logged-in`, `remote-ambiguous`, `invalid-remote`,
-`not-logged-in`, `vault-not-empty`, `broker-not-configured`, `unknown-client`, `client-exists`, `too-many-clients`,
+`not-logged-in`, `login-changed`, `vault-not-empty`, `broker-not-configured`, `unknown-client`, `client-exists`, `too-many-clients`,
 `invite-expired`, `serve-running`, `response-too-large` (2), `broker-mismatch`, `invite-used`, `pairing-denied` (6),
 `broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` (5).
 

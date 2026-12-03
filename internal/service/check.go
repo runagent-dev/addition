@@ -65,10 +65,20 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 		case live && conflict:
 			reason = "alias-conflict" // two accounts claim the alias; neither credential is sent
 		case live:
-			reason = a.liveCheck(ctx, s, acct)
-			if acct, err = a.store.GetAccount(ctx, acct.Provider, acct.Alias); err != nil {
+			if reason, err = a.liveCheck(ctx, s, o.Grant, acct); err != nil {
+				return nil, err
+			}
+			current, err := a.store.GetAccount(ctx, acct.Provider, acct.Alias)
+			if o.Grant != nil && (errors.Is(err, vault.ErrNotFound) || err == nil && current.RecordID != acct.RecordID) {
+				if len(o.Refs) > 0 {
+					return nil, notGranted()
+				}
+				continue // the alias no longer names the granted account
+			}
+			if err != nil {
 				return nil, vaultError(err)
 			}
+			acct = current
 		}
 		cred, found, err := a.credential(ctx, acct)
 		if err != nil {
@@ -134,38 +144,68 @@ func accessTokenState(cred vault.Credential, found bool, now time.Time) string {
 
 const liveOK = "ok"
 
-// liveCheck refreshes the account's token if needed and asks the identity endpoint whether it
-// works. The result is a reason code addition chose, never provider text. The endpoint and the header
-// follow the kind of the one credential read that supplied the token, so a credential replaced
-// meanwhile by another kind is never sent where the old one belonged.
-func (a *accountSession) liveCheck(ctx context.Context, s *Service, acct vault.Account) string {
+// liveCheck gives a reason code addition chose, never provider text. One credential read supplies the token and
+// its kind, which picks the endpoint; it fails only once a grant has ended, and then sends nothing more.
+func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, acct vault.Account) (string, error) {
+	live := func() error {
+		if g == nil {
+			return nil
+		}
+		return g.Live(ctx, a.store)
+	}
+	if err := live(); err != nil {
+		return "", err
+	}
+	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Account: acct, Now: s.now}
+	if g != nil {
+		tokens.Permit = g.permitExchange
+	}
+	token, reason := a.liveToken(ctx, s, tokens)
+	if err := live(); err != nil {
+		return "", err
+	}
+	if reason != "" {
+		return reason, nil
+	}
+	return liveProbe(ctx, s, tokens, token), nil
+}
+
+// liveToken is the account's token, refreshed if needed, or the reason there is none to check.
+func (a *accountSession) liveToken(ctx context.Context, s *Service, tokens *proxy.TokenManager) (token, reason string) {
+	acct := tokens.Account
 	provider, found := a.catalog.Provider(acct.Provider)
 	if found && !a.catalog.Connectable(provider.ID) {
-		return "legacy-account"
+		return "", "legacy-account"
 	}
 	if !found {
-		return "no-identity-endpoint"
+		return "", "no-identity-endpoint"
 	}
 	if a.kindOf(ctx, acct) != vault.KindAPIKey {
 		if refusal := oauthIdentityRefusal(provider, s); refusal != "" {
-			return refusal
+			return "", refusal
 		}
 	}
-	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
+	tokens.Provider = provider
 	if s.d.BeforeLiveToken != nil {
 		s.d.BeforeLiveToken()
 	}
 	token, err := tokens.Access(ctx)
 	if err != nil {
-		return liveTokenReason(err)
+		return "", liveTokenReason(err)
 	}
+	return token, ""
+}
+
+// liveProbe asks the provider whether token works.
+func liveProbe(ctx context.Context, s *Service, tokens *proxy.TokenManager, token string) string {
+	provider := tokens.Provider
 	if tokens.AuthMethod() == vault.KindAPIKey {
-		return liveCheckToken(ctx, s, provider, acct, token)
+		return liveCheckToken(ctx, s, provider, tokens.Account, token)
 	}
 	if refusal := oauthIdentityRefusal(provider, s); refusal != "" {
 		return refusal
 	}
-	_, err = oauth.FetchIdentity(ctx, s.d.HTTPClient, provider, token)
+	_, err := oauth.FetchIdentity(ctx, s.d.HTTPClient, provider, token)
 	return liveIdentityReason(err)
 }
 

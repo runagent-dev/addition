@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,7 +20,7 @@ const (
 	BrokerInvite BrokerKind = "broker_invites"
 )
 
-// ErrRemoteLogin refuses to store an account or OAuth client on a machine that uses a broker.
+// ErrRemoteLogin refuses to store an account, credential or sync state on a machine that uses a broker.
 var ErrRemoteLogin = errors.New("this machine uses a broker and holds no accounts of its own; run `addition remote logout` first")
 
 const (
@@ -145,15 +146,18 @@ func (t *Tx) SetRemoteLogin(ctx context.Context, on bool) error {
 	return err
 }
 
-func (o ops) refuseOnThinClient(ctx context.Context) error {
-	_, err := getMeta(ctx, o.q, metaRemoteLogin)
-	switch {
-	case errors.Is(err, ErrNotFound):
-		return nil
-	case err != nil:
-		return err
+// thinClientRefusal is what migration 009's triggers raise.
+const thinClientRefusal = "thin-client-vault"
+
+// thinClientGuard names a write those triggers refused as ErrRemoteLogin.
+type thinClientGuard struct{ querier }
+
+func (g thinClientGuard) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	res, err := g.querier.ExecContext(ctx, query, args...)
+	if err != nil && strings.Contains(err.Error(), thinClientRefusal) {
+		return res, ErrRemoteLogin
 	}
-	return ErrRemoteLogin
+	return res, err
 }
 
 // LocalState is what a data dir holds of its own, read without the master key.

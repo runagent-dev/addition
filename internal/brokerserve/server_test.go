@@ -511,3 +511,40 @@ func TestRequestsInFlightAreBounded(t *testing.T) {
 		})
 	}
 }
+
+// heldPairing sends a pairing request's headers and never its body, as a slow stranger would; it reports
+// whether the listener asked for the body.
+func (r *rig) heldPairing() bool {
+	r.t.Helper()
+	address := strings.TrimPrefix(r.server.URL, "http://")
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = conn.Close() })
+	request := "POST " + brokerchan.PairPath + " HTTP/1.1\r\nHost: " + address + "\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n"
+	if _, err := io.WriteString(conn, request); err != nil {
+		r.t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return strings.Contains(line, "100 Continue")
+}
+
+func TestSlowPairingRequestsDoNotBlockPairedClients(t *testing.T) {
+	r := newRig(t, brokerserve.Limits{InFlight: 2})
+	remote := r.client()
+	for range 2 {
+		if !r.heldPairing() {
+			t.Fatal("a pairing request was not taken in")
+		}
+	}
+
+	r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusOK)
+
+	if r.heldPairing() {
+		t.Error("one address took a third pairing place")
+	}
+}

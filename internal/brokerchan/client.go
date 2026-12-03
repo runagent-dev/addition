@@ -163,7 +163,7 @@ func (c *Client) send(ctx context.Context, method, path string, header http.Head
 
 func statusError(status int) error {
 	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized: // the broker never answers 403, so one is a proxy's
 		return ErrDenied
 	case http.StatusConflict:
 		return ErrInviteUsed

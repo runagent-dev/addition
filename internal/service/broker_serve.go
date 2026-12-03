@@ -142,8 +142,11 @@ func (b *Broker) Execute(ctx context.Context, access *BrokerAccess, body []byte)
 	if err != nil {
 		return nil, nil, err
 	}
-	response := b.run(ctx, client, request)
-	// A client removed while its operation ran gets nothing of it.
+	one := b.forRequest()
+	defer one.s.Close()
+	response := one.run(ctx, client, request)
+	one.addSyncNotice(ctx, request.Op, &response)
+	// A client removed or expired while its operation ran gets nothing of it.
 	if request.Op != brokerchan.OpLogout {
 		switch err := b.live(client.ID)(context.WithoutCancel(ctx), b.store); {
 		case errors.Is(err, errClientGone):
@@ -153,6 +156,35 @@ func (b *Broker) Execute(ctx context.Context, access *BrokerAccess, body []byte)
 		}
 	}
 	return b.keys.SealResponse(nil, access.Header.Hash(), request.ReplyKey, response)
+}
+
+// forRequest is b with a service of its own, so one request's sync outcome is never another's.
+func (b *Broker) forRequest() *Broker { return &Broker{s: New(b.s.d), store: b.store, keys: b.keys} }
+
+// syncingOps are the operations whose local commands sync and warn about it.
+var syncingOps = map[string]bool{
+	brokerchan.OpCall: true, brokerchan.OpAccountsList: true, brokerchan.OpAccountsShow: true, brokerchan.OpAccountsCheck: true,
+}
+
+// syncNotices word a local command's warnings for a client, with nothing of the broker's own in them.
+var syncNotices = map[string]string{
+	"sync-pending":     "changes may exist only on the broker until a push to its sync mailbox succeeds",
+	"sync-unavailable": "the broker could not reach its sync mailbox in time, so it used its own copy",
+}
+
+// addSyncNotice uploads what the operation changed, as a command does, and passes on what it would warn of.
+func (b *Broker) addSyncNotice(ctx context.Context, op string, response *brokerchan.Response) {
+	if !syncingOps[op] {
+		return
+	}
+	code, _ := b.s.SyncNotice(ctx)
+	if code == "" {
+		return
+	}
+	line := bytes.NewBuffer(response.Notices)
+	if writeJSON(line, map[string]map[string]string{"notice": {"code": code, "message": syncNotices[code]}}) == nil {
+		response.Notices = line.Bytes()
+	}
 }
 
 // spend records the nonce, checks the client again and uses up a single-use identity, in one transaction.
@@ -192,14 +224,14 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 
 var errClientGone = remoteDenied()
 
-// live fails once the client was removed.
+// live fails once the client was removed or its time is over.
 func (b *Broker) live(id string) func(context.Context, BrokerReader) error {
 	return func(ctx context.Context, r BrokerReader) error {
-		_, found, err := r.BrokerValue(ctx, vault.BrokerClient, id)
+		client, found, err := readRecord[clientRecord](ctx, r, vault.BrokerClient, id)
 		if err != nil {
 			return vaultError(err)
 		}
-		if !found {
+		if !found || client.expired(b.s.now()) {
 			return errClientGone
 		}
 		return nil
@@ -384,9 +416,4 @@ func failureFor(err error) *brokerchan.Failure {
 		message = "the broker could not do this (" + typed.Code + "); check it on the broker"
 	}
 	return &brokerchan.Failure{Code: typed.Code, Message: message, Exit: typed.Exit}
-}
-
-// Pushed uploads what an operation changed, as a command does on the broker's own machine.
-func (b *Broker) Pushed(ctx context.Context) {
-	_, _ = b.s.SyncNotice(ctx)
 }

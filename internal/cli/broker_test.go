@@ -537,7 +537,8 @@ func TestRemovalAndLogoutEndAccessAtOnce(t *testing.T) {
 	}
 	b.wantError(b.admin(nil, "serve", "clients", "remove", id), ExitUsage, "unknown-client")
 
-	out := decodeSummary(t, c.mustRun("remote", "logout").stdout)
+	b.wantError(c.run("remote", "logout"), ExitNeedsConnect, "remote-denied")
+	out := decodeSummary(t, c.mustRun("remote", "logout", "--local").stdout)
 	if out["state"] != "logged-out" || out["broker_confirmed"] != false {
 		t.Errorf("logout = %v", out)
 	}

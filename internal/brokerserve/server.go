@@ -43,8 +43,10 @@ type Limits struct {
 	Burst           int
 	ClientPerSecond float64
 	ClientBurst     int
-	// InFlight and PerClient cap requests in progress, in all and from one client; InFlightBytes the request
-	// bodies all of them hold; SealedRequest one body.
+	// Pairing and PairingPerAddress cap unproven pairing requests, which take none of the operations' places.
+	Pairing           int
+	PairingPerAddress int
+	// InFlight and PerClient cap operations in progress; InFlightBytes the bodies they hold; SealedRequest one body.
 	InFlight      int
 	PerClient     int
 	InFlightBytes int64
@@ -64,6 +66,7 @@ func (l Limits) withDefaults() Limits {
 		PerSecond: orDefault(l.PerSecond, 20), Burst: orDefault(l.Burst, 120),
 		ClientPerSecond: orDefault(l.ClientPerSecond, 10), ClientBurst: orDefault(l.ClientBurst, 60),
 		InFlight: orDefault(l.InFlight, 8), PerClient: orDefault(l.PerClient, 4),
+		Pairing: orDefault(l.Pairing, 4), PairingPerAddress: orDefault(l.PairingPerAddress, 2),
 		InFlightBytes: orDefault(l.InFlightBytes, 64<<20), SealedRequest: orDefault(l.SealedRequest, brokerchan.MaxSealedRequest),
 	}
 }
@@ -88,12 +91,12 @@ type Server struct {
 	address *netserve.Rate
 	clients *netserve.Rate
 
-	mu       sync.Mutex
-	inFlight int
-	bytes    int64
-	holding  map[string]int
-	stopped  bool
-	running  sync.WaitGroup
+	mu         sync.Mutex
+	operations places
+	pairing    places
+	bytes      int64
+	stopped    bool
+	running    sync.WaitGroup
 	// stopping ends when the server stops, and ends the operations in flight with it.
 	stopping context.Context
 	stop     context.CancelFunc
@@ -112,7 +115,8 @@ func New(cfg Config) *Server {
 	}
 	limits := cfg.Limits.withDefaults()
 	s := &Server{
-		cfg: cfg, limits: limits, holding: map[string]int{},
+		cfg: cfg, limits: limits,
+		operations: newPlaces(limits.InFlight, limits.PerClient), pairing: newPlaces(limits.Pairing, limits.PairingPerAddress),
 		address: netserve.NewRate(limits.PerSecond, limits.Burst, maxRateKeys),
 		clients: netserve.NewRate(limits.ClientPerSecond, limits.ClientBurst, maxRateKeys),
 		hosts:   map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true},
@@ -253,21 +257,31 @@ func (s *Server) handle(r *http.Request, x *exchange) *refusal {
 	return refused
 }
 
-// admit holds one of a holder's places and reserve bytes of what all bodies may hold.
-func (s *Server) admit(holder string, reserve int64) (func(), bool) {
+// places caps requests in progress, in all and from one holder.
+type places struct {
+	total, each, taken int
+	held               map[string]int
+}
+
+func newPlaces(total, each int) places {
+	return places{total: total, each: each, held: map[string]int{}}
+}
+
+// admit holds one of holder's places in p and reserve bytes of what all bodies may hold.
+func (s *Server) admit(p *places, holder string, reserve int64) (func(), bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.inFlight >= s.limits.InFlight || s.holding[holder] >= s.limits.PerClient || s.bytes+reserve > s.limits.InFlightBytes {
+	if p.taken >= p.total || p.held[holder] >= p.each || s.bytes+reserve > s.limits.InFlightBytes {
 		return nil, false
 	}
-	s.inFlight, s.bytes = s.inFlight+1, s.bytes+reserve
-	s.holding[holder]++
+	p.taken, s.bytes = p.taken+1, s.bytes+reserve
+	p.held[holder]++
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.inFlight, s.bytes = s.inFlight-1, s.bytes-reserve
-		if s.holding[holder]--; s.holding[holder] <= 0 {
-			delete(s.holding, holder)
+		p.taken, s.bytes = p.taken-1, s.bytes-reserve
+		if p.held[holder]--; p.held[holder] <= 0 {
+			delete(p.held, holder)
 		}
 	}, true
 }
@@ -288,7 +302,7 @@ func (s *Server) pair(r *http.Request, x *exchange, addr string) *refusal {
 	if r.ContentLength > brokerchan.MaxPairRequest {
 		return tooLarge
 	}
-	release, ok := s.admit("pair "+addr, brokerchan.MaxPairRequest)
+	release, ok := s.admit(&s.pairing, addr, 0)
 	if !ok {
 		return busy
 	}
@@ -347,7 +361,7 @@ func (s *Server) rpc(r *http.Request, x *exchange) *refusal {
 	if r.ContentLength >= 0 {
 		reserve = r.ContentLength
 	}
-	release, admitted := s.admit(header.Client, reserve)
+	release, admitted := s.admit(&s.operations, header.Client, reserve)
 	if !admitted {
 		return busy
 	}
@@ -364,7 +378,6 @@ func (s *Server) rpc(r *http.Request, x *exchange) *refusal {
 	defer cancel()
 	defer context.AfterFunc(s.stopping, cancel)()
 	sealed, sealedSig, err := s.cfg.Broker.Execute(ctx, access, body)
-	s.cfg.Broker.Pushed(ctx)
 	if refused := refusalFor(err); refused != nil {
 		return refused
 	}

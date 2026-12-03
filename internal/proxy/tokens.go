@@ -33,6 +33,8 @@ type TokenManager struct {
 	BeforeWriterLock func()
 	// BeforeExchange, if set, runs once the writer lock is held and the token endpoint is about to be called.
 	BeforeExchange func()
+	// Permit, if set, is asked under the writer lock before a token exchange; its error refuses it.
+	Permit func(ctx context.Context, tx *vault.Tx) error
 	// AfterAccountRead, if set, runs once Access has chosen the account row and credential it will hand out.
 	AfterAccountRead func()
 
@@ -333,6 +335,11 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if m.Permit != nil {
+			if err := m.Permit(ctx, tx); err != nil {
+				return err
+			}
 		}
 		exchanged = true
 		settle := tx.Settle(ctx)

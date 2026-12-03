@@ -56,6 +56,8 @@ type deps struct {
 	syncTimeout, syncCommandTimeout time.Duration
 	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
 	resolveMailbox                  func(ctx context.Context, location string) (string, error)
+	// brokerHTTPClient is for tests: it stands between a thin client and its broker.
+	brokerHTTPClient *http.Client
 	// brokerReady is for tests: it gets the address `serve` listens on once it does.
 	brokerReady func(url string)
 	// watchJitter replaces the random spread of `sync watch`'s waits.
@@ -106,7 +108,7 @@ func (d deps) serviceDeps() service.Deps {
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
 		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,
-		WatchJitter: d.watchJitter, BeforeWatchStatus: d.beforeWatchStatus,
+		WatchJitter: d.watchJitter, BeforeWatchStatus: d.beforeWatchStatus, BrokerHTTPClient: d.brokerHTTPClient,
 	}
 }
 

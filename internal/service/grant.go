@@ -28,6 +28,8 @@ type Grant struct {
 	Live func(ctx context.Context, r BrokerReader) error
 }
 
+func (g *Grant) permitExchange(ctx context.Context, tx *vault.Tx) error { return g.Live(ctx, tx) }
+
 func remoteDenied() *Error {
 	return &Error{Code: "remote-denied", Exit: ExitNeedsConnect, Message: "the broker refused this client: it was removed, its identity " +
 		"expired or was used up, or the clocks of the two machines differ; ask for a new invite and run `addition remote login`"}
@@ -193,11 +195,11 @@ func (f *Forward) discard() {}
 // withholdSecrets drops a forwarded response holding any credential this vault knows, not only the token sent.
 func (l *callLog) withholdSecrets(ctx context.Context, f *Forward, failure *Error) *Error {
 	secrets := l.secrets(ctx)
-	texts := []string{string(f.stdout.data)}
+	parts := [][]byte{f.stdout.data}
 	if f.File != nil {
-		texts = append(texts, string(f.File.Body), f.File.ContentType)
+		parts = append(parts, f.File.Body, []byte(f.File.ContentType))
 	}
-	clean := !slices.ContainsFunc(texts, func(text string) bool { return secrets.redact(text) != text })
+	clean := !slices.ContainsFunc(parts, secrets.appearsIn)
 	if clean && !l.unsure {
 		return failure
 	}
