@@ -270,5 +270,5 @@ export function logPath(filters: LogFilters, cursor?: string): string {
 }
 
 export const getLog = (filters: LogFilters, cursor?: string, background = false) => getJSON<LogPage>(logPath(filters, cursor), background);
-export const getCall = (id: string) => getJSON<CallDetail>(`/api/v1/log/${encodeURIComponent(id)}`, false);
+export const getCall = (id: string, background = false) => getJSON<CallDetail>(`/api/v1/log/${encodeURIComponent(id)}`, background);
 export const verifyLog = () => getJSON<Verification>("/api/v1/log/verify", false);

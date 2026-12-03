@@ -154,8 +154,8 @@ func (s *Server) respondRedacted(w http.ResponseWriter, r *http.Request, v any, 
 	s.respondScrubbed(w, r, v, err, nil, also)
 }
 
-// respondScrubbed is respondRedacted that lets after reshape the scrubbed JSON tree before it is sent.
-func (s *Server) respondScrubbed(w http.ResponseWriter, r *http.Request, v any, err error, after func(any), also []string) {
+// respondScrubbed is respondRedacted that lets after reshape the scrubbed JSON tree, with the same redact, before it is sent.
+func (s *Server) respondScrubbed(w http.ResponseWriter, r *http.Request, v any, err error, after func(tree any, redact func(string) string), also []string) {
 	if err != nil {
 		respond(w, nil, s.scrubError(r, err, also))
 		return
@@ -178,7 +178,7 @@ func (s *Server) respondScrubbed(w http.ResponseWriter, r *http.Request, v any, 
 	redact := func(text string) string { return service.ScrubSecrets(stored(text), also...) }
 	tree = redactStrings(tree, redact)
 	if after != nil {
-		after(tree)
+		after(tree, redact)
 	}
 	respond(w, tree, nil)
 }
@@ -206,9 +206,11 @@ func redactStrings(v any, redact func(string) string) any {
 			t[i] = redactStrings(t[i], redact)
 		}
 	case map[string]any:
+		scrubbed := make(map[string]any, len(t))
 		for k, e := range t {
-			t[k] = redactStrings(e, redact)
+			scrubbed[redact(k)] = redactStrings(e, redact)
 		}
+		return scrubbed
 	}
 	return v
 }

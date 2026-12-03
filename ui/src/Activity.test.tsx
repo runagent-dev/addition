@@ -116,6 +116,9 @@ const details: Record<string, object> = {
 let pages: Map<string, object>;
 let verification: object;
 let requests: { path: string; background: boolean }[];
+// holding lists paths whose answers wait in held until the test releases them.
+let holding: Set<string>;
+let held: Map<string, () => void>;
 let container: HTMLDivElement;
 let root: Root;
 
@@ -128,29 +131,47 @@ beforeEach(() => {
   pages = new Map([["", { calls: [call("json"), call("binary", { outcome: "refused", status: 0, reason: "host-not-allowed" })], next: "17" }]]);
   verification = { ok: true, rows: 8 };
   requests = [];
+  holding = new Set();
+  held = new Map();
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
     "fetch",
     vi.fn((path: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       requests.push({ path, background: headers.get("X-Addition-Background") === "1" });
-      if (path === "/api/v1/doctor") return reply(200, doctor);
-      if (path === "/api/v1/accounts") return reply(200, []);
-      if (path === "/api/v1/setup") return reply(200, setup);
-      if (path === "/api/v1/log/verify") return reply(200, verification);
-      if (path.startsWith("/api/v1/log?") || path === "/api/v1/log") {
-        const query = path.slice("/api/v1/log".length).replace(/^\?/, "");
-        return reply(200, pages.get(query) ?? { calls: [], next: null });
+      if (holding.has(path)) {
+        const answer = answerFor(path);
+        return new Promise<Response>((resolve) => held.set(path, () => resolve(answer)));
       }
-      const id = decodeURIComponent(path.slice("/api/v1/log/".length));
-      if (path.startsWith("/api/v1/log/") && details[id]) return reply(200, details[id]);
-      return reply(404, { error: { code: "not-found", message: "no such route" } });
+      return answerFor(path);
     }),
   );
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
 });
+
+function answerFor(path: string): Promise<Response> {
+  if (path === "/api/v1/doctor") return reply(200, doctor);
+  if (path === "/api/v1/accounts") return reply(200, []);
+  if (path === "/api/v1/setup") return reply(200, setup);
+  if (path === "/api/v1/log/verify") return reply(200, verification);
+  if (path.startsWith("/api/v1/log?") || path === "/api/v1/log") {
+    const query = path.slice("/api/v1/log".length).replace(/^\?/, "");
+    return reply(200, pages.get(query) ?? { calls: [], next: null });
+  }
+  const id = decodeURIComponent(path.slice("/api/v1/log/".length));
+  if (path.startsWith("/api/v1/log/") && details[id]) return reply(200, details[id]);
+  return reply(404, { error: { code: "not-found", message: "no such route" } });
+}
+
+async function release(path: string) {
+  const answer = held.get(path);
+  if (!answer) throw new Error(`nothing held for ${path}`);
+  held.delete(path);
+  await act(async () => answer());
+  await settle();
+}
 
 afterEach(() => {
   act(() => root.unmount());
@@ -298,4 +319,56 @@ test("verify shows whether the chain is intact", async () => {
   verification = { ok: false, rows: 0, problem: "the call log was changed outside addition" };
   await click(button("Verify"));
   expect(container.textContent).toContain("the call log was changed outside addition");
+});
+
+test("a reconnected event stream refreshes the list in the background", async () => {
+  await open();
+  const before = logRequests().length;
+  pages.set("", { calls: [call("missed"), call("json")], next: null });
+  await act(async () => FakeEventSource.last?.emit("ready"));
+  await settle();
+  expect(logRequests().length).toBeGreaterThan(before);
+  expect(logRequests().at(-1)?.background).toBe(true);
+  expect(container.querySelector('[data-call="missed"]')).not.toBeNull();
+});
+
+test("new filters drop the old cursor and any answer for the old filters", async () => {
+  await open();
+  expect(button("Load more").disabled).toBe(false);
+  pages.set("app=drive", { calls: [call("drive1", { app: "google-drive" })], next: null });
+  holding.add("/api/v1/log").add("/api/v1/log?app=drive");
+
+  await act(async () => FakeEventSource.last?.emit("call-log"));
+  await type(field("App"), "drive");
+  await click(button("Apply"));
+  const more = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Load more");
+  expect(more === undefined || more.disabled).toBe(true);
+
+  await release("/api/v1/log?app=drive");
+  await release("/api/v1/log");
+  const rows = [...container.querySelectorAll("[data-call]")].map((r) => r.getAttribute("data-call"));
+  expect(rows).toEqual(["drive1"]);
+  expect([...container.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Load more")).toBe(false);
+});
+
+test("an open call still in flight refreshes on new log events until it closes", async () => {
+  const started = (details.json as { events: object[] }).events[0];
+  const finished = (details.json as { events: object[] }).events[1];
+  details.open = { call_id: "open", outcome: "incomplete", events: [started] };
+  pages.set("", { calls: [call("open", { outcome: "incomplete", status: 0 })], next: null });
+  await open();
+  await openCall("open");
+  expect(container.textContent).toContain("Only the start was logged");
+
+  details.open = { call_id: "open", outcome: "finished", events: [started, finished] };
+  await act(async () => FakeEventSource.last?.emit("call-log"));
+  await settle();
+  expect(container.textContent).not.toContain("Only the start was logged");
+  expect(container.textContent).toContain("401 → 200");
+
+  const shown = requests.filter((r) => r.path === "/api/v1/log/open").length;
+  await act(async () => FakeEventSource.last?.emit("call-log"));
+  await settle();
+  expect(requests.filter((r) => r.path === "/api/v1/log/open").length).toBe(shown);
+  delete details.open;
 });

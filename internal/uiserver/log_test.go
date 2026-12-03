@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/runagent-dev/addition/internal/service"
+	"github.com/runagent-dev/addition/internal/uiserver"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
@@ -24,7 +26,7 @@ type logFixture struct {
 	account int64
 }
 
-func newLogFixture(t *testing.T) *logFixture {
+func newLogFixture(t *testing.T, tweaks ...func(*uiserver.Config)) *logFixture {
 	t.Helper()
 	l := &logFixture{fixture: newFixture(t)}
 	st := l.store()
@@ -34,7 +36,7 @@ func newLogFixture(t *testing.T) *logFixture {
 		t.Fatal(err)
 	}
 	l.account = acct.ID
-	l.srv = l.serve(l.config(), false)
+	l.srv = l.serve(l.config(tweaks...), false)
 	l.b = newBrowser(t, l.srv)
 	l.b.login(l.code())
 	return l
@@ -393,5 +395,86 @@ func TestEventsSignalACallLoggedByAnotherProcess(t *testing.T) {
 	case ev := <-events:
 		t.Errorf("unexpected event %+v after a write that logged no call", ev)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestLogScrubsHeaderNamesAndJSONEscapedTokens(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t)
+	var escaped strings.Builder
+	for _, r := range testAccessToken {
+		escaped.WriteString(fmt.Sprintf(`\u%04x`, r))
+	}
+	half := `\u0079` + testAccessToken[1:]
+	body := `{"all":"` + escaped.String() + `","half":"` + half + `","` + escaped.String() + `":1}`
+	l.log(loggedCall{id: "esc", account: l.account, closing: vault.CallFinished, status: 200,
+		request:  service.CallDetails{RequestHeaders: http.Header{"X-" + testAccessToken: {"v"}}},
+		response: &service.RecordedBody{Text: body, Bytes: int64(len(body))}})
+
+	var call callDetail
+	raw := l.getJSON("/api/v1/log/esc", &call)
+	text := call.Events[1].Details.ResponseBody.Text
+	var decoded any
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		t.Fatalf("the scrubbed body is no longer JSON: %v", err)
+	}
+	pretty, _ := json.MarshalIndent(decoded, "", "  ")
+	assertNoSecret(t, "the body once decoded", string(pretty))
+	if strings.Contains(raw, escaped.String()) || strings.Contains(raw, half) {
+		t.Errorf("an escaped token came back: %s", raw)
+	}
+	for name := range call.Events[0].Details.RequestHeaders {
+		if !strings.Contains(name, "[redacted]") {
+			t.Errorf("header name %q, want the token in it redacted", name)
+		}
+	}
+}
+
+func TestLogQueryErrorsAreStrictAndEchoNothing(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t)
+	const marker = "MARKER-7f3a"
+	for _, query := range []string{
+		"?" + marker + "=1", "?app=" + marker + "&app=x", "?status=" + marker, "?since=" + marker, "?until=" + marker,
+		"?limit=" + marker, "?cursor=" + marker, "?app=%zz" + marker, "?app=a;" + marker + "=b",
+		"?cursor=+5", "?cursor=05", "?limit=+2", "?limit=02", "?cursor=0", "?app=a&app=a",
+	} {
+		resp := l.b.get("/api/v1/log" + query)
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, `"usage"`) {
+			t.Errorf("%s: status %d, body %s; want 400 usage", query, resp.StatusCode, body)
+		}
+		if strings.Contains(body, marker) || strings.Contains(body, "zz") {
+			t.Errorf("%s: the error repeats the query: %s", query, body)
+		}
+	}
+}
+
+func TestLogReadsNeverPruneAnExpiredLog(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t, func(c *uiserver.Config) { c.IdleTimeout = 365 * 24 * time.Hour })
+	l.seedFilters()
+	db, err := sql.Open("sqlite", filepath.Join(l.home, "addition.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	state := func() string {
+		var rows, last int
+		var head string
+		if err := db.QueryRow(`SELECT count(*), coalesce(max(id), 0), (SELECT value FROM meta WHERE key = 'call_log_head') FROM call_log`).Scan(&rows, &last, &head); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(rows, last, head)
+	}
+	before := state()
+	l.clock.Advance(200 * 24 * time.Hour)
+	for _, path := range []string{"/api/v1/log", "/api/v1/log/a", "/api/v1/log/verify", "/api/v1/log?app=gmail"} {
+		if resp := l.b.get(path); resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d", path, resp.StatusCode)
+		}
+	}
+	if after := state(); after != before {
+		t.Errorf("reading an expired log changed it: %s, was %s", after, before)
 	}
 }

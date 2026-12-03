@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/runagent-dev/addition/internal/catalog"
@@ -162,6 +164,48 @@ func (l *callLog) secrets(ctx context.Context, sent ...string) []string {
 
 var percentEscape = regexp.MustCompile(`%[0-9A-F]{2}`)
 
+// jsonForms are the spellings a JSON string may give secret: escaped as encoders do (HTML characters, non-ASCII,
+// `\/`), or every character as \uXXXX, in either hex case.
+func jsonForms(secret string) []string {
+	var forms []string
+	for _, escapeHTML := range []bool{true, false} {
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(escapeHTML)
+		_ = enc.Encode(secret)
+		encoded := strings.TrimSuffix(strings.TrimSpace(b.String()), `"`)[1:]
+		forms = append(forms, encoded, asciiOnly(encoded, "%04x"), asciiOnly(encoded, "%04X"))
+	}
+	for _, hex := range []string{"%04x", "%04X"} {
+		var all strings.Builder
+		for _, unit := range utf16.Encode([]rune(secret)) {
+			all.WriteString(`\u` + fmt.Sprintf(hex, unit))
+		}
+		forms = append(forms, all.String())
+	}
+	for _, form := range forms {
+		if strings.Contains(form, "/") {
+			forms = append(forms, strings.ReplaceAll(form, "/", `\/`))
+		}
+	}
+	return forms
+}
+
+// asciiOnly escapes every non-ASCII character of an encoded JSON string as \uXXXX, as ensure_ascii encoders do.
+func asciiOnly(encoded, hex string) string {
+	var b strings.Builder
+	for _, r := range encoded {
+		if r < utf8.RuneSelf {
+			b.WriteRune(r)
+			continue
+		}
+		for _, unit := range utf16.Encode([]rune{r}) {
+			b.WriteString(`\u` + fmt.Sprintf(hex, unit))
+		}
+	}
+	return b.String()
+}
+
 // secretForms is each secret raw, query-escaped and path-escaped, with upper- and lower-case percent-encoding.
 func secretForms(secrets []string) []string {
 	var forms []string
@@ -169,7 +213,7 @@ func secretForms(secrets []string) []string {
 		if secret == "" {
 			continue
 		}
-		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+		for _, form := range append([]string{secret, url.QueryEscape(secret), url.PathEscape(secret)}, jsonForms(secret)...) {
 			lower := percentEscape.ReplaceAllStringFunc(form, strings.ToLower)
 			for _, f := range []string{form, lower} {
 				if !slices.Contains(forms, f) {

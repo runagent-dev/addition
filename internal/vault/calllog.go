@@ -226,6 +226,9 @@ const callColumns = `id, call_id, event, account_id, provider, operation_id, met
 	request_bytes, response_bytes, request_truncated, response_truncated, claimed_agent, created_at,
 	purged_through, purged_rows, details_withheld, sealed, prev_hash, row_hash`
 
+// plainCallColumns are callColumns without the sealed details, for reads that need only the plain columns.
+var plainCallColumns = strings.Replace(callColumns, "sealed,", "'' AS sealed,", 1)
+
 // CallEvents passes each matching row to fn, newest first unless q.Ascending, until fn returns false.
 func (o ops) CallEvents(ctx context.Context, q CallQuery, fn func(CallRecord) bool) error {
 	where, args := q.filter()
@@ -233,7 +236,11 @@ func (o ops) CallEvents(ctx context.Context, q CallQuery, fn func(CallRecord) bo
 	if q.Ascending {
 		order = "ASC"
 	}
-	rows, err := o.q.QueryContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE `+where+` ORDER BY id `+order, args...)
+	columns := plainCallColumns
+	if q.WithDetails {
+		columns = callColumns
+	}
+	rows, err := o.q.QueryContext(ctx, `SELECT `+columns+` FROM call_log WHERE `+where+` ORDER BY id `+order, args...)
 	if err != nil {
 		return err
 	}
@@ -324,7 +331,7 @@ func scanCall(row scanner) (storedCall, error) {
 
 // ClosingCall is a call's newest finished or failed row, whatever its time; found is false for none.
 func (o ops) ClosingCall(ctx context.Context, callID string) (r CallRecord, found bool, err error) {
-	row, err := scanCall(o.q.QueryRowContext(ctx, `SELECT `+callColumns+` FROM call_log WHERE call_id = ? AND event IN (?, ?)
+	row, err := scanCall(o.q.QueryRowContext(ctx, `SELECT `+plainCallColumns+` FROM call_log WHERE call_id = ? AND event IN (?, ?)
 		ORDER BY id DESC LIMIT 1`, callID, CallFinished, CallFailed))
 	if errors.Is(err, sql.ErrNoRows) {
 		return CallRecord{}, false, nil

@@ -89,6 +89,8 @@ type Deps struct {
 	MaxRequestBody int64
 	// LocalFiles lets callers name local files to write, as `call -o` does; an HTTP caller leaves it false.
 	LocalFiles bool
+	// ReadOnlyCallLog keeps reads of the call log from pruning it, so a caller that only reads, like the UI, never writes.
+	ReadOnlyCallLog bool
 	// LinkInDirectory publishes a file without replacing one; tests swap it for a file system without hard links.
 	LinkInDirectory func(dir *os.Root, oldName, newName string) error
 }
@@ -110,6 +112,26 @@ type Service struct {
 	// givenBucket is the bucket credentials this command was given explicitly (--s3-credentials), by location:
 	// for this command they win over the environment.
 	givenBucket sync.Map
+	// redactor keeps the vault's secrets in every form between calls to Redactor, until the vault changes.
+	redactor redactorCache
+	// hooks let internal tests count expensive reads.
+	hooks testHooks
+}
+
+type testHooks struct {
+	secretsLoaded func()
+	detailsOpened func()
+}
+
+func (h testHooks) count(hook func()) {
+	if hook != nil {
+		hook()
+	}
+}
+
+// Close releases what the service keeps open between calls; a service that is still used reopens it.
+func (s *Service) Close() {
+	s.redactor.reset()
 }
 
 // New returns a Service over d, filling unset limits with their defaults.

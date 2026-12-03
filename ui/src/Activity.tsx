@@ -27,11 +27,14 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
   const [loading, setLoading] = useState(true);
   const [tail, setTail] = useState(true);
   const [selected, setSelected] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // latest numbers each first-page load; an answer, or a further page, from before the newest load is dropped.
   const latest = useRef(0);
 
-  // load replaces the list with the newest page; only the answer to the newest request is shown.
+  // load replaces the list with the newest first page; a load for new filters drops the old cursor at once.
   const load = useCallback(async (wanted: LogFilters, background: boolean) => {
     const seq = ++latest.current;
+    if (!background) setNext(null);
     try {
       const page = await getLog(wanted, undefined, background);
       if (seq !== latest.current) return;
@@ -57,8 +60,9 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
   }, [callsLogged]);
 
   const more = async () => {
-    if (!next) return;
-    const seq = ++latest.current;
+    if (!next || loadingMore) return;
+    const seq = latest.current;
+    setLoadingMore(true);
     try {
       const page = await getLog(filters, next);
       if (seq !== latest.current) return;
@@ -66,15 +70,18 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
       setNext(page.next);
     } catch (e) {
       if (seq === latest.current) setError(message(e));
+    } finally {
+      setLoadingMore(false);
     }
   };
 
   const apply = (e: FormEvent) => {
     e.preventDefault();
+    setNext(null);
     setFilters({ ...draft });
   };
 
-  if (selected) return <CallView id={selected} onBack={() => setSelected(null)} />;
+  if (selected) return <CallView id={selected} callsLogged={callsLogged} onBack={() => setSelected(null)} />;
 
   return (
     <section className="card activity">
@@ -120,7 +127,7 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
         </ul>
       )}
       {next && (
-        <button type="button" onClick={() => void more()}>
+        <button type="button" onClick={() => void more()} disabled={loadingMore}>
           Load more
         </button>
       )}
@@ -212,19 +219,30 @@ function VerifyChain() {
   );
 }
 
-function CallView({ id, onBack }: { id: string; onBack: () => void }) {
+// CallView shows one call, and fetches it again on each newly logged event while it has no closing event yet.
+function CallView({ id, callsLogged, onBack }: { id: string; callsLogged: number; onBack: () => void }) {
   const [call, setCall] = useState<CallDetail>();
   const [error, setError] = useState<string>();
+  const [refreshes, setRefreshes] = useState(0);
   useEffect(() => {
     let current = true;
-    getCall(id).then(
+    getCall(id, refreshes > 0).then(
       (answer) => current && setCall(answer),
       (e) => current && setError(message(e)),
     );
     return () => {
       current = false;
     };
-  }, [id]);
+  }, [id, refreshes]);
+
+  const inFlight = useRef(true);
+  inFlight.current = !call || call.outcome === "incomplete";
+  const seen = useRef(callsLogged);
+  useEffect(() => {
+    if (callsLogged === seen.current) return;
+    seen.current = callsLogged;
+    if (inFlight.current) setRefreshes((n) => n + 1);
+  }, [callsLogged]);
   return (
     <section className="card activity">
       <div className="activity-head">

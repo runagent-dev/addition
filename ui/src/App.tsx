@@ -16,7 +16,7 @@ interface Overview {
   connected: boolean;
   // changes counts the stream's ready and change events, each a moment the vault may have changed.
   changes: number;
-  // callsLogged counts the stream's call-log events, each a moment a call was logged.
+  // callsLogged counts the stream's call-log and ready events: a call was logged, or one may have been missed.
   callsLogged: number;
 }
 
@@ -118,7 +118,7 @@ function useOverview(): Overview {
     events.current = source;
     source.addEventListener("ready", () => {
       backoff.current.reset();
-      setState((s) => ({ ...s, connected: true, changes: s.changes + 1 }));
+      setState((s) => ({ ...s, connected: true, changes: s.changes + 1, callsLogged: s.callsLogged + 1 }));
       void load(true);
     });
     source.addEventListener("change", () => {

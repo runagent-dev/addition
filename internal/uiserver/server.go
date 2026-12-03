@@ -62,6 +62,7 @@ func (c Config) withDefaults() Config {
 		c.Service.Env.Now = time.Now
 	}
 	c.Service.LocalFiles = false
+	c.Service.ReadOnlyCallLog = true
 	c.Service.Sync = false
 	c.Service.Prompter = nil
 	c.Service.Terminal = nil
@@ -119,6 +120,9 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	s.app = appHandler(assets)
 	return s, nil
 }
+
+// Close releases what the server's service keeps open between requests.
+func (s *Server) Close() { s.svc.Close() }
 
 // hostname is the canonical name in a Host header or allow-list entry: lower case, without port, brackets or
 // trailing dot, and an IP in its compressed form.

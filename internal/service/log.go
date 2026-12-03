@@ -112,9 +112,11 @@ func (s *Service) openCallLog(ctx context.Context) (*callLogSession, error) {
 		return nil, err
 	}
 	// A busy or tampered log is not pruned now; reading it still works, and `log verify` reports a tamper.
-	if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) && !errors.Is(err, vault.ErrCallLogTampered) {
-		_ = st.Close()
-		return nil, vaultError(err)
+	if !s.d.ReadOnlyCallLog {
+		if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) && !errors.Is(err, vault.ErrCallLogTampered) {
+			_ = st.Close()
+			return nil, vaultError(err)
+		}
 	}
 	l := &callLogSession{store: st}
 	if err := l.loadAccounts(ctx); err != nil {
@@ -204,7 +206,7 @@ func (s *Service) CallLogPage(ctx context.Context, f LogFilter) (LogPage, error)
 		}
 		page.Calls = make([]CallSummary, len(calls))
 		for i, call := range calls {
-			if err := openDetails(ctx, v, &call); err != nil {
+			if err := openDetails(ctx, v, &call, s.hooks); err != nil {
 				return err
 			}
 			page.Calls[i] = call.CallSummary
@@ -283,11 +285,12 @@ func (l *callLogSession) summary(first, closing vault.CallRecord) listedCall {
 }
 
 // openDetails adds what only the sealed details hold: the path, and why a call was refused or failed.
-func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall) error {
+func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall, hooks testHooks) error {
 	for _, id := range []int64{call.firstID, call.closingID} {
 		if id == 0 {
 			continue
 		}
+		hooks.count(hooks.detailsOpened)
 		raw, err := v.CallDetails(ctx, id)
 		if err != nil {
 			return err
@@ -302,6 +305,12 @@ func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall) err
 		}
 	}
 	return nil
+}
+
+// ValidLogStatus reports whether status is one a log filter takes.
+func ValidLogStatus(status string) bool {
+	_, err := statusMatcher(status)
+	return err == nil
 }
 
 // statusMatcher reads --status: an HTTP status, a class such as 4xx, or an outcome.

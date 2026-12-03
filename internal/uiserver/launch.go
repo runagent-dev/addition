@@ -360,6 +360,7 @@ func (i *Instance) Serve(ctx context.Context) error {
 	case <-streamsEnded:
 	case <-grace.C:
 	}
+	i.server.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
