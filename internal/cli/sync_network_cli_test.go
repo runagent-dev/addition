@@ -68,7 +68,7 @@ func TestTwoMachinesPairOverMailboxServeThroughTheCLI(t *testing.T) {
 		t.Fatalf("a refused init stored %v", entries)
 	}
 	s.initSyncAt(base, s.setupCode(srv))
-	s.joinMailbox = nil // the invite code carries the mailbox's address
+	s.codeNamesMailbox = true
 	s.pairOther()
 	rows := decodeJSON[[]accountRow](t, s.runAt(s.other, "accounts", "list"))
 	if len(rows) != 3 {
@@ -85,7 +85,7 @@ func TestTwoMachinesPairOverMailboxServeThroughTheCLI(t *testing.T) {
 func TestAMailboxURLMustBeHTTPSOffLoopback(t *testing.T) {
 	s := newSyncHarness(t)
 	s.atTerminal()
-	s.wantError(s.run("sync", "init", "--mailbox", "http://mailbox.example:8789"), ExitUsage, "insecure-mailbox")
+	s.wantError(s.run("sync", "init", "--mailbox", "http://mailbox.example:8789"), ExitUsage, "invalid-mailbox")
 	s.atTerminal()
 	s.wantError(s.run("sync", "init", "--mailbox", "s3://bucket?region=us-east-1&endpoint=http%3A%2F%2Fminio.lan"), ExitUsage, "invalid-mailbox")
 }
@@ -162,7 +162,7 @@ func TestSyncOverAnS3BucketKeepsItsCredentialsSealedOnTheDevice(t *testing.T) {
 		return lookup(key)
 	}
 	s.initSyncAt(location)
-	s.joinMailbox = nil
+	s.codeNamesMailbox = true
 	s.pairOther()
 	if rows := decodeJSON[[]accountRow](t, s.runAt(s.other, "accounts", "list")); len(rows) != 3 {
 		t.Fatalf("the new machine has %d accounts", len(rows))
@@ -212,7 +212,7 @@ func TestSyncMoveThroughTheCLIAndTheOtherMachineRejoins(t *testing.T) {
 	if status["role"] != "moved" || !strings.Contains(strings.Join(anyStrings(status["warnings"]), "\n"), "sync join") {
 		t.Fatalf("the other machine after the move = %v", status)
 	}
-	s.joinMailbox = nil
+	s.codeNamesMailbox = true
 	s.pairOther()
 	status = decodeSummary(t, s.runAt(s.other, "sync", "status").stdout)
 	if status["role"] != "member" || status["group"] != out["group"] {
