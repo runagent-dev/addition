@@ -750,6 +750,83 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
   (docs.slack.dev, using token rotation). Without it Slack issues no refresh token and the access token never expires,
   so such accounts sync like any non-refreshable credential. `auth.revoke` revokes the one access token it is given.
 
+### 5.10 What S1d pins
+
+S1d adds the network mailboxes (`internal/mailbox`: `Remote`, `S3`; `internal/mailboxserve`) and `sync move`
+(`internal/syncengine/move.go`). `shared/test-fixtures/mailbox_request.yaml` pins the request signature, the invite
+token and a SigV4 vector, made independently of the Go code.
+
+- **Locations:** a path is a folder; `https://host[:port][/prefix]` is `mailbox serve` (or H1), `http://` only on
+  loopback (`invalid-mailbox` otherwise); `s3://bucket[/prefix]?region=…[&endpoint=https://…][&style=path|virtual]`
+  is a bucket (endpoint https, or http on loopback; no other query key, so no credential, fits). The chain's mailbox
+  label is `folder` for a folder and the location itself otherwise, and an invite code carries it for a network
+  mailbox or a bucket, so `sync join` needs no `--mailbox` there.
+- **Requests:** every request carries `Addition-Date` (unix ms) and `Addition-Nonce` (16 random bytes, hex), and any
+  of: `Addition-Device: <id> <base64 sig>`, `Addition-Recovery: <base64 sig>`, `Addition-Invite: <hex token>`,
+  `Addition-Setup: <code>`. A signature is Ed25519 over `"addition-mailbox-request/v1"` NUL the compact JSON of
+  `{v, method, path, query, date, nonce, body, signer}`: the API path from `/v1` on (a proxy's prefix is not part of
+  it), the raw query, the hex SHA-256 of the body, and the device id or `recovery`. The server takes a request
+  only within 5 minutes of its clock, never dated before the server started (its seen nonces live in memory, so a
+  restart refuses whatever it could not remember), with a nonce it has not seen; the nonce is kept only once a
+  credential checked out.
+- **API:** `PUT /v1/groups/{g}/blobs/{name}` (201 stored, 200 already there), `GET /v1/groups/{g}/blobs?after=<n>`
+  (`{names, next, more}`, in arrival order: the cursor is a position), `GET …/blobs/{name}`, `POST /v1/groups/{g}/invites`
+  (`{token_hash, expires_at}`), `DELETE /v1/groups/{g}`. 401 is no valid credential (and costs the client five
+  requests of its rate), 403 a credential that may not do this, 404 an unknown group or blob, 413 a blob over 1 MiB,
+  429 the rate limit, 507 a full group or server. The client maps 401 and 403 to `mailbox-denied`.
+- **Who may do what**, decided per request from the group's own chain (resolved by the server, never trusted from a
+  client): a confirmed member on the head, or the recovery key, reads and writes everything; a device any valid change
+  ever listed (pending, removed) lists and reads the membership changes only, and a pending one may post its own signed
+  acceptance; a live invite token lists and reads the changes and posts one join request and one acceptance; only the
+  head's primary registers an invite (expiry at most an hour ahead, 32 live per group) or deletes the group (the
+  recovery key may too). Anyone authenticated may publish a membership change that is valid on the stored chain, since
+  it is signed; nothing else is stored unless its `t` is `change`, `op`, `join` or `accept`, a change that is not
+  valid is refused, and the same bytes again are always a 200, so a retry after a lost answer never fails or
+  duplicates.
+- **Setup code:** 20 random bytes, base32 in groups of four, made at every start and replacing the last, valid one
+  hour and once: it lets one `PUT` of a valid create change whose hash is the group id create that group (64 groups at
+  most). It goes to `mailbox serve`'s terminal, or with none to `<dir>/setup-code` (0600), never stdout or the log.
+  `sync init` and `sync move` ask for it at the terminal.
+- **Invite token:** `HKDF-SHA256(ikm = the invite's 16-byte secret, no salt, info = "addition-sync-invite-token/v1",
+  32 bytes)`; the primary registers `hex(sha256(token))` when it makes the invite, and the joining device keeps the token
+  sealed with its join request (sync state) until it is enrolled, after which its own key reads the chain.
+- **Storage:** the folder layout under `--dir` (`<group>/<blob>`, written with the folder mailbox's durability rules),
+  plus `<group>/.index` (each blob's name and kind in arrival order, appended and synced after the blob) and
+  `<group>/.invites` (replaced by a synced rename). A blob on disk the index lacks (a crash between the two, a blob
+  restored by hand) is checked against its name and indexed on the next access. Limits: 1 MiB a blob, 256 MiB a
+  group, a token bucket of 20 requests a second with a burst of 600 per client address.
+- **Log:** one line per request: time, method, the route with group and blob ids cut to 8 characters, status, and
+  which credentials checked out (`device <id8>`, `recovery`, `invite`, `setup`). Never a body, a header or a key.
+- **Listening:** loopback by default; off loopback only on one IP with `--allow-host` for each name (any other `Host` is
+  421) and TLS: `--tls-cert`/`--tls-key` (TLS 1.2 at least), or `--plain-http` behind a TLS proxy or on an encrypted
+  network. Timeouts: headers 10 s, a request a minute; headers at most 16 KiB. `--dir` must not nest with the data dir.
+- **Clients** (`mailbox serve` and buckets) follow `HTTPS_PROXY` and `NO_PROXY` as provider calls do (loopback is never
+  proxied; a proxy sees no more than the mailbox, and nothing inside TLS), never follow a redirect, and try a request
+  three times on a network error or a 5xx, signed afresh each time; a command's deadline (§5.8) bounds all of it.
+- **Buckets:** each blob is the object `<prefix>/<group>/<name>`, signed with AWS Signature Version 4 (the standard
+  library only), listed with ListObjectsV2 (by name, so a bucket has no cursor and lists everything, like a folder).
+  Each device's credentials come from `--s3-credentials <file>` (an AWS shared-credentials file, `--s3-profile`),
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`), or the terminal, and are kept sealed in its
+  vault's sync state by location: device-local, never in an op, never printed. An error never repeats the bucket's
+  answer, which can echo the access key.
+- **Recovery** with a network mailbox signs with the recovery key; a mailbox that refuses it is `wrong-recovery-key`.
+- **Moving:** a *move* change (signed by the primary; `moved: {group, mailbox}`, its subject the new group id) ends
+  the line: after it only a takeover is valid. `sync move <new>` pulls the old mailbox, makes the new identity and
+  the new group's create in memory, shows the new recovery kit, then stores a sealed plan (the new identity, the create
+  and the moved change, both already signed) under the writer lock, only if the head is still the one it pulled. While
+  a plan exists the primary makes no other membership change (`move-in-progress`). Then: the create goes to the new
+  mailbox, the moved change to the old one, and one transaction switches the vault: it adopts the new identity (the old
+  id stays its own), re-publishes every op it holds, deduplicated (everyone's, tombstones included, with their HLC
+  times and origins; its own former ids' marked so they are not re-published twice), and follows the new chain; then it
+  pushes. `--resume` finishes from any step; `--abandon` is refused once the moved change is in the old mailbox, and
+  otherwise deletes the new group there. A device that reads a move stops pushing to the old mailbox (its writes wait),
+  shows `role: moved` and the new location, and its `sync join` with an invite of the new group rejoins under a new id
+  and re-publishes its own ops once confirmed. Ops accepted in the old group are kept and never judged by the new
+  chain: enforcement, gossip and a removal's `seen` look only at headers of the current group.
+- **Limit:** the confirm of a device rejoining after a move records no former id (the new chain never listed it), so a
+  rotating account whose home was another device shows `refresh-owned-elsewhere` naming the old id until `sync home`
+  moves it.
+
 ## 6. S2 — the broker
 
 For machines that should hold no credentials at all: CI, throwaway servers, shared boxes.
