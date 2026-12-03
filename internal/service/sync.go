@@ -888,12 +888,39 @@ func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, expo
 		return nil, err
 	}
 	out := []ExposureStep{}
+	named := map[string]bool{}
 	for _, step := range all {
 		if slices.ContainsFunc(step.records, func(r string) bool { return records[r] }) {
 			out = append(out, step)
+			for _, r := range step.records {
+				named[r] = true
+			}
+		}
+	}
+	for _, x := range exposed {
+		if !named[x.Record] && x.Provider != "" {
+			out = append(out, stepFromExposure(x)) // the op never entered this device's history: its own body says what to rotate
+			named[x.Record] = true
 		}
 	}
 	return out, nil
+}
+
+func stepFromExposure(x syncengine.Exposure) ExposureStep {
+	if x.Kind == string(vault.OpClient) {
+		return ExposureStep{Client: x.Provider, ClientID: x.ClientID,
+			Step: "rotate this client's secret in the provider's console, or delete the client there if nothing uses it"}
+	}
+	step := ExposureStep{Step: "revoke the app's access on the provider's third-party access page, then reconnect if you use it"}
+	if x.Alias != "" {
+		step.Account = x.Provider + ":" + x.Alias
+	} else {
+		step.Account = x.Provider
+	}
+	if x.Credential == vault.KindAPIKey {
+		step.Step = "delete the token on the provider's token page and create a new one if you use it"
+	}
+	return step
 }
 
 // SyncPrimary hands the primary role to another device, or, with take, takes it with the recovery key.

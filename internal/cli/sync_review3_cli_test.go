@@ -96,3 +96,20 @@ func TestRemovingADeviceAgainPrintsTheChecklistAgain(t *testing.T) {
 		t.Errorf("a second remove = %v", again)
 	}
 }
+
+func TestSyncHomeRefusesAGrantWithoutARefreshTokenEvenIfOneWasInstalledMeanwhile(t *testing.T) {
+	h := newHarness(t)
+	h.addClient()
+	h.connect("work", "gmail")
+	const elsewhere = "00000000-0000-4000-8000-0000000e15e0"
+	h.replaceCredential("gmail", "work", vault.Credential{RefreshHome: elsewhere, IssuerClientID: fakeClientID})
+	h.google.mu.Lock()
+	h.google.noRefreshToken = true
+	h.google.mu.Unlock()
+	browse := h.deps.openBrowser
+	h.deps.openBrowser = func(authorizeURL string) <-chan error {
+		h.replaceCredential("gmail", "work", vault.Credential{AccessToken: fakeAccessToken, RefreshToken: fakeRefreshToken, IssuerClientID: fakeClientID})
+		return browse(authorizeURL)
+	}
+	h.wantError(h.run("sync", "home", "gmail:work"), ExitNeedsConnect, "no-refresh-token")
+}

@@ -93,3 +93,23 @@ func TestStatusNamesExposedClientsAndDeletedAccounts(t *testing.T) {
 		t.Errorf("exposed steps = %s", text)
 	}
 }
+
+func TestStatusGivesStepsForExposedOpsThatNeverEnteredTheHistory(t *testing.T) {
+	c, st := exposureFixture(t)
+	exposed := []syncengine.Exposure{
+		{Record: "00000000-0000-4000-8000-0000000000e1", Kind: "connection", Provider: "github", Alias: "refused", Credential: "oauth2"},
+		{Record: "00000000-0000-4000-8000-0000000000e2", Kind: "client", Provider: "google", ClientID: "refused-client.apps.googleusercontent.com"},
+	}
+	steps, err := exposedSteps(context.Background(), c, st, exposed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text []string
+	for _, s := range steps {
+		text = append(text, s.Account+s.ClientID+" "+s.Step)
+	}
+	joined := strings.Join(text, "\n")
+	if !strings.Contains(joined, "github:refused") || !strings.Contains(joined, "refused-client") {
+		t.Errorf("steps = %s", joined)
+	}
+}

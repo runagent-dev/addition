@@ -68,7 +68,7 @@ func TestEveryMisbehavingDeviceKeepsItsLowestProofUnderTheGlobalCap(t *testing.T
 		head := res.Head()
 		var out [][]byte
 		for _, wall := range []int64{1, 2} {
-			out = append(out, n.forgeOp(seq, "", head, keys[head.Epoch], defaultBody(n.id(), wall, n.id())))
+			out = append(out, n.forgeOp(seq, prevFor(seq), head, keys[head.Epoch], defaultBody(n.id(), wall, n.id())))
 		}
 		return out
 	}
@@ -142,8 +142,8 @@ func TestOnlyOneOfTwoConcurrentInitsCreatesTheGroup(t *testing.T) {
 		once.Do(func() { _, second = other.eng.Init(ctx, w.folder, rk, func(string) error { return nil }) })
 	}
 	_, first := a.eng.Init(ctx, w.folder, rk, func(string) error { return nil })
-	if second != nil || !errors.Is(first, ErrConfigured) {
-		t.Errorf("first init: %v, second init: %v; want the later store to find the group already there", first, second)
+	if first != nil || !errors.Is(second, ErrConfigured) {
+		t.Errorf("first init: %v, second init: %v; want the init holding the claim to win", first, second)
 	}
 }
 

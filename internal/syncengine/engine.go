@@ -56,6 +56,8 @@ type Engine struct {
 	// beforeMerge and beforeSeal are for tests: they run just before an op is merged and just before this
 	// device's ops are sealed, so a test can change the vault from another process in that window.
 	beforeMerge, beforeSeal, beforeEnforce, beforeTakeover, beforeHeadStore, beforeInitStore func()
+	// afterClaim runs once init or recovery holds this vault's claim to a group, before anything is shown or sent.
+	afterClaim func()
 	// afterProof runs inside the transaction that stores a new proof, before the drop it causes.
 	afterProof func() error
 	// afterHead runs inside the transaction that stores a new head, before it is enforced; an error aborts both.
@@ -112,6 +114,7 @@ const (
 	keyObserved  = "observed"
 	keyRepublish = "republished"
 	keyRefused   = "refused"
+	keyClaim     = "claim"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.

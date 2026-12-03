@@ -17,6 +17,7 @@ func (s stalled) hang() { s.entered <- struct{}{}; <-s.release }
 func (s stalled) readDir(string) ([]os.DirEntry, error) { s.hang(); return nil, nil }
 func (s stalled) readFile(string) ([]byte, error)       { s.hang(); return nil, nil }
 func (s stalled) write(string, string, []byte) error    { s.hang(); return nil }
+func (s stalled) sync(string) error                     { s.hang(); return nil }
 
 func TestAStalledFolderNeverHoldsACommandPastItsDeadline(t *testing.T) {
 	s := stalled{entered: make(chan struct{}, 4), release: make(chan struct{})}
@@ -71,5 +72,30 @@ func TestAFailedDirectorySyncIsAnErrorAndANewGroupSyncsTheFolder(t *testing.T) {
 	failing := &Folder{root: root, fs: osFS{root: root, syncDir: func(*os.Root, string) error { return errors.New("fsync failed") }}}
 	if _, err := failing.Put(context.Background(), group, []byte("second")); err == nil {
 		t.Error("a blob whose directory did not sync was acknowledged")
+	}
+}
+
+func TestARetriedPutOfABlobAlreadyThereSyncsItsDirectoryBeforeAcknowledging(t *testing.T) {
+	root := t.TempDir()
+	group := strings.Repeat("ab", 32)
+	failing := &Folder{root: root, fs: osFS{root: root, syncDir: func(_ *os.Root, dir string) error {
+		if dir == group {
+			return errors.New("fsync failed") // after the rename: the blob is there, its entry not durable
+		}
+		return nil
+	}}}
+	if _, err := failing.Put(context.Background(), group, []byte("blob")); err == nil {
+		t.Fatal("the failed directory sync was acknowledged")
+	}
+	var synced []string
+	retry := &Folder{root: root, fs: osFS{root: root, syncDir: func(_ *os.Root, dir string) error {
+		synced = append(synced, dir)
+		return nil
+	}}}
+	if _, err := retry.Put(context.Background(), group, []byte("blob")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(synced, group) {
+		t.Error("a blob already there was acknowledged without syncing its directory")
 	}
 }

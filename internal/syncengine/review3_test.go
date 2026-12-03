@@ -84,7 +84,7 @@ func TestProofsKeepTheLowestSeqsWhateverOrderTheyArriveIn(t *testing.T) {
 	group := w.group(a)
 	pair := func(i int64) {
 		for _, wall := range []int64{1, 2} {
-			w.put(group, b.forgeOp(last.Seq+i, "", head, keys[head.Epoch], defaultBody(b.id(), wall, b.id())))
+			w.put(group, b.forgeOp(last.Seq+i, strings64("a"), head, keys[head.Epoch], defaultBody(b.id(), wall, b.id())))
 		}
 	}
 	for i := int64(12); i > 6; i-- {

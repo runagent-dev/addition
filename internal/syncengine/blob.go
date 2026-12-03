@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 
 	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
@@ -43,6 +44,19 @@ type CoreHeader struct {
 	MSeq     int64  `json:"mseq"`
 	MHash    string `json:"mhash"`
 	BodyHash string `json:"body_hash"`
+}
+
+// valid reports whether h is a well-formed header: positive seq, epoch and membership version, and ids
+// and hashes of the right shape. Nothing else is stored, compared or taken as proof.
+func (h CoreHeader) valid() bool {
+	hash := func(s string) bool { return membership.ValidHash(s) }
+	return h.V == 1 && h.Seq >= 1 && h.Epoch >= 1 && h.MSeq >= 1 && hash(h.Group) && hash(h.MHash) && hash(h.BodyHash) &&
+		membership.ValidDeviceID(h.Device) && (h.Prev == "" && h.Seq == 1 || h.Seq > 1 && hash(h.Prev))
+}
+
+// valid reports whether the op and every header it gossips are well formed.
+func (b OpBlob) valid() bool {
+	return b.T == blobOp && b.Header.Header.valid() && !slices.ContainsFunc(b.Gossip, func(g SignedHeader) bool { return !g.Header.valid() })
 }
 
 func (h CoreHeader) marshal() []byte {

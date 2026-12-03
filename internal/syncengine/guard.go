@@ -3,6 +3,7 @@ package syncengine
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -44,7 +45,7 @@ func (e *Engine) observe(ctx context.Context, head membership.State, headers []S
 		for _, s := range headers {
 			h := s.Header
 			key, known := signers[h.Device]
-			if !known || !head.Confirmed(h.Device) || !s.verify(key) {
+			if !h.valid() || !known || !head.Confirmed(h.Device) || !s.verify(key) {
 				continue
 			}
 			hash := h.Hash()
@@ -158,6 +159,7 @@ type stateReader interface {
 	LatestSyncHeaders(ctx context.Context) ([]vault.SyncHeader, error)
 	FormerDeviceIDs(ctx context.Context) ([]string, error)
 	DeviceID(ctx context.Context) (string, error)
+	OpAt(ctx context.Context, author string, seq int64) (vault.Op, bool, error)
 }
 
 // enforce re-reads the membership head under the writer lock and drops what it refuses (enforceTx).
@@ -215,6 +217,17 @@ func (e *Engine) enforceTx(ctx context.Context, tx *vault.Tx, res membership.Res
 	}
 	if len(drops) == 0 {
 		return false, nil
+	}
+	var dropping []exposureCandidate
+	for d, from := range drops {
+		more, err := candidatesFrom(ctx, tx, d, from)
+		if err != nil {
+			return false, err
+		}
+		dropping = append(dropping, more...)
+	}
+	if err := noteExposureTx(ctx, tx, res, dropping); err != nil { // recorded before the ops that show it go
+		return false, err
 	}
 	for d, from := range drops {
 		if _, err := tx.DropOps(ctx, d, func(seq int64) bool { return seq >= from }); err != nil {
@@ -371,33 +384,78 @@ func (e *Engine) needsNewID(ctx context.Context, res membership.Resolution, me s
 	return len(sealed) > 0, err
 }
 
-// heldCandidates are the ops this device accepted or sealed, with the record each names.
-func (e *Engine) heldCandidates(ctx context.Context) ([]exposureCandidate, error) {
-	latest, err := e.store.LatestSyncHeaders(ctx)
+// heldCandidates are the ops this device accepted or sealed, with what each names.
+func heldCandidates(ctx context.Context, r stateReader) ([]exposureCandidate, error) {
+	latest, err := r.LatestSyncHeaders(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var out []exposureCandidate
 	for _, l := range latest {
-		headers, err := e.store.SyncHeadersOf(ctx, l.Device)
+		more, err := candidatesFrom(ctx, r, l.Device, 1)
 		if err != nil {
 			return nil, err
 		}
-		for _, s := range headers {
-			h, err := parseStoredHeader(s)
-			if err != nil {
-				return nil, err
-			}
-			op, found, err := e.store.OpAt(ctx, h.Header.Device, h.Header.Seq)
-			if err != nil {
-				return nil, err
-			}
-			if found {
-				out = append(out, exposureCandidate{header: h.Header, record: op.Body.Record, kind: string(op.Body.Kind)})
-			}
+		out = append(out, more...)
+	}
+	return out, nil
+}
+
+// candidatesFrom are device's accepted ops from seq on.
+func candidatesFrom(ctx context.Context, r stateReader, device string, from int64) ([]exposureCandidate, error) {
+	headers, err := r.SyncHeadersOf(ctx, device)
+	if err != nil {
+		return nil, err
+	}
+	var out []exposureCandidate
+	for _, s := range headers {
+		if s.Seq < from {
+			continue
+		}
+		h, err := parseStoredHeader(s)
+		if err != nil {
+			return nil, err
+		}
+		op, found, err := r.OpAt(ctx, h.Header.Device, h.Header.Seq)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			out = append(out, candidateOf(h.Header, op.Body))
 		}
 	}
 	return out, nil
+}
+
+// candidateOf takes from an op's body what a rotation step needs, never a secret.
+func candidateOf(h CoreHeader, body vault.OpBody) exposureCandidate {
+	c := exposureCandidate{header: h, Exposure: Exposure{Record: body.Record, Kind: string(body.Kind)}}
+	switch body.Kind {
+	case vault.OpConnection:
+		var f vault.ConnectionFields
+		if json.Unmarshal(body.Fields, &f) == nil {
+			c.Provider, c.Alias = f.Provider, f.Alias
+			if f.Credential != nil {
+				c.Credential = f.Credential.Kind
+			}
+		}
+	case vault.OpClient:
+		var f vault.ClientFields
+		if json.Unmarshal(body.Fields, &f) == nil {
+			c.Provider, c.ClientID = f.Root, f.ClientID
+		}
+	case vault.OpTombstone:
+		var f vault.TombstoneFields
+		if json.Unmarshal(body.Fields, &f) == nil {
+			c.Provider, c.Alias = f.Provider, f.Alias
+		}
+	case vault.OpDefault:
+		var f vault.DefaultFields
+		if json.Unmarshal(body.Fields, &f) == nil {
+			c.Provider = f.Provider
+		}
+	}
+	return c
 }
 
 // Exposure is a record a removed device may have read without the remover knowing: sealed under an epoch
@@ -406,19 +464,34 @@ type Exposure struct {
 	Record  string   `json:"record"`
 	Kind    string   `json:"kind"`
 	Removed []string `json:"removed"`
+	// What the op's own body names, never a secret, so rotation steps can be given without the record.
+	Provider   string `json:"provider,omitempty"`
+	Alias      string `json:"alias,omitempty"`
+	ClientID   string `json:"client_id,omitempty"`
+	Credential string `json:"credential_kind,omitempty"`
 }
 
-// noteExposure applies the exposure rule to every op this device holds.
-// exposureCandidate is an op this device saw: its header and the record its body names.
+// exposureCandidate is an op this device saw: its header and what its body names.
 type exposureCandidate struct {
 	header CoreHeader
-	record string
-	kind   string
+	Exposure
 }
 
 // noteExposure applies the exposure rule to every op this device holds and to extra, the ops it saw but did
 // not keep (refused by a cutoff or a voided branch): sealed under an epoch, they are readable all the same.
 func (e *Engine) noteExposure(ctx context.Context, res membership.Resolution, extra ...exposureCandidate) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		held, err := heldCandidates(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return noteExposureTx(ctx, tx, res, append(held, extra...))
+	})
+}
+
+// noteExposureTx adds the exposures among candidates to the list, which only grows: the removed device can
+// still read an old blob, whatever later drops the op that holds it.
+func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution, candidates []exposureCandidate) error {
 	type removal struct {
 		held    int64
 		devices []string
@@ -438,56 +511,37 @@ func (e *Engine) noteExposure(ctx context.Context, res membership.Resolution, ex
 		}
 		removals = append(removals, r)
 	}
-	if len(removals) == 0 {
+	if len(removals) == 0 || len(candidates) == 0 {
 		return nil
 	}
-	candidates, err := e.heldCandidates(ctx)
-	if err != nil {
+	var out []Exposure
+	if _, err := getJSON(ctx, tx, keyExposed, &out); err != nil {
 		return err
 	}
-	candidates = append(candidates, extra...)
-	byRecord := map[string]*Exposure{}
-	var order []string
+	changed := false
 	for _, cand := range candidates {
 		h := cand.header
 		for _, r := range removals {
 			if h.Epoch > r.held || h.Seq <= r.seen[h.Device] || slices.Contains(r.devices, h.Device) {
 				continue
 			}
-			x, ok := byRecord[cand.record]
-			if !ok {
-				x = &Exposure{Record: cand.record, Kind: cand.kind}
-				byRecord[cand.record] = x
-				order = append(order, cand.record)
+			i := slices.IndexFunc(out, func(o Exposure) bool { return o.Record == cand.Record })
+			if i < 0 {
+				x := cand.Exposure
+				x.Removed = nil
+				out = append(out, x)
+				i, changed = len(out)-1, true
 			}
 			for _, d := range r.devices {
-				if !slices.Contains(x.Removed, d) {
-					x.Removed = append(x.Removed, d)
+				if !slices.Contains(out[i].Removed, d) {
+					out[i].Removed = append(out[i].Removed, d)
+					changed = true
 				}
 			}
 		}
 	}
-	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		var out []Exposure // what was reported stays reported: the removed device can still read old blobs
-		if _, err := getJSON(ctx, tx, keyExposed, &out); err != nil {
-			return err
-		}
-		for _, rec := range order {
-			x := byRecord[rec]
-			i := slices.IndexFunc(out, func(o Exposure) bool { return o.Record == rec })
-			if i < 0 {
-				out = append(out, *x)
-				continue
-			}
-			for _, d := range x.Removed {
-				if !slices.Contains(out[i].Removed, d) {
-					out[i].Removed = append(out[i].Removed, d)
-				}
-			}
-		}
-		if out == nil {
-			out = []Exposure{}
-		}
-		return putJSON(ctx, tx, keyExposed, out)
-	})
+	if !changed {
+		return nil
+	}
+	return putJSON(ctx, tx, keyExposed, out)
 }

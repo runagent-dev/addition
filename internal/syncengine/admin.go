@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
+	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
@@ -24,12 +27,11 @@ type Created struct {
 // publishes the create to the mailbox at location, and uploads this device's ops. show runs first, with the
 // group id, and nothing is written if it fails: the recovery kit is shown before the group exists.
 func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.RecoveryKey, show func(group string) error) (Created, error) {
-	if _, found, err := LoadConfig(ctx, e.store); err != nil || found {
-		if err == nil {
-			err = ErrConfigured
-		}
+	claim, err := e.claimGroup(ctx, nil)
+	if err != nil {
 		return Created{}, err
 	}
+	defer e.dropClaim(ctx, claim)
 	id, err := e.identity(ctx)
 	if err != nil {
 		return Created{}, err
@@ -49,10 +51,7 @@ func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.Recover
 		e.beforeInitStore()
 	}
 	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		if _, found, err := getRawConfig(ctx, tx); err != nil || found {
-			if err == nil {
-				err = ErrConfigured // another init got here first: its group stands
-			}
+		if err := holdsClaim(ctx, tx, claim); err != nil {
 			return err
 		}
 		if err := putJSON(ctx, tx, keyConfig, Config{Group: group, Location: location}); err != nil {
@@ -65,6 +64,83 @@ func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.Recover
 	}
 	pushed, err := e.Push(ctx)
 	return Created{Group: group, Device: id.device.ID, Pushed: pushed}, err
+}
+
+// claimLifetime is how long an unfinished init or recovery holds this vault's claim to a group.
+const claimLifetime = 15 * time.Minute
+
+type groupClaim struct {
+	Nonce string    `json:"nonce"`
+	At    time.Time `json:"at"`
+}
+
+// claimGroup takes, under the writer lock, this vault's one claim to set up a group, before any recovery kit is
+// shown or anything is published: a second init or recovery meanwhile fails with ErrConfigured. resume, when
+// it accepts the stored configuration, lets an interrupted recovery continue without a claim ("" is returned).
+func (e *Engine) claimGroup(ctx context.Context, resume func(Config) bool) (string, error) {
+	var nonce string
+	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		cfg, found, err := getRawConfig(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if found {
+			if resume != nil && resume(cfg) {
+				return nil
+			}
+			return ErrConfigured
+		}
+		var held groupClaim
+		if ok, err := getJSON(ctx, tx, keyClaim, &held); err != nil {
+			return err
+		} else if ok && e.now().Sub(held.At) < claimLifetime {
+			return ErrConfigured // another init or recovery is under way
+		}
+		raw := make([]byte, 16)
+		if _, err := io.ReadFull(e.random, raw); err != nil {
+			return err
+		}
+		nonce = hex.EncodeToString(raw)
+		return putJSON(ctx, tx, keyClaim, groupClaim{Nonce: nonce, At: e.now().UTC()})
+	})
+	if err == nil && nonce != "" && e.afterClaim != nil {
+		e.afterClaim()
+	}
+	return nonce, err
+}
+
+// holdsClaim checks, inside the transaction that stores the group, that this run still holds the claim.
+func holdsClaim(ctx context.Context, tx *vault.Tx, nonce string) error {
+	if nonce == "" {
+		return nil
+	}
+	var held groupClaim
+	if ok, err := getJSON(ctx, tx, keyClaim, &held); err != nil {
+		return err
+	} else if !ok || held.Nonce != nonce {
+		return ErrConfigured
+	}
+	if _, found, err := getRawConfig(ctx, tx); err != nil || found {
+		if err == nil {
+			err = ErrConfigured
+		}
+		return err
+	}
+	return nil
+}
+
+// dropClaim releases this run's claim, if it still holds it.
+func (e *Engine) dropClaim(ctx context.Context, nonce string) {
+	if nonce == "" {
+		return
+	}
+	_ = e.store.WithImmediateTx(context.WithoutCancel(ctx), func(tx *vault.Tx) error {
+		var held groupClaim
+		if ok, err := getJSON(ctx, tx, keyClaim, &held); err != nil || !ok || held.Nonce != nonce {
+			return err
+		}
+		return tx.DeleteSyncValue(ctx, keyClaim)
+	})
 }
 
 // ResolveDevice finds the one device of the group whose id starts with prefix.
@@ -315,16 +391,18 @@ func (e *Engine) take(ctx context.Context, cfg Config, rk syncrypto.RecoveryKey)
 // Recover joins a blank vault to the group with the recovery key alone, when no device is left: it reads
 // the chain and every op it can open with the recovery key, then takes the group over.
 func (e *Engine) Recover(ctx context.Context, rk syncrypto.RecoveryKey, group, location string) error {
-	cfg, found, err := loadRawConfig(ctx, e.store)
+	claim, err := e.claimGroup(ctx, func(cfg Config) bool { return cfg.Recovering && cfg.Group == group })
 	if err != nil {
 		return err
 	}
-	if found && !(cfg.Recovering && cfg.Group == group) {
-		return ErrConfigured
+	defer e.dropClaim(ctx, claim)
+	cfg, _, err := loadRawConfig(ctx, e.store)
+	if err != nil {
+		return err
 	}
 	e.recovering = true
 	defer func() { e.recovering = false }()
-	if !found {
+	if claim != "" { // a fresh recovery; with no claim, an interrupted one resumes
 		changes, _, err := e.readChanges(ctx, group)
 		if err != nil {
 			return err
@@ -338,6 +416,9 @@ func (e *Engine) Recover(ctx context.Context, rk syncrypto.RecoveryKey, group, l
 		}
 		cfg = Config{Group: group, Location: location, Recovering: true}
 		err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+			if err := holdsClaim(ctx, tx, claim); err != nil {
+				return err
+			}
 			if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
 				return err
 			}

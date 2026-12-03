@@ -198,7 +198,7 @@ func TestProofsAreCappedAndKeptOnlyForConfirmedMembers(t *testing.T) {
 	group := w.group(a)
 	for i := int64(1); i <= 12; i++ {
 		for _, wall := range []int64{1, 2} {
-			w.put(group, b.forgeOp(last.Seq+i, "", head, keys[head.Epoch], defaultBody(b.id(), wall, b.id())))
+			w.put(group, b.forgeOp(last.Seq+i, strings64("a"), head, keys[head.Epoch], defaultBody(b.id(), wall, b.id())))
 		}
 	}
 	p := w.node("p")
@@ -212,7 +212,7 @@ func TestProofsAreCappedAndKeptOnlyForConfirmedMembers(t *testing.T) {
 	pres, _, _ := p.keys()
 	for i := int64(1); i <= 4; i++ {
 		for _, wall := range []int64{1, 2} {
-			w.put(group, p.forgeOp(i, "", pres.Head(), keys[head.Epoch], defaultBody(p.id(), wall, p.id())))
+			w.put(group, p.forgeOp(i, prevFor(i), pres.Head(), keys[head.Epoch], defaultBody(p.id(), wall, p.id())))
 		}
 	}
 	a.sync()

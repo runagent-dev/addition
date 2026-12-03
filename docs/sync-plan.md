@@ -571,7 +571,10 @@ independently of the Go code.
   device. A new proof and the drop it causes commit in one writer transaction.
 - **Exposure:** an op (any device's, this one's included) sealed under an epoch a removed device held, past the removing
   change's `seen` for its author, puts its record on `sync status`'s exposed list, after a pull and after a push alike;
-  the ops a pull saw but refused count too, and a push records exposure before its upload, whatever becomes of it.
+  the ops a pull saw but refused count too, a push records exposure before its upload, whatever becomes of it, and
+  enforcement records the exposure of every op it drops in the same transaction, before dropping it. Each entry keeps,
+  sealed, what the op's own body names (kind, provider, alias or root, client id, credential kind; never a secret), so
+  `exposed_steps` can give a rotation step for an op that never entered this device's history.
   The list only grows: a later cutoff or takeover never erases an exposure, since the removed device can still read the
   old blob.
 - **Queue:** an own op is sealed once, at the first push after it is written, under the newest epoch the push reads,
@@ -618,12 +621,18 @@ independently of the Go code.
   previous key from that exact head; if it moved, the takeover is planned again.
 - **Client history** is an append-only, sealed record of every OAuth client the group ever set (root, client id,
   records; never a secret), so rotation guidance still names a client whose op a cutoff later dropped.
-- **`sync init`** checks, under the writer lock that stores the group, that no group is configured, so of two
-  concurrent inits one fails with `sync-configured`; the outbox is kept per group. **`sync remove`** of a device
+- **`sync init`** and recovery first take this vault's claim to a group under the writer lock (a sealed marker that
+  lapses after 15 minutes), before a recovery kit is shown or anything is published, and store the group only while
+  they hold it, so of two concurrent inits, or an init and a recovery, one fails with `sync-configured` having shown and
+  published nothing; the outbox is kept per group. **`sync remove`** of a device
   already removed (a run that failed after storing the change) publishes it and prints the checklist again.
-- **`sync home`** asks for a refresh token by intent: the authorization records its purpose, so the grant is refused
+- **`sync home`** checks that the grant itself returned a refresh token, before any reconnect keeps an old one, and
+  asks for one by intent: the authorization records its purpose, so the grant is refused
   without one even if the account changed meanwhile.
-- **Folder durability:** a blob is synced, then its directory after the rename, and the mailbox folder after a new
+- **Headers** are refused unless well formed: positive seq, epoch and membership version, ids and hashes of the right
+  shape, a previous hash exactly when seq is above 1; a malformed one is neither stored, compared nor taken as proof.
+- **Folder durability:** a blob is synced, then its directory after the rename (and again before a write of a blob
+  already there is acknowledged), and the mailbox folder after a new
   group directory; a failed directory sync fails the write. Resolving the mailbox path at `init` and `join` runs under
   the command's deadline.
 - **The mailbox and the data dir never nest**, either way, symlinks resolved (`mailbox-in-data-dir`). A `sync join` on a

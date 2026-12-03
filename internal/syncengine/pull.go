@@ -116,7 +116,7 @@ func seenCandidates(res membership.Resolution, keys map[int64]syncrypto.GroupKey
 		}
 		var body vault.OpBody
 		if decodeStrict(plain, &body) == nil {
-			out = append(out, exposureCandidate{header: h, record: body.Record, kind: string(body.Kind)})
+			out = append(out, candidateOf(h, body))
 		}
 	}
 	return out
@@ -157,7 +157,7 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 			}
 		case blobOp:
 			var b OpBlob
-			if decodeStrict(data, &b) == nil && b.T == blobOp {
+			if decodeStrict(data, &b) == nil && b.valid() {
 				ops = append(ops, incomingOp{name: name, blob: b})
 			} else if err := e.store.MarkBlobSeen(ctx, name); err != nil {
 				return nil, nil, nil, err

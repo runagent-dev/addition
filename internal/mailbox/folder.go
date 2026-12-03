@@ -29,6 +29,8 @@ type folderFS interface {
 	readDir(dir string) ([]os.DirEntry, error)
 	readFile(path string) ([]byte, error)
 	write(dir, name string, data []byte) error
+	// sync makes a directory's entries durable.
+	sync(dir string) error
 }
 
 // ErrNoFolder is a mailbox path that is not an existing directory.
@@ -114,6 +116,9 @@ func (f *Folder) Put(ctx context.Context, group string, blob []byte) (string, er
 	name := Name(blob)
 	return within(ctx, func() (string, error) {
 		if existing, err := f.fs.readFile(path.Join(dir, name)); err == nil && Name(existing) == name {
+			if err := f.fs.sync(dir); err != nil { // a retry after a failed directory sync: ack only once it holds
+				return "", fmt.Errorf("mailbox: %w", err)
+			}
 			return name, nil
 		}
 		if err := f.fs.write(dir, name, blob); err != nil {
@@ -251,6 +256,18 @@ func (o osFS) write(dir, name string, data []byte) error {
 		return err
 	}
 	return syncDir(r, dir) // an unsynced rename is not acknowledged
+}
+
+func (o osFS) sync(dir string) error {
+	r, err := o.open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if o.syncDir != nil {
+		return o.syncDir(r, dir)
+	}
+	return fsyncDir(r, dir)
 }
 
 func fsyncDir(r *os.Root, dir string) error {

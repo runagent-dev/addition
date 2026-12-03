@@ -464,6 +464,11 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 		result.Created = saved.created
 		cred := vault.Credential{Kind: vault.KindOAuth2, AccessToken: g.tokens.AccessToken, RefreshToken: g.tokens.RefreshToken, TokenType: g.tokens.TokenType,
 			IssuerClientID: t.client.ID, RefreshPortable: !t.provider.OAuth2.RotatesRefreshTokens()}
+		old, oldErr := tx.GetCredential(ctx, acct.ID)
+		homedElsewhere := oldErr == nil && old.RefreshHome != ""
+		if (t.needRefresh || homedElsewhere) && g.tokens.RefreshToken == "" {
+			return noRefreshToken(t.provider.ID, t.alias) // this grant must bring its own token: none other stands in
+		}
 		if !t.provider.OAuth2.RefreshSupported {
 			cred.RefreshToken = "" // never used, so the access token is the credential and syncs as one
 		} else if cred.RefreshToken == "" && saved.sameSubject {
@@ -471,9 +476,6 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 			if old, err := tx.GetCredential(ctx, acct.ID); err == nil && old.RefreshToken != "" {
 				cred.RefreshToken, cred.IssuerClientID = old.RefreshToken, old.IssuerClientID
 			}
-		}
-		if old, err := tx.GetCredential(ctx, acct.ID); (t.needRefresh || err == nil && old.RefreshHome != "") && cred.RefreshToken == "" {
-			return noRefreshToken(t.provider.ID, t.alias) // moving the home here needs a token of its own
 		}
 		if g.tokens.ExpiresIn > 0 {
 			cred.ExpiresAt = s.now().Add(g.tokens.ExpiresIn)
