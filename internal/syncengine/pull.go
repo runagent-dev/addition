@@ -141,36 +141,10 @@ const maxEnforceRounds = 4
 
 // scan reads every blob this device has not handled for good: membership changes and ops.
 func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.Change, []incomingOp, error) {
-	names, _, err := e.box.List(ctx, cfg.Group, "")
-	if errors.Is(err, mailbox.ErrNotFound) {
-		return nil, nil, nil, ErrNoChain
-	}
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	var changes []membership.Change
 	var ops []incomingOp
-	incomplete := 0
-	var rateLimited error
 	stored := e.storedResolution(ctx, cfg.Group)
-	for _, name := range names {
-		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			continue
-		}
-		data, ok, err := e.fetchKept(ctx, cfg.Group, name, &incomplete)
-		if err != nil && isRateLimit(err) {
-			rateLimited = err // a watch step keeps what it fetched, applies nothing, and waits as asked
-			break
-		}
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if !ok {
-			continue
-		}
+	names, err := e.readListed(ctx, cfg.Group, func(name string, data []byte) error {
 		switch blobKind(data) {
 		case blobChange:
 			var b changeBlob
@@ -183,26 +157,91 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 			var b OpBlob
 			if decodeStrict(data, &b) == nil && b.valid() {
 				ops = append(ops, incomingOp{name: name, blob: b})
-			} else if err := e.store.MarkBlobSeen(ctx, name); err != nil {
-				return nil, nil, nil, err
+			} else {
+				return e.store.MarkBlobSeen(ctx, name)
 			}
 		case blobJoin, blobAccept:
-			if err := e.markIfSettled(ctx, stored, name, data); err != nil {
-				return nil, nil, nil, err
-			}
+			return e.markIfSettled(ctx, stored, name, data)
 		default:
-			if err := e.store.MarkBlobSeen(ctx, name); err != nil {
-				return nil, nil, nil, err
-			}
+			return e.store.MarkBlobSeen(ctx, name)
 		}
-	}
-	if rateLimited != nil { // it wins over a failed fetch before it: its wait is what to honour
-		return nil, nil, nil, rateLimited
-	}
-	if incomplete > 0 {
-		return nil, nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	return names, changes, ops, nil
+}
+
+// readListed lists group and hands every blob this device has not handled for good to take. A listing that
+// went on from where a rate limit cut an earlier one short only fills the watch's keeping: before anything is
+// taken to be applied, the group is listed again from the beginning and whatever that adds is read too.
+func (e *Engine) readListed(ctx context.Context, group string, take func(name string, data []byte) error) ([]string, error) {
+	names, _, err := e.box.List(ctx, group, "")
+	if errors.Is(err, mailbox.ErrNotFound) {
+		return nil, ErrNoChain
+	}
+	if err != nil {
+		return nil, err
+	}
+	listing := map[string]bool{}
+	for _, n := range names {
+		listing[n] = true
+	}
+	incomplete := 0
+	var rateLimited error
+	read := func(batch []string) error {
+		for _, name := range batch {
+			if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			data, ok, err := e.fetchKept(ctx, group, name, &incomplete, listing)
+			if err != nil && isRateLimit(err) {
+				rateLimited = err // a watch step keeps what it fetched, applies nothing, and waits as asked
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			if err := take(name, data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := read(names); err != nil {
+		return nil, err
+	}
+	if fresh, ok := e.box.(mailbox.FreshLister); ok && rateLimited == nil && !fresh.ListedFresh() {
+		all, err := fresh.ListFresh(ctx, group)
+		if err != nil {
+			return nil, err
+		}
+		var added []string
+		for _, n := range all {
+			if !listing[n] {
+				listing[n] = true
+				added = append(added, n)
+			}
+		}
+		if err := read(added); err != nil {
+			return nil, err
+		}
+		names = all
+	}
+	if rateLimited != nil { // it wins over a failed fetch before it: its wait is what to honour
+		return nil, rateLimited
+	}
+	if incomplete > 0 {
+		return nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
+	}
+	return names, nil
 }
 
 func (e *Engine) markStoredChanges(ctx context.Context, res membership.Resolution, names []string) error {

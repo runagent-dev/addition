@@ -320,3 +320,39 @@ func TestAnS3ListingResumesAfterARateLimitedPage(t *testing.T) {
 		t.Error("the listing started over instead of resuming from the page the rate limit cut")
 	}
 }
+
+// A carried-over token the bucket no longer takes is dropped, and the listing starts over.
+func TestAnS3ListingStartsOverWhenItsCarriedTokenIsRefused(t *testing.T) {
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	box, err := mailbox.OpenS3("s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region,
+		mailbox.S3Credentials{AccessKeyID: s3KeyID, SecretAccessKey: s3Secret},
+		mailbox.S3Options{Client: srv.Client(), Now: func() time.Time { return time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC) },
+			Resume: &mailbox.S3ListResume{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := range 5 {
+		if _, err := box.Put(ctx, group, fmt.Appendf(nil, "blob %d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	answers := []int{0, http.StatusTooManyRequests, http.StatusBadRequest}
+	fake.mu.Lock()
+	fake.fail = func(r *http.Request) int {
+		if r.URL.Query().Get("list-type") != "2" || len(answers) == 0 {
+			return 0
+		}
+		code := answers[0]
+		answers = answers[1:]
+		return code
+	}
+	fake.mu.Unlock()
+	if _, _, err := box.List(ctx, group, ""); !errors.Is(err, mailbox.ErrBusy) {
+		t.Fatalf("a listing limited on its second page = %v", err)
+	}
+	names, _, err := box.List(ctx, group, "")
+	if err != nil || len(names) != 5 {
+		t.Fatalf("a listing whose carried token was refused = %d names, %v", len(names), err)
+	}
+}

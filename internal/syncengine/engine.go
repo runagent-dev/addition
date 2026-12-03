@@ -223,6 +223,25 @@ func (p pinnedBox) Get(ctx context.Context, group, name string) ([]byte, error) 
 	return p.Mailbox.Get(ctx, group, name)
 }
 
+// ListedFresh is the mailbox's own answer; one that cannot go on from a cut-short listing always starts fresh.
+func (p pinnedBox) ListedFresh() bool {
+	if fresh, ok := p.Mailbox.(mailbox.FreshLister); ok {
+		return fresh.ListedFresh()
+	}
+	return true
+}
+
+func (p pinnedBox) ListFresh(ctx context.Context, group string) ([]string, error) {
+	if err := p.e.checkPinned(ctx, p.e.store); err != nil {
+		return nil, err
+	}
+	if fresh, ok := p.Mailbox.(mailbox.FreshLister); ok {
+		return fresh.ListFresh(ctx, group)
+	}
+	names, _, err := p.Mailbox.List(ctx, group, "")
+	return names, err
+}
+
 func (p pinnedBox) Put(ctx context.Context, group string, blob []byte) (string, error) {
 	check := func(ctx context.Context) error {
 		return p.e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return p.e.checkPinned(ctx, tx) })
@@ -412,45 +431,26 @@ func (e *Engine) groupKeys(res membership.Resolution, id identity) map[int64]syn
 
 // readChanges reads every membership change in the mailbox.
 func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Change, []string, error) {
-	names, _, err := e.box.List(ctx, group, "")
-	if errors.Is(err, mailbox.ErrNotFound) {
-		return nil, nil, ErrNoChain
-	}
-	if err != nil {
-		return nil, nil, err
-	}
 	var out []membership.Change
-	incomplete := 0
 	stored := e.storedResolution(ctx, group)
-	for _, name := range names {
-		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
-			if err != nil {
-				return nil, nil, err
-			}
-			continue
+	names, err := e.readListed(ctx, group, func(name string, data []byte) error {
+		if err := e.markIfSettled(ctx, stored, name, data); err != nil {
+			return err
 		}
-		data, ok, err := e.fetchKept(ctx, group, name, &incomplete)
-		if err != nil {
-			return nil, nil, err
-		}
-		if ok {
-			if err := e.markIfSettled(ctx, stored, name, data); err != nil {
-				return nil, nil, err
-			}
-		}
-		if !ok || blobKind(data) != blobChange {
-			continue
+		if blobKind(data) != blobChange {
+			return nil
 		}
 		var b changeBlob
 		if decodeStrict(data, &b) != nil {
-			continue
+			return nil
 		}
 		if c, err := membership.Parse(b.Change); err == nil {
 			out = append(out, c)
 		}
-	}
-	if incomplete > 0 {
-		return nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return out, names, nil
 }
@@ -579,7 +579,7 @@ func isRateLimit(err error) bool {
 // fetchKept is fetch for a watch step that a rate limit may cut short: a blob it fetched before is read from
 // this device's keeping, and one it fetches now is kept, so the next step resumes where this one stopped,
 // whatever order the mailbox lists in. A foreground read fetches as always.
-func (e *Engine) fetchKept(ctx context.Context, group, name string, incomplete *int) ([]byte, bool, error) {
+func (e *Engine) fetchKept(ctx context.Context, group, name string, incomplete *int, listing map[string]bool) ([]byte, bool, error) {
 	if e.pin == nil {
 		return e.fetch(ctx, group, name, incomplete)
 	}
@@ -590,7 +590,7 @@ func (e *Engine) fetchKept(ctx context.Context, group, name string, incomplete *
 	if err != nil || !ok {
 		return data, ok, err
 	}
-	return data, true, e.keep(ctx, group, name, data)
+	return data, true, e.keep(ctx, group, name, data, listing)
 }
 
 // keptBlob is one entry of a group's kept-blob index, oldest first.
@@ -599,9 +599,10 @@ type keptBlob struct {
 	Size int64  `json:"size"`
 }
 
-// keep stores a fetched blob and its index entry in one transaction, dropping the oldest kept blobs past the
-// caps; a dropped one is fetched again when it is needed.
-func (e *Engine) keep(ctx context.Context, group, name string, data []byte) error {
+// keep stores a fetched blob and its index entry in one transaction. Past the caps it drops the oldest kept
+// blobs the current listing does not name (they are fetched again when needed), so a backlog larger than the
+// caps still arrives; only past the hard byte cap does it drop what the listing names too.
+func (e *Engine) keep(ctx context.Context, group, name string, data []byte, listing map[string]bool) error {
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		var index []keptBlob
 		if _, err := getJSON(ctx, tx, keyFetchedIndex+group, &index); err != nil {
@@ -615,12 +616,27 @@ func (e *Engine) keep(ctx context.Context, group, name string, data []byte) erro
 		for _, k := range index {
 			total += k.Size
 		}
-		for len(index) > maxKeptBlobs || total > maxKeptBytes && len(index) > 1 {
-			if err := tx.DeleteSyncValue(ctx, keyFetched+index[0].Name); err != nil {
+		drop := func(i int) error {
+			if err := tx.DeleteSyncValue(ctx, keyFetched+index[i].Name); err != nil {
 				return err
 			}
-			total -= index[0].Size
-			index = index[1:]
+			total -= index[i].Size
+			index = slices.Delete(index, i, i+1)
+			return nil
+		}
+		for i := 0; i < len(index) && (len(index) > maxKeptBlobs || total > maxKeptBytes); {
+			if listing[index[i].Name] {
+				i++
+				continue
+			}
+			if err := drop(i); err != nil {
+				return err
+			}
+		}
+		for total > maxKeptHardBytes && len(index) > 1 {
+			if err := drop(0); err != nil {
+				return err
+			}
 		}
 		return putJSON(ctx, tx, keyFetchedIndex+group, index)
 	})
@@ -718,8 +734,9 @@ func (e *Engine) forgetFetched(ctx context.Context, group string) error {
 
 // The most a watch keeps of what rate-limited reads fetched; past it the oldest are dropped, to be fetched again.
 var (
-	maxKeptBlobs       = 4096
-	maxKeptBytes int64 = 64 << 20
+	maxKeptBlobs           = 4096
+	maxKeptBytes     int64 = 64 << 20
+	maxKeptHardBytes int64 = 256 << 20
 )
 
 func sameChanges(a, b []membership.Change) bool {

@@ -58,6 +58,8 @@ type deps struct {
 	resolveMailbox                  func(ctx context.Context, location string) (string, error)
 	// watchJitter replaces the random spread of `sync watch`'s waits.
 	watchJitter func(time.Duration) time.Duration
+	// beforeWatchStatus runs in `sync watch` between reading the config and the membership.
+	beforeWatchStatus func()
 }
 
 func productionDeps() deps {
@@ -102,7 +104,7 @@ func (d deps) serviceDeps() service.Deps {
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
 		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,
-		WatchJitter: d.watchJitter,
+		WatchJitter: d.watchJitter, BeforeWatchStatus: d.beforeWatchStatus,
 	}
 }
 

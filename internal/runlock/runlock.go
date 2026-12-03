@@ -78,3 +78,24 @@ func Owner(name string) (int, bool) {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	return pid, err == nil && pid > 0
 }
+
+// ErrTooLarge is a file past what ReadSmall reads.
+var ErrTooLarge = errors.New("the file is larger than expected")
+
+// ReadSmall reads name, a regular file of its own of at most limit bytes, never following a link or
+// waiting on a FIFO.
+func ReadSmall(name string, limit int64) ([]byte, error) {
+	f, err := openNoFollow(name, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrTooLarge
+	}
+	return data, nil
+}

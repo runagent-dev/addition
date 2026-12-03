@@ -50,3 +50,12 @@ func Name(blob []byte) string {
 type CheckedPutter interface {
 	PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error)
 }
+
+// FreshLister is a mailbox whose List may go on from where a rate limit cut an earlier one short. Such a
+// listing only fills a cache: before acting on what it read, a caller lists again from the beginning.
+type FreshLister interface {
+	// ListedFresh reports whether the last List started from the beginning.
+	ListedFresh() bool
+	// ListFresh lists every name from the beginning, whatever an earlier listing left to go on from.
+	ListFresh(ctx context.Context, group string) ([]string, error)
+}

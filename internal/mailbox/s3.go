@@ -157,6 +157,8 @@ type S3 struct {
 	// unconditional is set once the store refused If-None-Match (Backblaze B2 does): a HEAD alone guards puts.
 	unconditional atomic.Bool
 	resume        *S3ListResume
+	// resumed is whether the last List went on from a carried-over listing.
+	resumed atomic.Bool
 }
 
 // ErrOldVersionsRemain is a group deleted from a versioned bucket that would not let this device list or
@@ -321,13 +323,34 @@ type s3Listing struct {
 	NextContinuationToken string `xml:"NextContinuationToken"`
 }
 
-// List returns every blob of the group: a bucket lists by name, not by arrival, so it has no cursor.
+// List returns every blob of the group: a bucket lists by name, not by arrival, so it has no cursor. With a
+// Resume, a listing a 429 cut short goes on from the refused page; such a listing only fills a cache (see
+// FreshLister).
 func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error) {
+	names, err := s.list(ctx, group, true)
+	return names, "", err
+}
+
+// ListFresh lists every name from the first page, leaving any carried-over listing as it is.
+func (s *S3) ListFresh(ctx context.Context, group string) ([]string, error) {
+	return s.list(ctx, group, false)
+}
+
+// ListedFresh reports whether the last List started from the first page.
+func (s *S3) ListedFresh() bool { return !s.resumed.Load() }
+
+func (s *S3) list(ctx context.Context, group string, resume bool) ([]string, error) {
 	if !ValidName(group) {
-		return nil, "", ErrBadName
+		return nil, ErrBadName
 	}
 	prefix := s.key(group, "") + "/"
-	token, names := s.resume.take(group)
+	var token string
+	var names []string
+	if resume {
+		token, names = s.resume.take(group)
+		s.resumed.Store(token != "")
+	}
+	carried := token != ""
 	for range maxListPages {
 		q := map[string]string{"list-type": "2", "prefix": prefix, "encoding-type": "url"}
 		if token != "" {
@@ -335,38 +358,47 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 		}
 		status, data, err := s.do(ctx, http.MethodGet, s.target("", awsQuery(q)), nil, 16<<20, nil)
 		if err != nil {
-			if errors.Is(err, ErrBusy) && token != "" {
+			if resume && errors.Is(err, ErrBusy) && token != "" {
 				s.resume.keep(group, token, names)
 			}
-			return nil, "", err
+			return nil, err
 		}
+		if carried && status == http.StatusBadRequest { // the bucket no longer takes the carried token: start over
+			s.resume.keep("", "", nil)
+			s.resumed.Store(false)
+			token, names, carried = "", nil, false
+			continue
+		}
+		carried = false
 		if status != http.StatusOK {
-			return nil, "", s3Error(status)
+			return nil, s3Error(status)
 		}
 		var page s3Listing
 		if err := xml.Unmarshal(data, &page); err != nil {
-			return nil, "", errors.New("mailbox: a malformed bucket listing")
+			return nil, errors.New("mailbox: a malformed bucket listing")
 		}
 		for _, c := range page.Contents {
 			key, err := url.QueryUnescape(c.Key)
 			if err != nil {
-				return nil, "", errors.New("mailbox: a malformed bucket listing")
+				return nil, errors.New("mailbox: a malformed bucket listing")
 			}
 			if name := strings.TrimPrefix(key, prefix); ValidName(name) {
 				names = append(names, name)
 			}
 		}
 		if !page.IsTruncated {
-			s.resume.keep("", "", nil)
+			if resume {
+				s.resume.keep("", "", nil)
+			}
 			slices.Sort(names)
-			return slices.Compact(names), "", nil
+			return slices.Compact(names), nil
 		}
 		if page.NextContinuationToken == "" {
-			return nil, "", errors.New("mailbox: the bucket cut its listing short without saying where it goes on")
+			return nil, errors.New("mailbox: the bucket cut its listing short without saying where it goes on")
 		}
 		token = page.NextContinuationToken
 	}
-	return nil, "", errors.New("mailbox: the bucket listing did not end")
+	return nil, errors.New("mailbox: the bucket listing did not end")
 }
 
 func (s *S3) Get(ctx context.Context, group, name string) ([]byte, error) {
@@ -720,6 +752,8 @@ type S3ListResume struct {
 	group string
 	token string
 	names []string
+	// pages counts the cut-short listings carried over in a row.
+	pages int
 }
 
 func (r *S3ListResume) take(group string) (string, []string) {
@@ -740,5 +774,23 @@ func (r *S3ListResume) keep(group, token string, names []string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.group, r.token, r.names = group, token, slices.Clone(names)
+	if group == "" || token == "" {
+		r.group, r.token, r.names, r.pages = "", "", nil, 0
+		return
+	}
+	pages := 1
+	if r.group == group && r.token != "" {
+		pages = r.pages + 1
+	}
+	if len(names) > maxResumeNames || pages > maxResumePages { // too much to carry: the next listing starts over
+		r.group, r.token, r.names, r.pages = "", "", nil, 0
+		return
+	}
+	r.group, r.token, r.names, r.pages = group, token, slices.Clone(names), pages
 }
+
+// The most a cut-short listing carries over to the next: past it, the next listing starts over.
+var (
+	maxResumeNames = 100000
+	maxResumePages = 64
+)

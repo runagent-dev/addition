@@ -962,10 +962,17 @@ S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runl
   oldest dropped first, to be fetched again), and a kept blob no index names is swept at the next read. A push's
   read of the membership uses the same keeping; a join request or acceptance whose device is confirmed or removed
   is marked seen, so no read fetches it again. A bucket listing a 429 cut short on a later page resumes from that
-  page's token in the next step. A 429 anywhere in a read wins over a failed fetch before it. A foreground command keeps S1d's
+  page's token in the next step; such a resumed listing only fills the keeping: before anything is applied the
+  group is listed again from the first page (`mailbox.FreshLister`) and whatever that adds is read too, so a
+  change that landed before the carried position is judged with the ops it governs. A carried listing holds at
+  most 100,000 names and 64 cut-short pages in a row, else the next starts over, and a carried token the bucket
+  refuses (400) is dropped and the listing starts over. Past the keeping caps only blobs the current listing does
+  not name are dropped, so a backlog larger than the caps still arrives; a hard cap of 256 MiB bounds even those. A 429 anywhere in a read wins over a failed fetch before it. A foreground command keeps S1d's
   answer, `mailbox-incomplete`, for a rate-limited fetch, and a bucket that kept answering 503 is not a rate limit
   either, and an upload a store kept answering 503 that runs out of time is `mailbox-timeout`, as in S1d: only a
-  real 429 hands a wait back. A config change met while fetching is that, not an incomplete read; a watch's read refused (401/403) is
+  real 429 hands a wait back, and only to a watch step: a foreground upload a 429 holds past its deadline stays
+  `mailbox-timeout`. An upload the mailbox acknowledged counts even when recording it afterwards fails. A config
+  change met while fetching is that, not an incomplete read; a watch's read refused (401/403) is
   `mailbox-denied`, so it can try its own credentials; and an upload whose
   wait outlasts its step hands the wait back instead of sitting out its deadline. `mailbox serve` sends
   `Retry-After: 1`. A bucket put's existence check, and a fallback delete's, still wait out a 429 a few times for
@@ -999,7 +1006,9 @@ S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runl
   (`sync status`'s `takeover_primary`), even when it handed the role on since.
 - **Error events** carry the stable code and the fixed text that goes with it, never the error's own text, which
   can hold a path or an operating system's words. A pull whose push failed pushes again once the backoff allows.
-- **Status** reads the config, the chain and the device's identity in one read transaction.
+- **Status** reads the config, the chain and the device's identity in one read transaction, and the watch reads
+  its config and that status in one too. `sync status` reads `sync-watch.json` only as a regular file of its own
+  of at most 64 KiB, never following a link or waiting on a FIFO.
 - **Removal** (by a remove or a takeover, and ahead of a later move): read from the vault after every step (an
   empty push included) and at
   start, on a context of its own, even when the mailbox could not be opened or timed out: `removed`, then the error envelope `device-removed` on stderr,

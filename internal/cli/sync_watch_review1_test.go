@@ -491,3 +491,80 @@ func TestSyncWatchStaysIdleWhileMovedWithQueuedChanges(t *testing.T) {
 		t.Errorf("a moved device kept reading its old mailbox: %d more listings in 40 idle rounds", more)
 	}
 }
+
+// The watch reads the config and the membership it reports on as one snapshot: a switch committed between
+// the two never mixes them (here it would hide a recorded removal behind another group's config).
+func TestSyncWatchReadsConfigAndMembershipTogether(t *testing.T) {
+	r, other, _ := pairedWatchHarness(t)
+	r.atTerminal()
+	r.mustRun("sync", "remove", other[:8])
+	r.runAt(r.other, "sync")
+	var once sync.Once
+	w := startWatch(t, r.deps, r.other, func(d *deps) {
+		d.beforeWatchStatus = func() {
+			once.Do(func() {
+				st := openVaultAt(t, r.deps.env, r.other)
+				defer st.Close()
+				ctx := context.Background()
+				raw, _, err := st.SyncValue(ctx, "config")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var cfg map[string]any
+				_ = json.Unmarshal([]byte(raw), &cfg)
+				cfg["group"] = strings.Repeat("cd", 32)
+				data, _ := json.Marshal(cfg)
+				if err := st.SetSyncValue(ctx, "config", string(data)); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}, "--interval", "1h")
+	w.until(10, "the removal", has("removed"))
+}
+
+// sync status reads the watch record only from a small regular file: a FIFO never holds it, and an
+// oversized record is not trusted.
+func TestSyncStatusReadsTheWatchRecordSafely(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	lock, err := runlock.TryLock(filepath.Join(s.home, "sync-watch.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runlock.Unlock(lock)
+	if err := runlock.WriteOwner(lock, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(s.home, "sync-watch.json")
+	status := func() map[string]any {
+		t.Helper()
+		done := make(chan result, 1)
+		go func() { done <- s.run("sync", "status") }()
+		select {
+		case r := <-done:
+			if r.code != ExitOK {
+				t.Fatalf("status: %d %s", r.code, r.stderr)
+			}
+			watcher, _ := decodeSummary(t, r.stdout)["watcher"].(map[string]any)
+			return watcher
+		case <-time.After(10 * time.Second):
+			t.Fatal("sync status hung on the watch record")
+			return nil
+		}
+	}
+	if err := mkfifoAt(record); err == nil {
+		if watcher := status(); watcher["running"] != false {
+			t.Errorf("a FIFO record = %v", watcher)
+		}
+		_ = os.Remove(record)
+	}
+	body, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "started_at": time.Now(), "last_activity": time.Now()})
+	if err := os.WriteFile(record, append(body, []byte(strings.Repeat(" ", 128<<10))...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if watcher := status(); watcher["running"] != false {
+		t.Errorf("an oversized record = %v", watcher)
+	}
+}

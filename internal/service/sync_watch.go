@@ -192,7 +192,7 @@ func watcherStatus(home string) WatcherStatus {
 	}
 	owner, ok := runlock.Owner(name)
 	var rec watchRecord
-	data, err := os.ReadFile(filepath.Join(home, watchRecordFile))
+	data, err := runlock.ReadSmall(filepath.Join(home, watchRecordFile), 64<<10)
 	if !ok || err != nil || json.Unmarshal(data, &rec) != nil || rec.PID != owner {
 		return WatcherStatus{}
 	}
@@ -515,13 +515,8 @@ func (w *watch) jitter(d time.Duration) time.Duration {
 // checkLocally reads this device's view of its group from the vault alone and reports what changed since
 // the last look.
 func (w *watch) checkLocally(ctx context.Context) error {
-	cfg, found, err := syncengine.LoadConfig(ctx, w.store)
-	if err != nil || !found || cfg.Joining != nil {
-		return nil
-	}
-	eng := syncengine.New(syncengine.Options{Store: w.store, Rotates: rotationPolicy(w.catalog), IdentityRoot: identityRootOf(w.catalog), Now: w.s.now})
-	st, err := eng.Status(ctx)
-	if err != nil {
+	cfg, st, ok := w.readMembership(ctx)
+	if !ok {
 		return nil // a busy vault only delays the news to the next step
 	}
 	if cfg.Group != w.group {
@@ -570,7 +565,28 @@ func (w *watch) checkLocally(ctx context.Context) error {
 			return err
 		}
 	}
+	eng := syncengine.New(syncengine.Options{Store: w.store, Rotates: rotationPolicy(w.catalog), IdentityRoot: identityRootOf(w.catalog), Now: w.s.now})
 	return w.reportRotation(ctx, eng, st)
+}
+
+// readMembership reads the config and the membership it governs in one read transaction, so a move or
+// rejoin committing meanwhile never pairs one group's config with another's membership. ok is false while
+// sync is not set up, a join is unfinished, or the vault cannot be read.
+func (w *watch) readMembership(ctx context.Context) (syncengine.Config, syncengine.Status, bool) {
+	view, done, err := w.store.ReadView(ctx)
+	if err != nil {
+		return syncengine.Config{}, syncengine.Status{}, false
+	}
+	defer done()
+	cfg, found, err := syncengine.LoadConfig(ctx, view)
+	if err != nil || !found || cfg.Joining != nil {
+		return cfg, syncengine.Status{}, false
+	}
+	if w.s.d.BeforeWatchStatus != nil {
+		w.s.d.BeforeWatchStatus()
+	}
+	st, err := syncengine.New(syncengine.Options{Store: view, Rotates: rotationPolicy(w.catalog), IdentityRoot: identityRootOf(w.catalog), Now: w.s.now}).Status(ctx)
+	return cfg, st, err == nil
 }
 
 // checkedOnce marks the first local check, whose takeover count is the baseline.

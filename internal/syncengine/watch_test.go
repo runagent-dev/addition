@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func TestARateLimitDuringAPullStopsItWithTheWaitAsked(t *testing.T) {
 	}
 }
 
-// A wait longer than the push's deadline is handed back at once, with the wait, not as a timeout.
+// A wait longer than a watch push's deadline is handed back at once, with the wait, not as a timeout.
 func TestAnUploadRateLimitedPastItsDeadlineHandsTheWaitBack(t *testing.T) {
 	w := newWorld(t)
 	a := w.node("a")
@@ -62,7 +63,7 @@ func TestAnUploadRateLimitedPastItsDeadlineHandsTheWaitBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	started := time.Now()
-	_, err := a.eng.Push(ctx)
+	_, err := a.pinnedEngine().Push(ctx)
 	if wait, ok := mailbox.RetryAfter(err); !ok || wait < time.Minute {
 		t.Fatalf("push = %v, want the rate limit's wait", err)
 	}
@@ -548,8 +549,8 @@ func TestStatusReadsTheChainAndTheIdentityTogether(t *testing.T) {
 	}
 }
 
-// What a rate-limited read kept is bounded, and a blob kept without its index entry (a crash between the
-// two) is swept away.
+// What a rate-limited read kept is bounded by the hard byte cap even within one read, and a blob kept without
+// its index entry (a crash between the two) is swept away.
 func TestKeptBlobsAreBoundedAndSwept(t *testing.T) {
 	w := newWorld(t)
 	a, b := w.node("a"), w.node("b")
@@ -562,15 +563,20 @@ func TestKeptBlobsAreBoundedAndSwept(t *testing.T) {
 		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_backlog_%d", i)})
 	}
 	a.sync()
-	saved := maxKeptBlobs
-	maxKeptBlobs = 4
-	t.Cleanup(func() { maxKeptBlobs = saved })
+	saved := maxKeptHardBytes
+	maxKeptHardBytes = 8 << 10
+	t.Cleanup(func() { maxKeptHardBytes = saved })
 	rateLimitAfter(b, 10, nil)
 	_, _ = b.pinnedEngine().Pull(ctx)
 	keys, err := b.store.SyncKeys(ctx, keyFetched)
 	b.must(err)
-	if len(keys) > 4 {
-		t.Errorf("%d blobs kept, past the cap of 4", len(keys))
+	var kept int64
+	for _, key := range keys {
+		v, _, _ := b.store.SyncValue(ctx, key)
+		kept += int64(len(v))
+	}
+	if kept > maxKeptHardBytes {
+		t.Errorf("%d bytes kept in %d blobs, past the hard cap of %d", kept, len(keys), maxKeptHardBytes)
 	}
 	if slices.Contains(keys, keyFetched+strings.Repeat("ef", 32)) {
 		t.Error("a kept blob without an index entry was not swept")
@@ -592,5 +598,132 @@ func TestAnUploadThatKeepsFailingRunsOutAsATimeout(t *testing.T) {
 	_, err := a.eng.Push(ctx)
 	if _, ok := mailbox.RetryAfter(err); ok || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("push = %v, want a timeout", err)
+	}
+}
+
+// resumedListing is a mailbox whose listings went on from a saved position: they miss a name that landed
+// before that position, which only a listing from the beginning shows.
+type resumedListing struct {
+	mailbox.Mailbox
+	missed string
+}
+
+func (r resumedListing) List(ctx context.Context, group, cursor string) ([]string, string, error) {
+	names, next, err := r.Mailbox.List(ctx, group, cursor)
+	return slices.DeleteFunc(names, func(n string) bool { return n == r.missed }), next, err
+}
+
+func (r resumedListing) ListedFresh() bool { return false }
+
+func (r resumedListing) ListFresh(ctx context.Context, group string) ([]string, error) {
+	names, _, err := r.Mailbox.List(ctx, group, "")
+	return names, err
+}
+
+// A watch step applies nothing on a resumed listing alone: it lists from the beginning first, so a
+// membership change that landed before the saved position is judged before the ops it governs.
+func TestAResumedListingNeverAuthorisesApplying(t *testing.T) {
+	w := newWorld(t)
+	a, b, c := w.node("a"), w.node("b"), w.node("c")
+	a.init()
+	w.pair(a, b)
+	w.pair(a, c)
+	for _, n := range []*node{a, b, c} {
+		n.sync()
+	}
+	known := w.blobs()
+	c.connect("github", "late", vault.Credential{AccessToken: "gho_late"})
+	c.sync()
+	for name := range w.blobs() {
+		if _, ok := known[name]; !ok {
+			a.box.hide(name)
+		}
+	}
+	_, err := a.eng.Remove(context.Background(), c.id())
+	a.must(err)
+	removal := ""
+	for name, data := range w.blobs() {
+		if ch, err := parseChangeBlob(data); err == nil && ch.Kind == membership.Remove {
+			removal = filepath.Base(name)
+		}
+	}
+	ctx := context.Background()
+	pin, err := PinNow(ctx, b.store)
+	b.must(err)
+	eng := New(Options{Store: b.store, Mailbox: resumedListing{Mailbox: b.box, missed: removal}, Rotates: rotation, Now: w.clock.Now, Pinned: &pin})
+	if _, err := eng.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := b.account("github", "late"); ok {
+		t.Error("an op was applied from a resumed listing that missed the removal before it")
+	}
+}
+
+// A backlog larger than what may be kept still arrives under a recurring rate limit: what the current
+// read needs is never dropped to make room.
+func TestABacklogLargerThanTheKeepingCapStillArrives(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	b.sync()
+	seen := len(w.blobs())
+	for i := range 12 {
+		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_backlog_%d", i)})
+	}
+	a.sync()
+	saved := maxKeptBlobs
+	maxKeptBlobs = 4
+	t.Cleanup(func() { maxKeptBlobs = saved })
+	const burst = 5
+	backlog := len(w.blobs()) - seen
+	ctx := context.Background()
+	for range backlog/burst + 3 {
+		rateLimitAfter(b, burst, nil)
+		if _, err := b.pinnedEngine().Pull(ctx); err == nil {
+			if _, _, ok := b.account("github", "acct11"); !ok {
+				t.Fatal("the read finished without the whole backlog")
+			}
+			return
+		}
+	}
+	t.Fatalf("a backlog of %d blobs past a keeping cap of 4 never arrived", backlog)
+}
+
+// An upload the mailbox acknowledged counts, even when recording it afterwards fails.
+func TestAnAcknowledgedUploadCountsWhenItsBookkeepingFails(t *testing.T) {
+	w := newWorld(t)
+	a := w.node("a")
+	a.init()
+	a.connect("github", "acked", vault.Credential{AccessToken: "gho_acked"})
+	ctx := context.Background()
+	eng := a.pinnedEngine()
+	a.box.mu.Lock()
+	a.box.onPut = func([]byte) error {
+		cfg, _, _ := LoadConfig(ctx, a.store)
+		cfg.Location = "https://elsewhere.example"
+		return putJSON(ctx, a.store, keyConfig, cfg)
+	}
+	a.box.mu.Unlock()
+	n, err := eng.Push(ctx)
+	if n == 0 || !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("push = %d, %v; want the acknowledged upload counted, then the failure", n, err)
+	}
+}
+
+// A foreground upload rate limited past its deadline keeps S1d's timeout; only a watch step gets the wait.
+func TestAForegroundUploadRateLimitedPastItsDeadlineTimesOut(t *testing.T) {
+	w := newWorld(t)
+	a := w.node("a")
+	a.init()
+	a.connect("github", "late", vault.Credential{AccessToken: "gho_late"})
+	a.box.mu.Lock()
+	a.box.onPut = func([]byte) error { return &mailbox.BusyError{RetryAfter: 2 * time.Minute} }
+	a.box.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err := a.eng.Push(ctx)
+	if _, ok := mailbox.RetryAfter(err); ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a foreground push = %v, want a timeout", err)
 	}
 }

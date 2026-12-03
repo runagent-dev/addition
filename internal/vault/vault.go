@@ -171,6 +171,8 @@ type Store struct {
 	home string
 	// guard runs under the writer lock before every write; see Guarded.
 	guard func(context.Context, *Tx) error
+	// inView marks a store that reads through one read transaction; see ReadView.
+	inView bool
 }
 
 func notInitializedAt(home string) error {
