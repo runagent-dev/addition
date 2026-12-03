@@ -32,8 +32,8 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !res.Head().Confirmed(id.device.ID) {
-		return 0, nil
+	if !res.Head().Confirmed(id.device.ID) || res.Head().Moved != nil {
+		return 0, nil // a group that moved takes no more writes: they wait for the rejoin
 	}
 	if err := e.sealNewOps(ctx, cfg, id); err != nil {
 		return 0, err
@@ -74,7 +74,7 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 		if err != nil {
 			return err
 		}
-		gossip, err := gossipOf(ctx, tx, me)
+		gossip, err := gossipOf(ctx, tx, cfg.Group, me)
 		if err != nil {
 			return err
 		}
@@ -115,7 +115,7 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 }
 
 // gossipOf is the newest accepted header of every other device, each signed by its own device.
-func gossipOf(ctx context.Context, tx *vault.Tx, me string) ([]SignedHeader, error) {
+func gossipOf(ctx context.Context, tx *vault.Tx, group, me string) ([]SignedHeader, error) {
 	latest, err := tx.LatestSyncHeaders(ctx)
 	if err != nil {
 		return nil, err
@@ -129,7 +129,9 @@ func gossipOf(ctx context.Context, tx *vault.Tx, me string) ([]SignedHeader, err
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, signed)
+		if signed.Header.Group == group { // a group this vault left before a move is nobody's business here
+			out = append(out, signed)
+		}
 	}
 	return out, nil
 }

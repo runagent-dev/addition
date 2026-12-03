@@ -136,6 +136,8 @@ func (a *adversary) reveal() {
 	a.hidden, a.hideAll = map[string]bool{}, false
 }
 
+var keyringMock sync.Once
+
 // world is one shared mailbox and a clock. The mailbox is a folder, or `mailbox serve` storing its blobs in
 // that folder, reached over HTTP.
 type world struct {
@@ -148,7 +150,7 @@ type world struct {
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
-	keyring.MockInit()
+	keyringMock.Do(keyring.MockInit)
 	return &world{t: t, folder: t.TempDir(), clock: &clock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}}
 }
 

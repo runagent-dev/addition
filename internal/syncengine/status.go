@@ -19,6 +19,8 @@ const (
 	RolePending = "pending"
 	RoleJoining = "joining"
 	RoleRemoved = "removed"
+	// RoleMoved is a device of a group that moved to another mailbox: it rejoins there.
+	RoleMoved = "moved"
 )
 
 type DeviceStatus struct {
@@ -55,6 +57,10 @@ type Status struct {
 	Refused     int        `json:"refused_ops"`
 	// Removals are the changes on the line that removed devices (removes and takeovers), oldest first.
 	Removals []Removal `json:"removals"`
+	// Moved is where the group moved, once it did.
+	Moved *membership.Moved `json:"moved,omitempty"`
+	// MovePending is a mailbox move this device left unfinished.
+	MovePending string `json:"move_pending,omitempty"`
 }
 
 // Removal is one change that removed devices that held the group key: the rotation list is taken per removal.
@@ -143,6 +149,12 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st := Status{Group: cfg.Group, Device: id.device.ID, Mailbox: cfg.Location, Membership: head.Seq, Epoch: head.Epoch,
 		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removalsOf(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
+	st.Moved = head.Moved
+	if plan, found, err := loadMovePlan(ctx, e.store); err != nil {
+		return st, err
+	} else if found {
+		st.MovePending = plan.Location
+	}
 	if !cfg.LastPull.IsZero() {
 		t := cfg.LastPull
 		st.LastPull = &t
@@ -201,6 +213,8 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 func roleOf(head membership.State, me string, cfg Config) string {
 	m, member := head.Member(me)
 	switch {
+	case head.Moved != nil && cfg.Joining == nil:
+		return RoleMoved
 	case member && head.Primary == me:
 		return RolePrimary
 	case member && m.Status == membership.Confirmed:

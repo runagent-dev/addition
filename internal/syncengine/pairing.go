@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -114,6 +115,12 @@ func (e *Engine) asPrimary(ctx context.Context) (Config, membership.Resolution, 
 	if res.Halt != nil {
 		return cfg, res, id, ErrHalted
 	}
+	if pending, err := movePending(ctx, e.store); err != nil || pending {
+		if err == nil {
+			err = ErrMoveInProgress
+		}
+		return cfg, res, id, err
+	}
 	return cfg, res, id, nil
 }
 
@@ -139,7 +146,15 @@ func (e *Engine) Invite(ctx context.Context) (Invite, error) {
 	if err != nil {
 		return Invite{}, err
 	}
+	if r, ok := e.box.(mailbox.InviteRegistrar); ok {
+		if err := r.RegisterInvite(ctx, cfg.Group, mailbox.TokenHash(mailbox.InviteToken(secret)), stored.Expires); err != nil {
+			return Invite{}, err
+		}
+	}
 	code := inviteCode{group: cfg.Group, head: res.Head().Head, secret: secret}
+	if label := res.Head().Mailbox; label != MailboxFolder {
+		code.location = label
+	}
 	return Invite{Code: code.text(), Expires: stored.Expires}, nil
 }
 
@@ -169,14 +184,19 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if err != nil {
 		return err
 	}
+	stored, _ := loadChain(ctx, e.store)
 	if found && cfg.Group != invite.group {
-		return ErrConfigured
+		if moved, err := e.movedTo(ctx, cfg); err != nil || moved == nil || moved.Group != invite.group {
+			return ErrConfigured
+		}
+		stored = chain{} // rejoining where the group moved: the old chain says nothing about the new one
 	}
+	e.inviteToken = mailbox.InviteToken(invite.secret)
+	defer func() { e.inviteToken = nil }()
 	changes, _, err := e.readChanges(ctx, invite.group)
 	if err != nil {
 		return err
 	}
-	stored, _ := loadChain(ctx, e.store)
 	res, err := membership.Resolve(invite.group, append(stored.changes, changes...), stored.head)
 	if err != nil {
 		return ErrNoChain
@@ -225,8 +245,13 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 		e.beforeHeadStore()
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		cfg := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC()}}
-		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
+		joining := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC(), Token: e.inviteToken}}
+		if found && cfg.Group != invite.group {
+			if err := saveChain(ctx, tx, nil, ""); err != nil {
+				return err
+			}
+		}
+		if err := putJSON(ctx, tx, keyConfig, joining); err != nil {
 			return err
 		}
 		_, _, err := e.storeHead(ctx, tx, invite.group, res.Valid(), nil)

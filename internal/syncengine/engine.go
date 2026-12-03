@@ -5,6 +5,7 @@ package syncengine
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,11 @@ type Engine struct {
 	afterHead func() error
 	// recovering lets Recover's own steps use a group whose recovery has not finished.
 	recovering bool
+	// recoverySigner and inviteToken go with requests to a network mailbox while a recovery or a join needs them.
+	recoverySigner ed25519.PrivateKey
+	inviteToken    []byte
+	// afterMovedPublished runs once a move's moved change is out, before this device switches groups.
+	afterMovedPublished func() error
 }
 
 type Options struct {
@@ -86,7 +92,11 @@ func New(o Options) *Engine {
 	if o.Random == nil {
 		o.Random = rand.Reader
 	}
-	return &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
+	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
+	if a, ok := o.Mailbox.(mailbox.Authenticated); ok {
+		a.UseCredentials(e.credentials)
+	}
+	return e
 }
 
 // Config is the device-local sync setup: the group and where this device reaches its mailbox.
@@ -105,6 +115,8 @@ type Joining struct {
 	Request     string    `json:"request"`
 	RequestedAt time.Time `json:"requested_at"`
 	Accepted    string    `json:"accepted,omitempty"`
+	// Token is the invite's access token, which a network mailbox asks for until the device is enrolled.
+	Token []byte `json:"token,omitempty"`
 }
 
 const (
@@ -119,6 +131,7 @@ const (
 	keyRepublish = "republished"
 	keyRefused   = "refused"
 	keyClaim     = "claim"
+	keyMove      = "move"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
@@ -326,6 +339,12 @@ func (e *Engine) publishChanges(ctx context.Context, cfg Config, res membership.
 func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membership.Resolution) (membership.Change, error)) (membership.Change, error) {
 	var made membership.Change
 	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if pending, err := movePending(ctx, tx); err != nil || pending {
+			if err == nil {
+				err = ErrMoveInProgress
+			}
+			return err
+		}
 		c, err := loadChain(ctx, tx)
 		if err != nil {
 			return err

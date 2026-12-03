@@ -26,6 +26,8 @@ type State struct {
 	Recovery    PublicKeys
 	Members     []Member
 	Removed     []Position
+	// Moved is set once the group moved; only a takeover may follow it.
+	Moved *Moved
 	// enrolledBy maps a pending member to the hash of the change that enrolled it.
 	enrolledBy map[string]string
 }
@@ -100,7 +102,7 @@ func root(c Change) State {
 func (s State) after(c Change) State {
 	next := State{Group: s.Group, Head: c.Hash(), Seq: c.Seq, Takeover: c.Takeover, Primary: c.Primary, Epoch: c.Epoch,
 		EpochParent: s.EpochParent, Mailbox: c.Mailbox, Recovery: c.Recovery, Members: c.Members, Removed: c.Removed,
-		enrolledBy: map[string]string{}}
+		Moved: c.Moved, enrolledBy: map[string]string{}}
 	if c.Keys != nil {
 		next.EpochParent = c.Parent
 	}
@@ -173,6 +175,9 @@ func (s State) check(c Change) error {
 	if c.V != FormatVersion || c.Group != s.Group || c.Seq != s.Seq+1 || c.Parent != s.Head || c.Mailbox != s.Mailbox ||
 		!c.Recovery.equal(s.Recovery) || c.RecoverySignature != nil {
 		return invalid("does not follow its parent")
+	}
+	if s.Moved != nil && c.Kind != Takeover {
+		return invalid("the group moved")
 	}
 	signer, key := s.signingKey(c.Kind)
 	if signer == "" || c.Signer != signer || !c.verify(key) {
@@ -265,6 +270,12 @@ func (s State) check(c Change) error {
 			return invalid("a takeover starts an epoch sealed to the taking device and the recovery key")
 		}
 		want.Keys, want.Seen = c.Keys, c.Seen
+	case Move:
+		if c.Moved == nil || !ValidHash(c.Moved.Group) || c.Moved.Group == s.Group || c.Moved.Mailbox == "" || len(c.Moved.Mailbox) > maxMailboxLabel ||
+			c.Subject != c.Moved.Group {
+			return invalid("a move names the new group and its mailbox")
+		}
+		want.Moved = c.Moved
 	default:
 		return invalid("unknown kind")
 	}
@@ -428,6 +439,17 @@ func (s State) confirmedMembers() []Member {
 }
 
 func (s State) recoveryMember() Member { return Member{ID: RecoveryID, PublicKeys: s.Recovery} }
+
+// maxMailboxLabel bounds a mailbox location a change names.
+const maxMailboxLabel = 2048
+
+// NewMove ends the group: it continues as the group to, in another mailbox.
+func (s State) NewMove(to Moved) Change {
+	c := s.stated(Move)
+	c.Subject = to.Group
+	c.Moved = &to
+	return c
+}
 
 // NewHandover makes a confirmed member the primary.
 func (s State) NewHandover(to string) Change {

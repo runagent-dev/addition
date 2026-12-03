@@ -199,3 +199,11 @@ func encode(v any) []byte {
 }
 
 func nameOf(data []byte) string { return mailbox.Name(data) }
+
+// ChangeBlob is a membership change as the mailbox stores it.
+func ChangeBlob(c membership.Change) []byte {
+	return encode(changeBlob{T: blobChange, Change: c.Marshal()})
+}
+
+// AcceptBlob is a pending device's acceptance as the mailbox stores it.
+func AcceptBlob(a membership.Accept) []byte { return encode(acceptBlob{T: blobAccept, Accept: a}) }

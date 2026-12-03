@@ -266,6 +266,9 @@ func (e *Engine) firstRefused(ctx context.Context, r stateReader, res membership
 		if err != nil {
 			return 0, err
 		}
+		if h.Header.Group != head.Group {
+			continue // accepted in a group this vault moved from: judged there, kept here
+		}
 		if _, onLine := res.At(h.Header.MHash); !onLine {
 			earlier(s.Seq)
 			break

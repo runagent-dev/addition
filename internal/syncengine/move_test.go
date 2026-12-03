@@ -43,7 +43,6 @@ func (n *node) move(to *world) (Moved, *adversary, error) {
 
 func TestSyncMoveWithAnOfflineWriterThatRejoins(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	w := newWorld(t)
 	a, b := w.node("a"), w.node("b")
 	a.connect("github", "base", vault.Credential{AccessToken: githubToken})
