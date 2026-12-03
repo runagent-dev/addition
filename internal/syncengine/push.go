@@ -39,8 +39,9 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if !res.Head().Confirmed(id.device.ID) || res.Head().Moved != nil {
 		return 0, nil // a group that moved takes no more writes: they wait for the rejoin
 	}
-	if err := e.sealNewOps(ctx, cfg, id); err != nil {
-		return 0, err
+	moved, err := e.sealNewOps(ctx, cfg, id)
+	if err != nil || moved {
+		return 0, err // a move found under the lock: nothing more goes to the old mailbox, sealed before or not
 	}
 	if err := e.noteExposure(ctx, res); err != nil { // before the upload, whatever becomes of it
 		return 0, err
@@ -48,12 +49,13 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	return e.upload(ctx, cfg, id.device.ID)
 }
 
-func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error {
+// sealNewOps seals this device's new ops; moved reports that the head, read under the writer lock, is a move.
+func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) (moved bool, err error) {
 	me := id.device.ID
 	if e.beforeSeal != nil {
 		e.beforeSeal()
 	}
-	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		c, err := loadChain(ctx, tx)
 		if err != nil {
 			return err
@@ -63,7 +65,8 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 			return err
 		}
 		head := res.Head()
-		if !head.Confirmed(me) || head.Moved != nil {
+		moved = head.Moved != nil
+		if !head.Confirmed(me) || moved {
 			return nil // a group that moved takes no op sealed on its move: they wait for the rejoin
 		}
 		gk, ok := e.groupKeys(res, id)[head.Epoch]
@@ -116,6 +119,7 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 		}
 		return nil
 	})
+	return moved, err
 }
 
 // gossipOf is the newest accepted header of every other device, each signed by its own device.

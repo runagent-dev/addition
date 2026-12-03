@@ -205,14 +205,22 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	}
 	stored, _ := loadChain(ctx, e.store)
 	if found && cfg.Group != invite.group {
-		if moved, err := e.movedTo(ctx, cfg); err != nil || moved == nil || moved.Group != invite.group {
+		// A group that moved, once or more since this device last read it, takes it to whichever group a person
+		// pairs it with now: the words compared on both screens are what binds the two.
+		if moved, err := e.movedTo(ctx, cfg); err != nil || moved == nil {
 			return ErrConfigured
 		}
 	}
 	// A chain of another group (one this device moved from, or a join it gave up) says nothing about this one,
 	// and the keys it listed this device under stay there: the device joins under a new id.
 	otherGroup := len(stored.changes) > 0 && stored.changes[0].Hash() != invite.group
+	var past []PastRemoval
 	if otherGroup {
+		if found { // what the group this device leaves removed, with what its devices could read, stays listed
+			if past, err = e.pastRemovals(ctx); err != nil {
+				return err
+			}
+		}
 		stored = chain{}
 	}
 	e.inviteToken = mailbox.InviteToken(invite.secret)
@@ -242,7 +250,7 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if found, err := getJSON(ctx, e.store, keyJoinPending, &pending); err != nil {
 		return err
 	} else if found && pending.Group == invite.group && pending.Invite == req.Invite {
-		return e.sendJoin(ctx, invite, location, otherGroup, res, pending.Blob) // the very request a lost answer may have spent the invite on
+		return e.sendJoin(ctx, invite, location, otherGroup, res, pending.Blob, past) // the very request a lost answer may have spent the invite on
 	}
 	fresh, err := e.needsNewID(ctx, res, id.device.ID)
 	if err != nil {
@@ -271,7 +279,7 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if err := putJSON(ctx, e.store, keyJoinPending, pendingJoin{Group: invite.group, Invite: req.Invite, Blob: data}); err != nil {
 		return err
 	}
-	return e.sendJoin(ctx, invite, location, otherGroup, res, data)
+	return e.sendJoin(ctx, invite, location, otherGroup, res, data, past)
 }
 
 // pendingJoin is a join request built and kept before it is sent, with the identity it names already this
@@ -282,7 +290,7 @@ type pendingJoin struct {
 	Blob   []byte `json:"blob"`
 }
 
-func (e *Engine) sendJoin(ctx context.Context, invite inviteCode, location string, otherGroup bool, res membership.Resolution, data []byte) error {
+func (e *Engine) sendJoin(ctx context.Context, invite inviteCode, location string, otherGroup bool, res membership.Resolution, data []byte, past []PastRemoval) error {
 	name, err := e.box.Put(ctx, invite.group, data)
 	if err != nil {
 		return err
@@ -294,6 +302,15 @@ func (e *Engine) sendJoin(ctx context.Context, invite inviteCode, location strin
 		joining := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC(),
 			InviteExpires: invite.expires, Token: e.inviteToken}}
 		if otherGroup {
+			if len(past) > 0 {
+				var kept []PastRemoval
+				if _, err := getJSON(ctx, tx, keyPastRemovals, &kept); err != nil {
+					return err
+				}
+				if err := putJSON(ctx, tx, keyPastRemovals, append(kept, past...)); err != nil {
+					return err
+				}
+			}
 			if err := saveChain(ctx, tx, nil, ""); err != nil {
 				return err
 			}
@@ -613,6 +630,11 @@ func (e *Engine) StaleJoin(ctx context.Context) (bool, error) {
 	expired := e.now().After(cfg.Joining.expires())
 	if moved, err := e.movedTo(ctx, cfg); err == nil && moved != nil {
 		return true, nil // the group moved: an invite of the new one is needed
+	}
+	if expired {
+		if st, err := e.Status(ctx); err == nil && st.Role == RoleJoining {
+			return true, nil // never enrolled and its invite lapsed: settled here, whatever the mailbox says
+		}
 	}
 	pairing, enrolled, err := e.MyPairing(ctx)
 	if errors.Is(err, mailbox.ErrDenied) && expired {

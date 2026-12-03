@@ -485,3 +485,46 @@ func TestAMailboxNobodyAnswersIsExitFive(t *testing.T) {
 	s.atTerminal("SOME-SETUP-CODE")
 	s.wantError(s.run("sync", "init", "--mailbox", "http://127.0.0.1:1"), ExitUpstreamServer, "mailbox-unreachable")
 }
+
+func TestCredentialsGivenForANewMailboxNeverReachTheOldOne(t *testing.T) {
+	s := newSyncHarness(t)
+	old := &fakeBucket{objects: map[string][]byte{}}
+	oldTS := httptest.NewServer(old)
+	t.Cleanup(oldTS.Close)
+	s.secrets = append(s.secrets, s3TestSecret)
+	lookup := s.deps.env.LookupEnv
+	s.deps.env.LookupEnv = func(key string) (string, bool) {
+		switch key {
+		case "AWS_ACCESS_KEY_ID":
+			return s3TestKeyID, true
+		case "AWS_SECRET_ACCESS_KEY":
+			return s3TestSecret, true
+		}
+		return lookup(key)
+	}
+	s.initSyncAt("s3://bucket/sync?endpoint=" + url.QueryEscape(oldTS.URL) + "&region=us-east-1")
+	s.tty.Reset()
+	s.atTerminal()
+	s.mustRun("sync", "invite")
+	code := inviteCodeText.FindString(s.tty.String())
+	s.secrets = append(s.secrets, code)
+	s.atTerminal(code)
+	if r := s.runAt(s.other, "sync", "join", "--key-file"); r.code != ExitOK || state(t, r) != "waiting-for-approval" {
+		t.Fatalf("join: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	newBucket := "s3://bucket/elsewhere?endpoint=" + url.QueryEscape(oldTS.URL+"/") + "&region=us-east-1"
+	file := filepath.Join(privateTempDir(t), "credentials")
+	if err := os.WriteFile(file, []byte("[default]\naws_access_key_id = AKIDFORTHENEWONE\naws_secret_access_key = new-secret-0006\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.secrets = append(s.secrets, "new-secret-0006")
+	s.atTerminal()
+	_ = s.runAt(s.other, "sync", "join", "--mailbox", newBucket, "--s3-credentials", file)
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	for _, a := range old.auth {
+		if strings.Contains(a, "AKIDFORTHENEWONE") {
+			t.Fatal("credentials given for the new mailbox went to the old one")
+		}
+	}
+}

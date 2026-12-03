@@ -75,7 +75,7 @@ const remoteAttempts = 3
 // OpenRemote checks the address and returns a client for it; nothing is sent yet.
 func OpenRemote(raw string, o RemoteOptions) (*Remote, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+	if err != nil || u.Host == "" || strings.Contains(u.Host, "%") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return nil, ErrBadLocation
 	}
 	switch strings.ToLower(u.Scheme) {

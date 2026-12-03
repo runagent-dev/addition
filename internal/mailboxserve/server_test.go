@@ -444,9 +444,9 @@ func TestInviteTokensAllowOneJoinAndOneAcceptAndExpire(t *testing.T) {
 	if _, err := j.Put(ctx, c.group(), accept); err != nil {
 		t.Fatalf("the acceptance = %v", err)
 	}
-	again := membership.Accept{Group: c.group(), Device: joiner.id, Enroll: strings.Repeat("b", 64)}
-	again.Sign(joiner.sign)
-	if _, err := j.Put(ctx, c.group(), syncengine.AcceptBlob(again)); !errors.Is(err, mailbox.ErrDenied) {
+	second := newDevice(t)
+	h.publish(p, c.group(), changeBlob(c.enroll(second)))
+	if _, err := j.Put(ctx, c.group(), syncengine.AcceptBlob(c.accept(second))); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("a second acceptance on one invite = %v", err)
 	}
 

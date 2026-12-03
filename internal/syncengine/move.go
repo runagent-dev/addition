@@ -28,6 +28,9 @@ var (
 	// ErrMoveTakenOver is a move whose new group a takeover went on with before the seed was in: the old group
 	// points there and the new one is live under another primary, so the plan is cleared and nothing deleted.
 	ErrMoveTakenOver = errors.New("the new group was taken over before this device finished seeding it; it is live under its new primary: ask it for an invite and run `addition sync join`")
+	// ErrMoveOverruled is a move whose moved change the old group carries, with a takeover of the old group
+	// after it: the plan is cleared and nothing deleted.
+	ErrMoveOverruled = errors.New("the move was published, then the old group was taken over; nothing was deleted: the new group stays where the old one points")
 	// ErrMoveBusy is a second `sync move` on this device while one runs.
 	ErrMoveBusy = errors.New("another `addition sync move` is running on this device; wait for it, then run this again")
 )
@@ -260,6 +263,12 @@ func (e *Engine) AbandonMove(ctx context.Context, to mailbox.Mailbox) error {
 	if published, err := e.moveIsOut(ctx, plan); err != nil || published {
 		if err == nil {
 			err = ErrMovePublished
+			if overruled, _ := e.moveSuperseded(ctx, plan); overruled {
+				if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
+					return err
+				}
+				err = ErrMoveOverruled
+			}
 		}
 		return err
 	}
@@ -316,12 +325,41 @@ func (e *Engine) moveSuperseded(ctx context.Context, plan movePlan) (bool, error
 		return false, err
 	}
 	head := res.Head().Head
-	return head != moved.Parent && head != moved.Hash(), nil
+	_, published := res.At(moved.Hash())
+	return published && head != moved.Hash() || !published && head != moved.Parent, nil
+}
+
+// movePublished reports whether the old group's line, as this device holds it, carries the moved change: then
+// the new group is where the old one points, whatever came after, and is never deleted.
+func (e *Engine) movePublished(ctx context.Context, plan movePlan) (bool, error) {
+	moved, err := membership.Parse(plan.Moved)
+	if err != nil {
+		return false, err
+	}
+	cfg, err := e.config(ctx)
+	if err != nil {
+		return false, err
+	}
+	res, err := e.resolution(ctx, cfg)
+	if err != nil {
+		return false, err
+	}
+	_, onLine := res.At(moved.Hash())
+	return onLine, nil
 }
 
 // dropSupersededMove clears a move the old group's line went on without: the new group, never announced,
 // is deleted where it can be, and membership is no longer held back for it.
 func (e *Engine) dropSupersededMove(ctx context.Context, to mailbox.Mailbox, plan movePlan) error {
+	if published, err := e.movePublished(ctx, plan); err != nil || published {
+		if err != nil {
+			return err
+		}
+		if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
+			return err
+		}
+		return ErrMoveOverruled // the old group points to the new one: it stays
+	}
 	if a, ok := to.(mailbox.Authenticated); ok {
 		a.UseCredentials(plan.credentials)
 	}

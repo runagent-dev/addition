@@ -504,6 +504,7 @@ func TestS3LocationsAreParsedAndPlainHTTPOnlyOnLoopback(t *testing.T) {
 		{"s3://my.dotted.bucket?region=us-east-1&style=virtual", false, ""},
 		{"s3://bucket?region=us-east-1&style=virtual&endpoint=http%3A%2F%2Flocalhost%3A9000", false, ""},
 		{"s3://bucket?region=us-east-1&style=virtual&endpoint=http%3A%2F%2F127.0.0.1%3A9000", false, ""},
+		{"s3://bucket?region=us-east-1&endpoint=https%3A%2F%2F%5Bfe80%3A%3A1%2525eth0%5D%3A9000", false, ""},
 	} {
 		loc, err := mailbox.ParseS3(tc.raw)
 		if (err == nil) != tc.ok {
@@ -529,7 +530,7 @@ func TestMailboxKinds(t *testing.T) {
 			t.Errorf("KindOf(%s) = %s, want %s", raw, got, want)
 		}
 	}
-	for _, raw := range []string{"http://box.example", "ftp://x", "https://user:pw@box.example", "https://box.example/?q=1"} {
+	for _, raw := range []string{"http://box.example", "ftp://x", "https://user:pw@box.example", "https://box.example/?q=1", "https://[fe80::1%25eth0]:8789"} {
 		if _, err := mailbox.OpenRemote(raw, mailbox.RemoteOptions{}); err == nil {
 			t.Errorf("OpenRemote(%s) accepted it", raw)
 		}

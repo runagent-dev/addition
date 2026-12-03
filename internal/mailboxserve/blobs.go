@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
@@ -168,12 +169,19 @@ func inspect(group string, res *membership.Resolution, data []byte) (blobInfo, e
 		}
 		a := b.Accept
 		key, ok := lineKey(*res, a.Device)
-		if a.Group != group || !ok || !a.Verify(key) {
+		if a.Group != group || !ok || !a.Verify(key) || !membership.ValidHash(a.Enroll) || !enrolls(*res, a.Enroll, a.Device) {
 			return blobInfo{}, errShape
 		}
 		return blobInfo{kind: kindAccept, identity: "accept " + a.Hash(), accept: a}, nil
 	}
 	return blobInfo{}, errShape
+}
+
+// enrolls reports whether the chain holds an enroll of device under that hash: what an acceptance accepts.
+func enrolls(res membership.Resolution, hash, device string) bool {
+	return slices.ContainsFunc(res.Valid(), func(c membership.Change) bool {
+		return c.Kind == membership.Enroll && c.Subject == device && c.Hash() == hash
+	})
 }
 
 // lineKey is the signing key the winning line lists for a device, never one a losing branch gave it.

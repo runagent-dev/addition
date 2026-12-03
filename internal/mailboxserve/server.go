@@ -58,6 +58,10 @@ type Limits struct {
 	// ChangeBytes caps a group's membership changes apart from GroupBytes, so ops filling a group never block a
 	// removal, a takeover or a move.
 	ChangeBytes int64
+	// TakeoverReserve is the part of ChangeBytes only takeovers may use.
+	TakeoverReserve int64
+	// Clients caps how many client addresses the rate limiter remembers; the idlest are forgotten first.
+	Clients int
 	// PerIPConcurrent caps one client address's requests in flight; InFlightBytes the bodies all of them hold.
 	PerIPConcurrent int
 	InFlightBytes   int64
@@ -81,6 +85,12 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.ChangeBytes == 0 {
 		l.ChangeBytes = 16 << 20
+	}
+	if l.TakeoverReserve == 0 {
+		l.TakeoverReserve = min(1<<20, l.ChangeBytes/4)
+	}
+	if l.Clients == 0 {
+		l.Clients = 10000
 	}
 	if l.ReaderBlobs == 0 {
 		l.ReaderBlobs = 16
@@ -491,7 +501,7 @@ func (s *Server) clientAddr(r *http.Request) string {
 		if values := r.Header.Values(s.cfg.ClientIPHeader); len(values) > 0 {
 			parts := strings.Split(values[len(values)-1], ",")
 			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
-				return ip.String()
+				return addressGroup(ip.String())
 			}
 		}
 	}
@@ -499,13 +509,26 @@ func (s *Server) clientAddr(r *http.Request) string {
 	if err != nil {
 		return r.RemoteAddr
 	}
-	return host
+	return addressGroup(host)
 }
 
-// take spends n tokens of addr's bucket; it reports false when the bucket is empty.
+// addressGroup is what one client counts as: its IPv4 address, or its IPv6 /64, which one host can fill alone.
+func addressGroup(host string) string {
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() != nil {
+		return host
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// take spends n tokens of addr's bucket; it reports false when the bucket is empty. The buckets are capped
+// at Limits.Clients: past it, full ones are forgotten, then the idlest.
 func (s *Server) take(addr string, n float64) bool {
 	now := s.cfg.Now()
 	b, ok := s.buckets[addr]
+	if !ok && len(s.buckets) >= s.limits.Clients {
+		s.forgetBuckets(now)
+	}
 	if !ok {
 		b = &bucket{tokens: float64(s.limits.Burst), last: now}
 		s.buckets[addr] = b
@@ -520,6 +543,23 @@ func (s *Server) take(addr string, n float64) bool {
 	}
 	b.tokens -= n
 	return true
+}
+
+func (s *Server) forgetBuckets(now time.Time) {
+	for addr, b := range s.buckets {
+		if b.tokens+now.Sub(b.last).Seconds()*s.limits.PerSecond >= float64(s.limits.Burst) {
+			delete(s.buckets, addr) // full again: forgetting it changes nothing
+		}
+	}
+	for len(s.buckets) >= s.limits.Clients {
+		idlest, at := "", now
+		for addr, b := range s.buckets {
+			if b.last.Before(at) || idlest == "" {
+				idlest, at = addr, b.last
+			}
+		}
+		delete(s.buckets, idlest)
+	}
 }
 
 var noncePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -811,7 +851,7 @@ func (s *Server) get(ctx context.Context, g *group, a access, c *call) (int, []b
 		return 0, nil, errNotFound
 	}
 	if !a.full && kind != kindChange {
-		return 0, nil, errForbidden
+		return 0, nil, errNotFound // hidden looks absent: a reader learns nothing of what it may not read
 	}
 	data, err := s.disk.folder.Get(ctx, g.id, c.name)
 	if err != nil {
@@ -832,7 +872,9 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 		return 0, nil, errFull
 	}
 	if blobKind(c.body) == kindChange {
-		if g.changeBytes+int64(len(c.body)) > s.limits.ChangeBytes {
+		// Takeovers alone may use the last TakeoverReserve bytes, so no flood of changes can block a recovery.
+		if g.changeBytes+int64(len(c.body)) > s.limits.ChangeBytes-s.limits.TakeoverReserve && !isTakeover(c.body) ||
+			g.changeBytes+int64(len(c.body)) > s.limits.ChangeBytes {
 			return 0, nil, errFull
 		}
 	} else if g.bytes-g.changeBytes+int64(len(c.body)) > s.limits.GroupBytes {
@@ -850,6 +892,11 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 	case kindChange:
 		if res.Accepts(info.change) != nil { // judged on its parent's state alone, as the chain judges it
 			return 0, nil, errBadRequest
+		}
+		// A read-only signer (a removed former primary among them) adds nothing the line does not take next: a
+		// change on the head, or a takeover, which the recovery key alone signs.
+		if !a.full && info.change.Kind != membership.Takeover && info.change.Parent != res.Head().Head {
+			return 0, nil, errForbidden
 		}
 	case kindOp:
 		if !a.full {
@@ -928,4 +975,10 @@ func (s *Server) registerInvite(g *group, a access, c *call) (int, []byte, error
 	}
 	g.invites = live
 	return http.StatusCreated, nil, nil
+}
+
+// isTakeover reports whether a change blob holds a takeover; the full check comes after.
+func isTakeover(data []byte) bool {
+	c, ok := parseChange(data)
+	return ok && c.Kind == membership.Takeover
 }

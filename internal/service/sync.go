@@ -91,6 +91,7 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrMoveSuperseded, "membership-moved", ExitUsage},
 	{syncengine.ErrMoveBusy, "move-in-progress", ExitUsage},
 	{syncengine.ErrMoveTakenOver, "membership-moved", ExitUsage},
+	{syncengine.ErrMoveOverruled, "membership-moved", ExitUsage},
 	{mailbox.ErrUnreachable, "mailbox-unreachable", ExitUpstreamServer},
 	{mailbox.ErrUpstream, "mailbox-error", ExitUpstreamServer},
 	{syncengine.ErrIncomplete, "mailbox-incomplete", ExitUpstreamServer},
@@ -524,7 +525,8 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, syncError(err)
 	}
 	if found && cfg.Joining != nil {
-		if mailbox.KindOf(cfg.Location) == mailbox.KindS3 && o.S3Credentials != "" { // a file given now wins, and is kept
+		givenHere := location == "" || location == cfg.Location                                   // credentials go only to the mailbox they were given for
+		if mailbox.KindOf(cfg.Location) == mailbox.KindS3 && o.S3Credentials != "" && givenHere { // a file given now wins, and is kept
 			if _, err := s.prepareMailbox(ctx, tty, st, o.MailboxOptions, cfg.Location, false); err != nil {
 				return nil, err
 			}

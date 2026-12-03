@@ -795,7 +795,10 @@ token and a SigV4 vector, made independently of the Go code.
   One copy is kept per change (its hash), op (its header hash), join (device and invite) or acceptance, however
   it is wrapped: another wrapping is a 200 that stores nothing. A read-only signer (a removed or pending device,
   an invite) stores at most 16 blobs in a group. Membership changes count against their own 16 MiB, apart from
-  the group's 256 MiB, so ops filling a group never block a removal, a takeover or a move. A join request is
+  the group's 256 MiB, so ops filling a group never block a removal, a takeover or a move; the last MiB of it is
+  for takeovers alone. A read-only signer (a removed former primary among them) stores only a change on the head
+  or a takeover, never one on a parent long past. An acceptance must name an enroll of its device the chain holds.
+  A blob a read-only signer may not read answers 404, as an absent one does. A join request is
   checked field by field (an invite id of 16 bytes in hex, a 32-byte MAC, 64-byte signatures, a former id only
   with its signature), unknown fields refused. A restricted listing counts, and pages over, only the changes it
   shows.
@@ -823,8 +826,9 @@ token and a SigV4 vector, made independently of the Go code.
   listing pages over the index's membership changes alone. A group renamed into place is committed: a failure
   after the rename still spends the setup code. A blob on disk the index lacks (a crash between the two, a blob
   restored by hand) is checked against its name and indexed on the next access. Limits: 1 MiB a blob, 256 MiB a
-  group, a token bucket of 20 requests a second with a burst of 600 per client address (the connection's, or the
-  last address in a header a reverse proxy sets, named with `--client-ip-header` and trusted only then), 8 requests in flight per
+  group, a token bucket of 20 requests a second with a burst of 600 per client address (the connection's, an IPv6
+  one by its /64, or the last address in a header a reverse proxy sets, named with `--client-ip-header` and trusted
+  only then; at most 10,000 addresses are remembered, full and then idlest buckets forgotten first), 8 requests in flight per
   address and 32 MiB of bodies in flight in all (a body's declared length, or the most its route takes, is
   reserved before it is read, and the answer's room too), held until the answer is fully written, so a slow
   reader holds no more than its place and memory stays bounded without spooling bodies to disk.
@@ -884,11 +888,16 @@ token and a SigV4 vector, made independently of the Go code.
   acknowledged blob seen, so a resume never fetches it back, and waits out a mailbox's rate limit. A push that finds
   the move under the writer lock seals nothing. A joining device keeps the exact join request (and the identity it
   names) before sending it, so a retry after a lost answer resends the same bytes. A waiting join is always
-  checked on the mailbox it was made on, so its invite token goes nowhere else; given another `--mailbox`, it is
+  checked on the mailbox it was made on, so its invite token goes nowhere else, nor do bucket credentials given
+  for another mailbox; one whose invite lapsed and that was never enrolled is stale on the device alone; given another `--mailbox`, it is
   refused unless that check finds the join stale (the group moved), and then a new invite is asked for. A seed that
   a takeover of the new group cut off is reported (`membership-moved`) and its plan cleared, never taken for done,
   and the new group, which the old one already points to, is never deleted: deleting is only for a move positively
-  unpublished in the old group. `--resume`, `--abandon` and a waiting bucket join take a `--s3-credentials` file
+  unpublished in the old group, checked on its chain whatever the plan recorded; a published move whose old group
+  was taken over since is cleared (`membership-moved`) and nothing deleted. A rejoining device keeps the old group's
+  removals (`past_removals`) too. A device offline through several moves joins whichever group it is paired with
+  now (the words bind it). A push that finds the move under the writer lock sends nothing more, sealed before or
+  not. Endpoints with an IPv6 zone are refused. `--resume`, `--abandon` and a waiting bucket join take a `--s3-credentials` file
   given to them, which also replaces the sealed copy. A mailbox that never answered, or kept failing, is exit 5
   (`mailbox-unreachable`, `mailbox-error`).
   Before switching groups a device keeps every removal of the old one with what its devices could read

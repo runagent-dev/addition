@@ -79,7 +79,7 @@ func ParseS3(raw string) (S3Location, error) {
 	}
 	if e := q.Get("endpoint"); e != "" {
 		ep, err := url.Parse(e)
-		if err != nil || ep.Host == "" || ep.User != nil || ep.RawQuery != "" || ep.Fragment != "" || strings.Trim(ep.Path, "/") != "" {
+		if err != nil || ep.Host == "" || strings.Contains(ep.Host, "%") || ep.User != nil || ep.RawQuery != "" || ep.Fragment != "" || strings.Trim(ep.Path, "/") != "" {
 			return S3Location{}, ErrBadS3Location
 		}
 		switch strings.ToLower(ep.Scheme) {
