@@ -54,10 +54,10 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 	if err != nil {
 		return nil, err
 	}
-	reasons := make([]string, len(accts))
+	probes := make([]liveProbed, len(accts))
 	if o.Live {
 		for i, acct := range accts {
-			if reasons[i], err = a.checkLive(ctx, s, o.Grant, acct); err != nil {
+			if probes[i], err = a.checkLive(ctx, s, o.Grant, acct); err != nil {
 				return nil, err
 			}
 		}
@@ -69,7 +69,7 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 	}
 	rows := []AccountCheck{}
 	for i, state := range states {
-		if state == nil {
+		if state == nil || probes[i].outdated(state.Account) {
 			if len(o.Refs) > 0 {
 				return nil, goneDuringCheck(o.Grant, accts[i])
 			}
@@ -80,23 +80,33 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 			return nil, err
 		}
 		if o.Live {
-			ok := reasons[i] == liveOK
-			row.Live, row.LiveReason = &ok, reasons[i]
+			ok := probes[i].reason == liveOK
+			row.Live, row.LiveReason = &ok, probes[i].reason
 		}
 		rows = append(rows, row)
 	}
 	return rows, nil
 }
 
-func (a *accountSession) checkLive(ctx context.Context, s *Service, g *Grant, acct vault.Account) (string, error) {
+// liveProbed is one live check's reason and the connection whose credential it read, "" when it read none.
+type liveProbed struct{ reason, connection string }
+
+// outdated reports a result of a credential acct no longer has: a reconnect keeps the record.
+func (p liveProbed) outdated(acct vault.Account) bool {
+	return p.connection != "" && p.connection != acct.ConnectionID
+}
+
+func (a *accountSession) checkLive(ctx context.Context, s *Service, g *Grant, acct vault.Account) (liveProbed, error) {
 	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
 	if err != nil {
-		return "", vaultError(err)
+		return liveProbed{}, vaultError(err)
 	}
 	if conflict {
-		return "alias-conflict", nil // two accounts claim the alias; neither credential is sent
+		return liveProbed{reason: "alias-conflict"}, nil // two accounts claim the alias; neither credential is sent
 	}
-	return a.liveCheck(ctx, s, g, acct)
+	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Account: acct, Now: s.now}
+	reason, err := a.liveCheck(ctx, s, g, tokens)
+	return liveProbed{reason: reason, connection: tokens.ReadConnection()}, err
 }
 
 func (a *accountSession) checkRow(ctx context.Context, s *Service, g *Grant, state vault.AccountState) (AccountCheck, error) {
@@ -116,7 +126,7 @@ func (a *accountSession) checkRow(ctx context.Context, s *Service, g *Grant, sta
 	}, nil
 }
 
-// goneDuringCheck is a named account that was removed or replaced while it was being checked.
+// goneDuringCheck is a named account that was removed, replaced or reconnected while it was being checked.
 func goneDuringCheck(g *Grant, acct vault.Account) *Error {
 	if g != nil {
 		return notGranted()
@@ -172,7 +182,7 @@ const liveOK = "ok"
 
 // liveCheck gives a reason code addition chose, never provider text. One credential read supplies the token and
 // its kind, which picks the endpoint; it fails only once a grant has ended, and then sends nothing more.
-func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, acct vault.Account) (string, error) {
+func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, tokens *proxy.TokenManager) (string, error) {
 	live := func() error {
 		if g == nil {
 			return nil
@@ -182,7 +192,6 @@ func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, ac
 	if err := live(); err != nil {
 		return "", err
 	}
-	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Account: acct, Now: s.now}
 	if g != nil {
 		tokens.Permit = g.permitExchange
 	}
@@ -192,7 +201,7 @@ func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, ac
 	}
 	if g != nil && failed != nil {
 		// A client must not take the broker's own failure for the account's state.
-		if failure := callFailure(acct, tokens.Provider, failed); failure.Code == "interrupted" || storageFailure(failure.Code) {
+		if failure := callFailure(tokens.Account, tokens.Provider, failed); failure.Code == "interrupted" || storageFailure(failure.Code) {
 			return "", failure
 		}
 	}

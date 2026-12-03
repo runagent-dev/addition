@@ -363,7 +363,7 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	if allowed {
 		err = s.preauth(r, c) // before any body is read or a place held for one
 		if errors.Is(err, errUnauthorized) {
-			s.take(addr, authFailureCost)
+			s.charge(addr, authFailureCost)
 		}
 	}
 	s.mu.Unlock()
@@ -405,7 +405,7 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	defer s.mu.Unlock()
 	status, out, err := s.serve(r, c)
 	if errors.Is(err, errUnauthorized) {
-		s.take(addr, authFailureCost)
+		s.charge(addr, authFailureCost)
 	}
 	return status, out, err
 }
@@ -490,8 +490,10 @@ func (s *Server) hostAllowed(host string) bool {
 	return s.hosts[name]
 }
 
-// take spends n tokens of addr's bucket; it reports false when the bucket is empty.
+// take spends n tokens of addr's bucket; it reports false when the bucket holds fewer.
 func (s *Server) take(addr string, n float64) bool { return s.rate.Take(addr, n, s.cfg.Now()) }
+
+func (s *Server) charge(addr string, n float64) { s.rate.Charge(addr, n, s.cfg.Now()) }
 
 var noncePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 

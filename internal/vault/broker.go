@@ -194,7 +194,7 @@ type LocalState struct {
 	RemoteMarked bool
 	// RemoteLogin is the stored broker login as sealed, which tells it from any later one.
 	RemoteLogin string
-	// Broker says `addition serve` has run on it.
+	// Broker says `addition serve` has listened on it; the keys of a start that failed do not count.
 	Broker bool
 	// History says it once held an account or recorded a call.
 	History bool
@@ -270,7 +270,7 @@ func inspect(ctx context.Context, db querier) (LocalState, error) {
 	if err != nil {
 		return state, err
 	}
-	broker, err := count("broker_state", `SELECT count(*) FROM broker_state WHERE key = 'identity'`)
+	broker, err := count("broker_state", `SELECT count(*) FROM broker_state WHERE key = 'public_url'`)
 	if err != nil {
 		return state, err
 	}

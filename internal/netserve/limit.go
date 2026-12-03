@@ -26,10 +26,27 @@ func NewRate(perSecond float64, burst, max int) *Rate {
 	return &Rate{perSecond: perSecond, burst: float64(burst), max: max, buckets: map[string]*bucket{}}
 }
 
-// Take spends n tokens of key's bucket; it reports false when the bucket is empty.
+// Take spends n tokens of key's bucket; when it holds fewer, it spends none and reports false.
 func (r *Rate) Take(key string, n float64, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	b := r.refilled(key, now)
+	if b.tokens < n {
+		return false
+	}
+	b.tokens -= n
+	return true
+}
+
+// Charge is a penalty: it spends up to n tokens, as many as key's bucket holds.
+func (r *Rate) Charge(key string, n float64, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.refilled(key, now)
+	b.tokens = max(0, b.tokens-n)
+}
+
+func (r *Rate) refilled(key string, now time.Time) *bucket {
 	b, ok := r.buckets[key]
 	if !ok && len(r.buckets) >= r.max {
 		r.forget(now)
@@ -42,12 +59,7 @@ func (r *Rate) Take(key string, n float64, now time.Time) bool {
 		b.tokens = min(r.burst, b.tokens+elapsed*r.perSecond)
 	}
 	b.last = now
-	if b.tokens < n {
-		b.tokens = max(0, b.tokens-n)
-		return false
-	}
-	b.tokens -= n
-	return true
+	return b
 }
 
 // Len is how many keys are remembered.

@@ -260,7 +260,7 @@ func (s *Server) handle(r *http.Request, x *exchange) *refusal {
 		refused = s.rpc(r, x, addr)
 	}
 	if refused == denied {
-		s.address.Take(addr, authFailureCost, s.cfg.Now())
+		s.address.Charge(addr, authFailureCost, s.cfg.Now())
 	}
 	return refused
 }

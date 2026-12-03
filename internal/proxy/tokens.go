@@ -38,10 +38,11 @@ type TokenManager struct {
 	// AfterAccountRead, if set, runs once Access has chosen the account row and credential it will hand out.
 	AfterAccountRead func()
 
-	mu        sync.Mutex
-	handedOut *seen
-	method    string
-	obtained  []string
+	mu         sync.Mutex
+	handedOut  *seen
+	method     string
+	obtained   []string
+	connection string
 }
 
 // Obtained lists every access and refresh token this manager has read or received, oldest first.
@@ -56,6 +57,13 @@ func (m *TokenManager) AuthMethod() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.method
+}
+
+// ReadConnection is the connection whose credential Access last read, "" when it has read none.
+func (m *TokenManager) ReadConnection() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.connection
 }
 
 // Access returns the account's access token, refreshing it first if it expires within AccessTokenSkew.
@@ -83,6 +91,9 @@ func (m *TokenManager) access(ctx context.Context, retried bool) (string, error)
 	if !m.sameAccount(acct) {
 		return "", ErrAccountChanged
 	}
+	m.mu.Lock()
+	m.connection = acct.ConnectionID
+	m.mu.Unlock()
 	if acct.Status != vault.AccountActive {
 		return "", m.reauthError(ctx, m.Store, acct.ID)
 	}

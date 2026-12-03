@@ -86,6 +86,9 @@ func (b *Broker) Pair(ctx context.Context, body []byte) (reply, signature []byte
 		case taken:
 			return ErrBrokerDenied
 		}
+		if err := b.roomForClient(ctx, tx); err != nil {
+			return err
+		}
 		client := clientRecord{ID: id, Serial: newSerial(), Name: defaultName(invite.Name, id), Key: request.Key, Accounts: invite.Accounts,
 			Pending: true, Invite: invite.ID, CreatedAt: b.s.now().UTC(), ExpiresAt: invite.Expires}
 		if err := writeRecord(ctx, tx, vault.BrokerClient, id, client); err != nil {
@@ -99,6 +102,18 @@ func (b *Broker) Pair(ctx context.Context, body []byte) (reply, signature []byte
 	}
 	reply, signature = b.keys.SignPairReply(body, brokerchan.PairReply{V: 1, State: brokerchan.StatePending, Client: id})
 	return reply, signature, nil
+}
+
+// roomForClient refuses a pairing past the client limit: invites outstanding together may outnumber the places left.
+func (b *Broker) roomForClient(ctx context.Context, tx *vault.Tx) error {
+	if err := dropLapsed(ctx, tx, b.s.now()); err != nil {
+		return err
+	}
+	clients, err := tx.BrokerKeys(ctx, vault.BrokerClient)
+	if err == nil && len(clients) >= maxBrokerClients {
+		err = ErrBrokerDenied
+	}
+	return err
 }
 
 // BrokerAccess is a request whose headers were accepted; its body is not read yet.
@@ -416,7 +431,7 @@ func (b *Broker) status(ctx context.Context, client clientRecord) (brokerchan.St
 func (b *Broker) call(ctx context.Context, grant *Grant, request brokerchan.Request) brokerchan.Response {
 	var args callArgs
 	if err := decodeArgs(request.Args, &args); err != nil {
-		return brokerchan.Response{Error: failureFor(err)}
+		return b.refuseArguments(ctx, grant, request.Caller, err)
 	}
 	var notices bytes.Buffer
 	forward := &Forward{Save: args.Save}
@@ -435,6 +450,13 @@ func (b *Broker) call(ctx context.Context, grant *Grant, request brokerchan.Requ
 		response.File = forward.File
 	}
 	return response
+}
+
+// refuseArguments logs a call whose arguments were not taken, keeping none of them.
+func (b *Broker) refuseArguments(ctx context.Context, grant *Grant, caller brokerchan.Caller, err error) brokerchan.Response {
+	var notices bytes.Buffer
+	b.s.refuseUnsent(ctx, CallOptions{Grant: grant, Notices: &notices}, callRequest{grant: grant, caller: reportedCaller(caller)}, err)
+	return brokerchan.Response{Notices: notices.Bytes(), Error: failureFor(err)}
 }
 
 // reportedCaller is what the client says about who ran it; the log scrubs and bounds it like any caller.

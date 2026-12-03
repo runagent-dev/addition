@@ -120,9 +120,19 @@ func channelError(err error, unsure bool) *Error {
 		typed = &Error{Code: "broker-unreachable", Exit: ExitUpstreamServer, Message: brokerchan.ErrUnreachable.Error()}
 	}
 	if unsure {
-		typed.Message += "; the call may have run, so check with the user before repeating a write"
+		typed.Message += mayHaveRun
 	}
 	return typed
+}
+
+const mayHaveRun = "; the call may have run, so check with the user before repeating a write"
+
+// warnInterrupted warns of a call the broker reports as interrupted, which may have been after it was sent.
+func warnInterrupted(err error) error {
+	if typed, ok := errors.AsType[*Error](err); ok && typed.Code == interrupted().Code {
+		typed.Message += mayHaveRun
+	}
+	return err
 }
 
 // do sends one operation, telling the broker who ran the command as addition here sees it.
@@ -202,7 +212,7 @@ func (r *Remote) Call(ctx context.Context, f CallOptions, stdout io.Writer) (*Sa
 		return nil, err
 	}
 	if err := finish(response, stdout, f.Notices); err != nil || out == nil {
-		return nil, err
+		return nil, warnInterrupted(err)
 	}
 	file := response.File
 	if file == nil {
@@ -335,7 +345,8 @@ func (s *Service) requestPairing(ctx context.Context, invite brokerchan.Invite) 
 	reply, err := client.Pair(ctx, identity, brokerchan.NewPairRequest(invite.Fingerprint, invite.ID(), invite.MACKey(), key))
 	switch {
 	case errors.Is(err, brokerchan.ErrDenied):
-		return nil, "", &Error{Code: "invalid-invite", Exit: ExitUsage, Message: "the broker did not take this invite: it is wrong, expired or spent"}
+		return nil, "", &Error{Code: "invalid-invite", Exit: ExitUsage,
+			Message: "the broker did not take this invite: it is wrong, expired or spent, or the broker has no room for another client"}
 	case errors.Is(err, brokerchan.ErrInviteUsed):
 		return nil, "", &Error{Code: "invite-used", Exit: ExitPolicyDenied,
 			Message: "someone else already used this invite; answer no on the broker and make a new one"}
@@ -435,7 +446,7 @@ func (s *Service) storeRemote(ctx context.Context, login brokerchan.Remote) erro
 		if slices.Contains(keys, stateRemote) {
 			return errLoggedIn
 		}
-		if len(accounts) > 0 || len(clients) > 0 || synced || used || slices.Contains(keys, stateIdentity) {
+		if len(accounts) > 0 || len(clients) > 0 || synced || used || slices.Contains(keys, statePublicURL) {
 			return errNotEmpty
 		}
 		if err := tx.SetBrokerValue(ctx, vault.BrokerState, stateRemote, login.Value()); err != nil {
