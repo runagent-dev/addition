@@ -1168,7 +1168,7 @@ against the accounts as they are at each request:
 - Without `-a`: the app's default if it is granted, else the only granted account, else `account-required` naming
   granted aliases only.
 - `accounts list` and `check` cover granted accounts only; `search` and `describe` cover only the operations of
-  apps with a granted account (catalog data, never vault data).
+  apps with a granted account (catalog data, never vault data). A client still `pending` is told no account.
 - A call to one of the provider's own OAuth endpoints is refused (`path-not-allowed`): it could mint a token.
 - The proxy engine is the one `addition call` uses. Besides the echo guard on the token sent, a response holding any
   other credential the vault knows is withheld (`credential-echo`). A token an API itself creates in a response
@@ -1198,10 +1198,12 @@ sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
 | Commands | Behaviour |
 |---|---|
 | `call`, `search`, `describe`, `accounts` (`list`, `show`, `check`, also `auth check`) | run on the broker |
-| `version`, `help`, `guide`, `providers`, `tools`, `init`, `mailbox serve`, `remote logout` | local: they touch no account |
-| everything else (`connect`, `client`, `accounts default`/`remove`, `vault`, `sync`, `log`, `ui`, `doctor`, `serve`, `remote login`) | refused, `remote-logged-in` (exit 2) |
+| `version`, `help`, `guide`, `providers`, `tools`, `init`, `mailbox serve`, `remote logout`, plain `addition` (help) | local: they touch no account |
+| `remote login` | refused: already logged in |
+| everything else (`connect`, `client`, `accounts default`/`remove`, `vault`, `sync`, `log`, `ui`, `doctor`, `serve`) | refused, `remote-logged-in` (exit 2) |
 
-- A forwarded command never falls back to a local account: a remote login that cannot be read is an error.
+- A forwarded command never falls back to a local account: a remote login that cannot be read is an error. A data
+  dir that cannot be inspected stops every command that is not local, except `doctor` and `ui`, which report it.
 - `ADDITION_REMOTE` (set but empty is `invalid-remote`) names the broker without any vault and creates none. If the
   data dir meanwhile holds accounts, a client, a sync group or a stored remote login, the commands above fail with
   `remote-ambiguous` rather than choose.
@@ -1216,6 +1218,16 @@ sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
 table and key) and `broker_nonces`; the plain `meta` row `remote_login` marks a thin client. All device-local: never
 in an export or an op. Audit rows: `broker-invite`, `broker-pair`, `broker-client-removed`, `remote-login`,
 `remote-logout`, with the client id and nothing else.
+
+**Arguments** are bounded, since a refused call is logged: app, alias, method, reference, operation id 256 bytes;
+path and each query or header 16 KiB, all queries and headers 64 KiB; a search query 1 KiB; `accounts check` takes
+at most one reference. Past that, `bad-request` (exit 2) and nothing is logged.
+
+**Lifecycle.** An expired or never-confirmed client is deleted, and its name freed, at the next invite. Stopping
+`serve` ends the operations in flight and waits up to 45 s for them to settle, so a started token refresh commits and
+a started call gets its closing event. A failure of the broker's own storage answers 500 (`broker-error`), never
+`remote-denied`. `remote logout` keeps the login when the broker answers that it could not end it; `--local` is only
+for a stored login, not `ADDITION_REMOTE`.
 
 **Limits.** Call request body 8 MiB (`body-too-large`), sealed request 12 MiB, upstream response body 16 MiB
 (`response-too-large`, exit 2). 8 operations in flight, 4 per client, 64 MiB of request bodies in flight; a token

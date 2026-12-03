@@ -173,6 +173,21 @@ token pages, OAuth client consoles), and reconnects; run it again to resume. An 
 (Slack) refreshes only on one home device, which `addition sync home <app>:<alias>` moves. Like export, setting up
 and changing members needs you at a terminal, never an agent.
 
+A machine that should hold no token (CI, a throwaway or shared server): run a broker on an always-on machine of
+yours and let that one call through it. The tokens stay on the broker; calls run there, through the same host
+allow-lists and call log, over a channel sealed and signed between the two, so a TLS proxy in front reads nothing.
+
+```bash
+addition serve --public-url https://home.tailnet.ts.net    # on the broker, behind `tailscale serve --bg 8788`
+addition serve invite --allow gmail:work                   # on the broker, at a terminal: a one-time code
+addition remote login                                      # on the other machine: paste it, compare six words
+addition call gmail -a work GET /gmail/v1/users/me/profile # runs on the broker today
+addition remote logout                                     # or on the broker: addition serve clients remove <name>
+```
+
+For CI, `addition serve invite --unattended --allow github:ci` prints a secret to set as `ADDITION_REMOTE`. It is
+good for one operation within 15 minutes unless you add `--reusable --expires 720h`.
+
 What did my agents do? Every `addition call` is recorded before it is sent, request and response in full, sealed in
 the vault, hash-chained and never with a token; if the record cannot be written, the call is not sent.
 `addition log` lists the calls newest first (`--follow` tails them, `log show <id>` prints one in full, `log verify`
