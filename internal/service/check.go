@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"time"
@@ -44,7 +45,6 @@ type AccountCheck struct {
 
 // CheckAccounts reports, from the vault alone unless Live, whether each account's tokens and scopes are in place.
 func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountCheck, error) {
-	live := o.Live
 	a, err := s.openAccountSession(ctx)
 	if err != nil {
 		return nil, err
@@ -54,64 +54,75 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 	if err != nil {
 		return nil, err
 	}
-	rows := []AccountCheck{}
-	for _, acct := range accts {
-		reason := ""
-		conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
-		if err != nil {
-			return nil, vaultError(err)
-		}
-		switch {
-		case live && conflict:
-			reason = "alias-conflict" // two accounts claim the alias; neither credential is sent
-		case live:
-			if reason, err = a.liveCheck(ctx, s, o.Grant, acct); err != nil {
+	reasons := make([]string, len(accts))
+	if o.Live {
+		for i, acct := range accts {
+			if reasons[i], err = a.checkLive(ctx, s, o.Grant, acct); err != nil {
 				return nil, err
 			}
-			current, err := a.reread(ctx, o.Grant, acct)
-			if errors.Is(err, vault.ErrNotFound) && o.Grant != nil {
-				if len(o.Refs) > 0 {
-					return nil, notGranted()
-				}
-				continue // the alias no longer names the granted account
-			}
-			if err != nil {
-				return nil, vaultError(err)
-			}
-			acct = current
 		}
-		cred, found, err := a.credential(ctx, acct)
+	}
+	// Read only after the last probe, so no row pairs one account with another's result.
+	states, err := a.current(ctx, accts)
+	if err != nil {
+		return nil, err
+	}
+	rows := []AccountCheck{}
+	for i, state := range states {
+		if state == nil {
+			if len(o.Refs) > 0 {
+				return nil, goneDuringCheck(o.Grant, accts[i])
+			}
+			continue
+		}
+		row, err := a.checkRow(ctx, s, o.Grant, *state)
 		if err != nil {
 			return nil, err
 		}
-		ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
-		row := AccountCheck{
-			Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: a.statusOf(ctx, acct, cred, found),
-			AccessToken: accessTokenState(cred, found, s.now()), ExpiresAt: expiryOf(cred),
-			HasRefreshToken: cred.RefreshToken != "", Scopes: acct.Scopes, ScopesReady: ready, MissingScopes: missing,
-		}
-		if live {
-			ok := reason == liveOK
-			row.Live, row.LiveReason = &ok, reason
+		if o.Live {
+			ok := reasons[i] == liveOK
+			row.Live, row.LiveReason = &ok, reasons[i]
 		}
 		rows = append(rows, row)
 	}
 	return rows, nil
 }
 
-// reread is acct as stored now. For a grant it is read by record id, so whatever took its alias is never read.
-func (a *accountSession) reread(ctx context.Context, g *Grant, acct vault.Account) (vault.Account, error) {
-	if g == nil {
-		return a.store.GetAccount(ctx, acct.Provider, acct.Alias)
-	}
-	now, err := a.store.AccountsByRecord(ctx, []string{acct.RecordID})
-	if err == nil && (len(now) == 0 || now[0].Alias != acct.Alias) {
-		err = vault.ErrNotFound
-	}
+func (a *accountSession) checkLive(ctx context.Context, s *Service, g *Grant, acct vault.Account) (string, error) {
+	conflict, err := a.store.AliasInConflict(ctx, acct.Provider, acct.Alias)
 	if err != nil {
-		return vault.Account{}, err
+		return "", vaultError(err)
 	}
-	return now[0], nil
+	if conflict {
+		return "alias-conflict", nil // two accounts claim the alias; neither credential is sent
+	}
+	return a.liveCheck(ctx, s, g, acct)
+}
+
+func (a *accountSession) checkRow(ctx context.Context, s *Service, g *Grant, state vault.AccountState) (AccountCheck, error) {
+	acct, cred, found := state.Account, state.Credential, state.Connected
+	status := a.statusOf(ctx, acct, cred, found)
+	if g != nil {
+		var err error
+		if status, err = a.status(ctx, acct, cred, found); err != nil {
+			return AccountCheck{}, vaultError(err)
+		}
+	}
+	ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
+	return AccountCheck{
+		Provider: acct.Provider, Alias: acct.Alias, Connected: found, Method: credentialKind(cred, found), Status: status,
+		AccessToken: accessTokenState(cred, found, s.now()), ExpiresAt: expiryOf(cred),
+		HasRefreshToken: cred.RefreshToken != "", Scopes: acct.Scopes, ScopesReady: ready, MissingScopes: missing,
+	}, nil
+}
+
+// goneDuringCheck is a named account that was removed or replaced while it was being checked.
+func goneDuringCheck(g *Grant, acct vault.Account) *Error {
+	if g != nil {
+		return notGranted()
+	}
+	return &Error{Code: "account-changed", Exit: ExitUsage, Message: fmt.Sprintf(
+		"%s:%s was removed or replaced while it was being checked; repeat the command", acct.Provider, acct.Alias)}
 }
 
 // checkTargets are the accounts a check names, or every one the caller may see.
@@ -175,9 +186,15 @@ func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, ac
 	if g != nil {
 		tokens.Permit = g.permitExchange
 	}
-	token, reason := a.liveToken(ctx, s, tokens)
+	token, reason, failed := a.liveToken(ctx, s, tokens)
 	if err := live(); err != nil {
 		return "", err
+	}
+	if g != nil && failed != nil {
+		// A client must not take the broker's own failure for the account's state.
+		if failure := callFailure(acct, tokens.Provider, failed); failure.Code == "interrupted" || storageFailure(failure.Code) {
+			return "", failure
+		}
 	}
 	if reason != "" {
 		return reason, nil
@@ -185,19 +202,20 @@ func (a *accountSession) liveCheck(ctx context.Context, s *Service, g *Grant, ac
 	return liveProbe(ctx, s, tokens, token), nil
 }
 
-// liveToken is the account's token, refreshed if needed, or the reason there is none to check.
-func (a *accountSession) liveToken(ctx context.Context, s *Service, tokens *proxy.TokenManager) (token, reason string) {
+// liveToken is the account's token, refreshed if needed, or the reason there is none to check, and the error
+// behind it when getting the token failed.
+func (a *accountSession) liveToken(ctx context.Context, s *Service, tokens *proxy.TokenManager) (token, reason string, failed error) {
 	acct := tokens.Account
 	provider, found := a.catalog.Provider(acct.Provider)
 	if found && !a.catalog.Connectable(provider.ID) {
-		return "", "legacy-account"
+		return "", "legacy-account", nil
 	}
 	if !found {
-		return "", "no-identity-endpoint"
+		return "", "no-identity-endpoint", nil
 	}
 	if a.kindOf(ctx, acct) != vault.KindAPIKey {
 		if refusal := oauthIdentityRefusal(provider, s); refusal != "" {
-			return "", refusal
+			return "", refusal, nil
 		}
 	}
 	tokens.Provider = provider
@@ -206,9 +224,9 @@ func (a *accountSession) liveToken(ctx context.Context, s *Service, tokens *prox
 	}
 	token, err := tokens.Access(ctx)
 	if err != nil {
-		return "", liveTokenReason(err)
+		return "", liveTokenReason(err), err
 	}
-	return token, ""
+	return token, "", nil
 }
 
 // liveProbe asks the provider whether token works.

@@ -193,19 +193,29 @@ func runServe(ctx context.Context, s *service.Service, d deps, o serveOptions, s
 	return nil
 }
 
+var errUIRunning = &Error{Code: "ui-running", Exit: ExitUsage, Message: "stop the `addition ui` running for this vault, then " +
+	"start serve again: serve runs the UI itself, on a name the device listener cannot share"}
+
 // startBrokerUI runs the web UI on loopback beside the broker and returns what to tell the person about it.
 func startBrokerUI(ctx context.Context, d deps, port int) (string, func(), error) {
-	if !hasIPv6Loopback(ctx) {
-		return "The web UI is off: it needs the IPv6 loopback [::1], which this machine does not have.\n", func() {}, nil
+	cfg := uiserver.Config{Service: d.serviceDeps(), Host: brokerUIHost, OnlyHost: true, Port: port}
+	if !d.hasIPv6Loopback(ctx) {
+		release, err := uiserver.Reserve(cfg)
+		if errors.Is(err, uiserver.ErrRunning) {
+			return "", nil, errUIRunning
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return "The web UI is off: it needs the IPv6 loopback [::1], which this machine does not have.\n", release, nil
 	}
-	inst, err := uiserver.Launch(ctx, uiserver.Config{Service: d.serviceDeps(), Host: brokerUIHost, OnlyHost: true, Port: port})
+	inst, err := uiserver.Launch(ctx, cfg)
 	if err != nil {
 		return "", nil, err
 	}
 	if !inst.Owned() {
 		inst.Close()
-		return "", nil, &Error{Code: "ui-running", Exit: ExitUsage, Message: "stop the `addition ui` running for this vault, then " +
-			"start serve again: serve runs the UI itself, on a name the device listener cannot share"}
+		return "", nil, errUIRunning
 	}
 	login, err := inst.NewLogin()
 	if err != nil {
@@ -225,7 +235,10 @@ func startBrokerUI(ctx context.Context, d deps, port int) (string, func(), error
 	}, nil
 }
 
-func hasIPv6Loopback(ctx context.Context) bool {
+func (d deps) hasIPv6Loopback(ctx context.Context) bool {
+	if d.ipv6Loopback != nil {
+		return d.ipv6Loopback(ctx)
+	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", net.JoinHostPort(brokerUIHost, "0"))
 	if err != nil {

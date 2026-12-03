@@ -483,7 +483,7 @@ func (in *inviteSession) pair(ctx context.Context) (*BrokerInviteResult, error) 
 	if _, err := fmt.Fprintf(in.tty, "\nA client asks to pair as %s, to use %s.\n", client.Name, strings.Join(in.display, ", ")); err != nil {
 		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the request on the terminal"}
 	}
-	ok, err := in.s.confirmWords(in.tty, words, "the new client")
+	ok, err := in.s.confirmWordsBefore(ctx, invite.Expires, in.tty, words, "the new client")
 	if err != nil {
 		return nil, err
 	}
@@ -689,4 +689,51 @@ func removeClient(ctx context.Context, tx *vault.Tx, c clientRecord) error {
 		return err
 	}
 	return tx.Audit(ctx, vault.BrokerEvent{Event: vault.AuditBrokerClientRemoved, Client: c.ID})
+}
+
+// confirmWordsBefore is confirmWords for an invite: it gives up when the invite expires or ctx ends, though
+// the read of the answer itself cannot be interrupted.
+func (s *Service) confirmWordsBefore(ctx context.Context, expires time.Time, tty io.Writer, words []string, other string) (bool, error) {
+	if err := showWords(tty, words, other); err != nil {
+		return false, err
+	}
+	ctx, done := context.WithCancel(ctx)
+	defer done()
+	type answer struct {
+		yes bool
+		err error
+	}
+	answered, expired := make(chan answer, 1), make(chan struct{})
+	go func() {
+		yes, err := s.readYes()
+		answered <- answer{yes, err}
+	}()
+	go func() {
+		if s.until(ctx, expires) == nil {
+			close(expired)
+		}
+	}()
+	select {
+	case a := <-answered:
+		return a.yes, a.err
+	case <-expired:
+		return false, &Error{Code: "invite-expired", Exit: ExitUsage, Message: "the invite expired before the words were confirmed; make a new one"}
+	case <-ctx.Done():
+		return false, interrupted()
+	}
+}
+
+// until waits for the clock to reach t.
+func (s *Service) until(ctx context.Context, t time.Time) error {
+	if s.d.Until != nil {
+		return s.d.Until(ctx, t)
+	}
+	timer := time.NewTimer(t.Sub(s.now()))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

@@ -1096,7 +1096,8 @@ addition remote logout [--local]
   on `[::1]` and answers to that name alone. `--listen`, `--public-url` and `--allow-host` may not name `[::1]`, and
   the device listener answers it 421. An `addition ui` started while `serve` runs links to the same server. `serve`
   refuses to start beside an `addition ui` already running (`ui-running`), whose cookie would be on `127.0.0.1`.
-  Without an IPv6 loopback `serve` runs with no UI and says so.
+  Without an IPv6 loopback `serve` runs with no UI and says so. It still refuses beside a running `addition ui`, and
+  holds the UI lock while it runs, so one started then fails (`ui-unavailable`).
 
 **Keys.** The broker has one Ed25519 and one X25519 key, made at the first `serve`; each client login has one
 Ed25519 key. Private halves are sealed in the vault. Responses are sealed to a fresh X25519 key per request, so a
@@ -1132,7 +1133,8 @@ x25519, client ed25519, invite id)`. The client asks its person to confirm them 
 there), and the client record stays `pending`, allowed only `status` and `logout`, until the person running
 `serve invite` types `yes` on the broker. A competing requester needs the secret to be heard at all, and if it gets
 in first the words differ and the invite is spent. `serve invite` waits in the foreground; leaving it, a `no`, or
-the expiry deletes the invite and the pending client.
+the expiry deletes the invite and the pending client. The word prompt on either machine ends at the invite's expiry
+(`invite-expired`) or on Ctrl-C (`interrupted`), answered or not.
 While `remote login` waits, only a signed answer ends the wait before the invite expires: a 401, a proxy's 403 or any
 other failure keeps the new key and it asks again. So after a `no` on the broker, whose refusals are unsigned, the
 person presses Ctrl-C or the client reports `pairing-denied` at the expiry. Each status poll is given 10 seconds,
@@ -1164,8 +1166,8 @@ so a stalled one cannot hold the client long past it.
   confirmed on it. The broker never answers 403; a client takes one as a proxy's (`broker-error`).
 - A refused connection is closed without reading the rest of its body.
 - No unsigned answer says whether a `call` ran (access may end after it went out, and a proxy may answer 413, 429 or
-  anything else after the broker did it), so every `call` that gets one warns that it may have run. A request too
-  large to send never left, and carries no warning.
+  anything else after the broker did it), so every `call` that gets one warns that it may have run, as does one
+  interrupted before the signed answer. A request too large to send never left, and carries no warning.
 - The client uses a fresh connection per request, follows no redirect, never retries, and reaches https through
   `HTTPS_PROXY`/`NO_PROXY` like provider calls (loopback http through none). It waits 10 minutes, longer than the
   broker's deadlines for one request together. A proxy sees the client id, a time, a
@@ -1180,7 +1182,8 @@ tools` and `providers` list the local catalog on either side.
 against the accounts as they are at each request:
 
 - Only granted accounts are ever read: they are selected by record id, so another account's row, damaged or not,
-  plays no part. `serve clients remove` ends access before it reads any account. An alias outside the grant, an account that does not exist, and an app
+  plays no part, and an alias that has since been given to another account never has that account's row or
+  credential read. `serve clients remove` ends access before it reads any account. An alias outside the grant, an account that does not exist, and an app
   with nothing granted give the same `not-granted` (exit 6) text.
 - Without `-a`: the app's default if it is granted, else the only granted account, else `account-required` naming
   granted aliases only.
@@ -1195,13 +1198,16 @@ against the accounts as they are at each request:
   earlier request neither runs under nor, as a logout, removes) is checked again in the transaction that writes `started`, under
   the writer lock before any token exchange (so a 401 renews nothing for an ended client), before a 429 or 401
   retry, before each `accounts check --live` probe and its identity request, and before the response is sealed.
-- `accounts check --live` reports an account only while its alias still names the granted record; one reassigned
-  during the check is left out, or is `not-granted` when it was named.
+- `accounts check` reads every account it reports again, together, after the last live probe, and reports one only
+  while its alias still names the same record. One removed or reassigned during the check is left out; when it was
+  named it is `not-granted`, or `account-changed` for a check on the broker's own machine.
 - The operations whose local commands sync (`call`, `accounts` list/show/check) push on the broker before the
   response is sealed and carry its `sync-pending` or `sync-unavailable` notice, judged for that request alone, in
   words that name nothing of the broker's.
 - Errors keep their code and exit status. A message that could name a path or another of the broker's records is
   replaced by a fixed one. A failure of the broker's own vault is not sealed as the command's error: it answers 500.
+  That includes an OAuth client that cannot be read to judge an account's status, and a live check whose token
+  cannot be read or whose refresh cannot be stored; a local command reports those as `needs-reauth` and `internal`.
   The exception is a `started` row that cannot be written: the answer is the sealed `log-unavailable` (exit 1) a local
   call gives, so the client learns that nothing was sent, in words that name no command it cannot run.
 
@@ -1246,7 +1252,7 @@ sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
 - `remote logout` ends the client at the broker, then forgets its keys, and only the broker's sealed and signed
   answer counts. Anything else is an error that keeps them: a broker that cannot be reached, and a 401, which is
   unsigned even from the broker that already removed the client. A logout, `--local` or not, never deletes a login
-  stored after it began (`login-changed`).
+  stored after it began (`login-changed`), and a signed logout ends at the broker only the login it began with.
 - `remote logout --local` sends nothing and forgets the stored login (`broker_confirmed` false), leaving the person to
   check `serve clients list` on the broker. It does not need to read the login, so it also clears one that no longer
   opens (`invalid-remote`).
@@ -1275,9 +1281,10 @@ text again. A scan cancelled before its end withholds the response (`interrupted
 (`response-too-large`, exit 2). 8 operations in flight, 4 per client, 64 MiB of request bodies in flight; pairing
 requests, unproven until their MAC is read, have places of their own (4, 2 per address); a token
 bucket per address (20 a second, burst 120, a refused credential costs 5) and per client (10 a second, burst 60);
-256 connections, 32 per address (an IPv6 /64 counts as one, as for the rate); headers 10 s, a request body 1 minute, an operation 5 minutes. 64 accounts a grant,
-16 live invites, 128 clients. `--client-ip-header` as for `mailbox serve`. One log line per request on stderr: time,
-route, status and a shortened client id, never an operation, account or body.
+256 connections, 32 per address (an IPv6 /64 counts as one, as for the rate); headers 10 s, a request body 1 minute,
+an operation 5 minutes (TLS listeners, `mailbox serve`'s too, speak HTTP/1.1 only, which the header deadline needs).
+64 accounts a grant, 16 live invites, 128 clients. `--client-ip-header` as for `mailbox serve`. One log line per
+request on stderr: time, route, status and a shortened client id, never an operation, account or body.
 
 **New errors:** `remote-denied` (3), `not-granted` (6), `remote-logged-in`, `remote-ambiguous`, `invalid-remote`,
 `not-logged-in`, `login-changed`, `vault-not-empty`, `ui-running`, `broker-not-configured`, `unknown-client`, `client-exists`, `too-many-clients`,

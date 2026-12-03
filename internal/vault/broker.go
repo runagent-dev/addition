@@ -229,10 +229,19 @@ func Inspect(ctx context.Context, env Env) (LocalState, error) {
 		return state, err
 	}
 	defer db.Close()
-	return inspect(ctx, db)
+	// One read transaction, so no part of the answer comes from a later state than another.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return state, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return inspect(ctx, tx)
 }
 
-func inspect(ctx context.Context, db *sql.DB) (LocalState, error) {
+// afterRemoteMarkRead lets tests commit a change between the reads of an inspection.
+var afterRemoteMarkRead = func() {}
+
+func inspect(ctx context.Context, db querier) (LocalState, error) {
 	var state LocalState
 	count := func(table, query string, args ...any) (int, error) {
 		var exists, n int
@@ -266,6 +275,7 @@ func inspect(ctx context.Context, db *sql.DB) (LocalState, error) {
 		return state, err
 	}
 	state.Initialized, state.RemoteMarked, state.Synced, state.Broker = vaultID > 0, marked > 0, synced > 0, broker > 0
+	afterRemoteMarkRead()
 	if state.RemoteMarked {
 		err := db.QueryRowContext(ctx, `SELECT coalesce((SELECT body_encrypted FROM broker_state WHERE key = 'remote'), '')`).
 			Scan(&state.RemoteLogin)

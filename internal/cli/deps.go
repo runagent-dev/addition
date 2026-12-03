@@ -32,6 +32,10 @@ type deps struct {
 	// stdin replaces the process's standard input when set; sleep replaces waiting between retries.
 	stdin io.Reader
 	sleep func(ctx context.Context, d time.Duration) error
+	// until replaces waiting for a time, such as an invite's expiry.
+	until func(ctx context.Context, t time.Time) error
+	// ipv6Loopback replaces the probe for [::1], where `serve` puts its web UI.
+	ipv6Loopback func(ctx context.Context) bool
 	// prompter reads a secret from a person at a terminal; nil means there is none, and nothing is ever asked.
 	prompter secretPrompter
 	// tty receives what only the person at the terminal may see, such as a generated passphrase; nil opens the terminal.
@@ -98,7 +102,7 @@ func (d deps) service() *service.Service { return service.New(d.serviceDeps()) }
 func (d deps) serviceDeps() service.Deps {
 	return service.Deps{
 		CatalogFS: d.catalogFS, GuideFS: d.guideFS, Env: d.env, HTTPClient: d.httpClient,
-		OpenBrowser: d.openBrowser, OpenPage: d.openPage, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
+		OpenBrowser: d.openBrowser, OpenPage: d.openPage, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Until: d.until, Prompter: d.prompter,
 		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
 		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
 		AfterRemoveSelection: d.afterRemoveSelection,

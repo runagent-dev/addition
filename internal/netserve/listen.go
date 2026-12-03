@@ -121,7 +121,10 @@ func Serve(ctx context.Context, handler http.Handler, errorLog io.Writer, now fu
 		o.WriteTimeout = time.Minute
 	}
 	ln = newLimitListener(ln, o.MaxConns, o.MaxConnsPerIP)
-	hs := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: o.WriteTimeout,
+	// HTTP/2 does not hold a request's headers to ReadHeaderTimeout, so a slow peer could keep its connection.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	hs := &http.Server{Handler: handler, Protocols: protocols, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: o.WriteTimeout,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10, TLSConfig: tlsConfig,
 		ErrorLog: log.New(&connectionErrors{w: errorLog, now: now}, "", 0)}
 	done := make(chan error, 1)

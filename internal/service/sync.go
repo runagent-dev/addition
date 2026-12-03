@@ -731,9 +731,20 @@ func (s *Service) readRecoveryKey(tty io.Writer) (syncrypto.RecoveryKey, error) 
 
 // confirmWords shows the pairing words on the terminal and asks the person whether the other screen shows the same.
 func (s *Service) confirmWords(tty io.Writer, words []string, other string) (bool, error) {
-	if _, err := fmt.Fprintf(tty, "Pairing words:\n\n    %s\n\nDo they match the words on %s? Type yes to confirm: ", strings.Join(words, " "), other); err != nil {
-		return false, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the pairing words on the terminal"}
+	if err := showWords(tty, words, other); err != nil {
+		return false, err
 	}
+	return s.readYes()
+}
+
+func showWords(tty io.Writer, words []string, other string) error {
+	if _, err := fmt.Fprintf(tty, "Pairing words:\n\n    %s\n\nDo they match the words on %s? Type yes to confirm: ", strings.Join(words, " "), other); err != nil {
+		return &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the pairing words on the terminal"}
+	}
+	return nil
+}
+
+func (s *Service) readYes() (bool, error) {
 	answer, err := s.readLine()
 	if err != nil {
 		return false, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not read the answer"}

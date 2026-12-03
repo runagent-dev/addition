@@ -67,9 +67,12 @@ func (m *TokenManager) Access(ctx context.Context) (string, error) {
 func (m *TokenManager) access(ctx context.Context, retried bool) (string, error) {
 	// One read gives the account row and the credential of the connection it names, so the token handed out
 	// is always the one of the provider and record this call chose.
-	acct, cred, found, err := m.Store.AccountWithCredential(ctx, m.Account.Provider, m.Account.Alias)
+	acct, cred, found, err := m.Store.RecordWithCredential(ctx, m.Account.Provider, m.Account.Alias, m.Account.RecordID)
 	if errors.Is(err, vault.ErrNotFound) {
 		return "", ErrNoCredential
+	}
+	if errors.Is(err, vault.ErrAccountReplaced) {
+		return "", ErrAccountChanged
 	}
 	if err != nil {
 		return "", err
@@ -141,7 +144,7 @@ func (m *TokenManager) refuseReplacedClient(ctx context.Context, judged vault.Cr
 	}
 	verdict := issuerMarked
 	err := m.Store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		acct, err := tx.GetAccount(ctx, m.Account.Provider, m.Account.Alias)
+		acct, err := tx.AccountOfRecord(ctx, m.Account.Provider, m.Account.Alias, m.Account.RecordID)
 		if err != nil || acct.ID != m.Account.ID || acct.Status != vault.AccountActive {
 			verdict = credentialChanged
 			return nil
@@ -268,9 +271,13 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 		m.BeforeWriterLock()
 	}
 	err := m.Store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		acct, err := tx.GetAccount(ctx, m.Account.Provider, m.Account.Alias)
+		acct, err := tx.AccountOfRecord(ctx, m.Account.Provider, m.Account.Alias, m.Account.RecordID)
 		if errors.Is(err, vault.ErrNotFound) {
 			failure = ErrNoCredential
+			return nil
+		}
+		if errors.Is(err, vault.ErrAccountReplaced) {
+			failure = ErrAccountChanged
 			return nil
 		}
 		if err != nil {

@@ -84,19 +84,68 @@ func readDefaults(ctx context.Context, q querier) (map[string]string, error) {
 // AccountWithCredential reads an account and its credential in one read transaction, so the credential is the
 // one of the connection the account row names; found is false when it has no credential.
 func (s *Store) AccountWithCredential(ctx context.Context, provider, alias string) (acct Account, cred Credential, found bool, err error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	return s.RecordWithCredential(ctx, provider, alias, "")
+}
+
+// RecordWithCredential is AccountWithCredential only while the alias still names record: otherwise it is
+// ErrAccountReplaced, and neither the other account nor its credential is read.
+func (s *Store) RecordWithCredential(ctx context.Context, provider, alias, record string) (acct Account, cred Credential, found bool, err error) {
+	err = s.readTx(ctx, func(reader ops) error {
+		if acct, err = reader.AccountOfRecord(ctx, provider, alias, record); err != nil {
+			return err
+		}
+		cred, found, err = reader.credentialIfAny(ctx, acct.ID)
+		return err
+	})
 	if err != nil {
 		return Account{}, Credential{}, false, err
+	}
+	return acct, cred, found, nil
+}
+
+// AccountState is an account and its credential as one read saw them; Connected is false when it has none.
+type AccountState struct {
+	Account    Account
+	Credential Credential
+	Connected  bool
+}
+
+// RecordStates reads those records' accounts and credentials in one read transaction, by record id; a record
+// that is gone is absent, and no other account is read.
+func (s *Store) RecordStates(ctx context.Context, records []string) (map[string]AccountState, error) {
+	states := map[string]AccountState{}
+	err := s.readTx(ctx, func(reader ops) error {
+		accts, err := reader.AccountsByRecord(ctx, records)
+		if err != nil {
+			return err
+		}
+		for _, acct := range accts {
+			cred, found, err := reader.credentialIfAny(ctx, acct.ID)
+			if err != nil {
+				return err
+			}
+			states[acct.RecordID] = AccountState{Account: acct, Credential: cred, Connected: found}
+		}
+		return nil
+	})
+	return states, err
+}
+
+func (s *Store) readTx(ctx context.Context, read func(reader ops) error) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	reader := s.ops
 	reader.q = tx
-	if acct, err = reader.GetAccount(ctx, provider, alias); err != nil {
-		return Account{}, Credential{}, false, err
-	}
-	cred, err = reader.GetCredential(ctx, acct.ID)
+	return read(reader)
+}
+
+func (o ops) credentialIfAny(ctx context.Context, accountID int64) (Credential, bool, error) {
+	cred, err := o.GetCredential(ctx, accountID)
 	if errors.Is(err, ErrNotFound) {
-		return acct, Credential{}, false, nil
+		return Credential{}, false, nil
 	}
-	return acct, cred, err == nil, err
+	return cred, err == nil, err
 }

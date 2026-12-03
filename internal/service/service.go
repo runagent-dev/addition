@@ -34,6 +34,8 @@ type Deps struct {
 	LoopbackTimeout time.Duration
 	// Sleep replaces waiting between retries.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Until waits for the clock to reach t, which ends a prompt nobody answers; nil uses a timer.
+	Until func(ctx context.Context, t time.Time) error
 	// Prompter reads a secret from a person at a terminal; nil means there is none, and nothing is ever asked.
 	Prompter SecretPrompter
 	// Terminal opens where to write what only the person at the keyboard may see; nil means there is no terminal.

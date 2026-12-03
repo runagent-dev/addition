@@ -318,6 +318,26 @@ func (o ops) GetAccount(ctx context.Context, provider, alias string) (Account, e
 	return a, err
 }
 
+// ErrAccountReplaced is an alias that now names another record than the one asked for.
+var ErrAccountReplaced = errors.New("the alias names another account now")
+
+// AccountOfRecord is provider:alias only while it is still that record; no other account's row is read.
+// An empty record takes whichever the alias names.
+func (o ops) AccountOfRecord(ctx context.Context, provider, alias, record string) (Account, error) {
+	var current string
+	err := o.q.QueryRowContext(ctx, `SELECT record_id FROM accounts WHERE provider = ? AND alias = ?`, provider, alias).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, fmt.Errorf("account %s/%s: %w", provider, alias, ErrNotFound)
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	if record != "" && current != record {
+		return Account{}, ErrAccountReplaced
+	}
+	return o.GetAccount(ctx, provider, alias)
+}
+
 // ListAccounts returns accounts ordered by provider then alias; an empty provider lists all.
 func (o ops) ListAccounts(ctx context.Context, provider string) ([]Account, error) {
 	return o.accounts(ctx, `? = '' OR provider = ?`, provider, provider)

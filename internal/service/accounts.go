@@ -39,8 +39,8 @@ func notConnected(ref accountRef) *Error {
 type accountSession struct {
 	catalog *catalog.Catalog
 	store   *vault.Store
-	// clients caches the stored OAuth clients by identity root, read on first need.
-	clients map[string]vault.OAuthClient
+	// clients caches the stored OAuth clients by identity root, each read on first need.
+	clients map[string]clientRead
 	// pullOnce pulls from the sync mailbox, once per session, when an alias is not found; nil without sync.
 	pullOnce func(context.Context) bool
 }
@@ -193,11 +193,8 @@ func expiryOf(cred vault.Credential) *time.Time {
 	return &cred.ExpiresAt
 }
 
-func (a *accountSession) listing(ctx context.Context, acct vault.Account) (AccountListing, error) {
-	cred, found, err := a.credential(ctx, acct)
-	if err != nil {
-		return AccountListing{}, err
-	}
+// listing reports an account as read, with the status already judged.
+func (a *accountSession) listing(ctx context.Context, acct vault.Account, cred vault.Credential, found bool, status string) (AccountListing, error) {
 	def, err := a.store.DefaultAccount(ctx, acct.Provider)
 	if err != nil && !errors.Is(err, vault.ErrNotFound) {
 		return AccountListing{}, vaultError(err)
@@ -205,47 +202,86 @@ func (a *accountSession) listing(ctx context.Context, acct vault.Account) (Accou
 	ready, missing := readiness(a.catalog, acct, credentialKind(cred, found))
 	return AccountListing{
 		Provider: acct.Provider, Alias: acct.Alias, Identity: acct.Identity, Method: credentialKind(cred, found),
-		Scopes: acct.Scopes, Status: a.statusOf(ctx, acct, cred, found),
+		Scopes: acct.Scopes, Status: status,
 		ScopesReady: ready, MissingScopes: missing,
 		ExpiresAt: expiryOf(cred), HasRefreshToken: cred.RefreshToken != "", Default: def == acct.Alias,
 		CreatedAt: acct.CreatedAt, UpdatedAt: acct.UpdatedAt,
 	}, nil
 }
 
-// statusOf is the account's stored status, or legacy for one that predates per-app connections. A credential
-// whose refresh token was issued by a client the root no longer holds is needs-reauth already: no call can use it.
-func (a *accountSession) statusOf(ctx context.Context, acct vault.Account, cred vault.Credential, found bool) string {
-	if !a.catalog.Connectable(acct.Provider) {
-		return statusLegacy
+func (a *accountSession) localListing(ctx context.Context, acct vault.Account) (AccountListing, error) {
+	cred, found, err := a.credential(ctx, acct)
+	if err != nil {
+		return AccountListing{}, err
 	}
-	if acct.Status == vault.AccountActive && found && a.issuerReplaced(ctx, acct, cred) {
+	return a.listing(ctx, acct, cred, found, a.statusOf(ctx, acct, cred, found))
+}
+
+// grantedListing is a broker client's view of an account. An OAuth client that cannot be read is the broker's
+// failure, never reported as the account's state.
+func (a *accountSession) grantedListing(ctx context.Context, state vault.AccountState) (AccountListing, error) {
+	status, err := a.status(ctx, state.Account, state.Credential, state.Connected)
+	if err != nil {
+		return AccountListing{}, vaultError(err)
+	}
+	return a.listing(ctx, state.Account, state.Credential, state.Connected, status)
+}
+
+// statusOf is status on this machine, where an unreadable client counts as a replaced one.
+func (a *accountSession) statusOf(ctx context.Context, acct vault.Account, cred vault.Credential, found bool) string {
+	status, err := a.status(ctx, acct, cred, found)
+	if err != nil {
 		return vault.AccountNeedsReauth
 	}
-	return acct.Status
+	return status
+}
+
+// status is the account's stored status, or legacy for one that predates per-app connections. A credential
+// whose refresh token was issued by a client the root no longer holds is needs-reauth already: no call can use it.
+func (a *accountSession) status(ctx context.Context, acct vault.Account, cred vault.Credential, found bool) (string, error) {
+	if !a.catalog.Connectable(acct.Provider) {
+		return statusLegacy, nil
+	}
+	if acct.Status != vault.AccountActive || !found {
+		return acct.Status, nil
+	}
+	replaced, err := a.issuerReplaced(ctx, acct, cred)
+	if replaced {
+		return vault.AccountNeedsReauth, nil
+	}
+	return acct.Status, err
+}
+
+type clientRead struct {
+	client vault.OAuthClient
+	err    error
 }
 
 // issuerReplaced reports whether cred's stamped refresh token came from a client other than the root's current
-// one, or the root has no client at all; an unreadable client list counts as replaced.
-func (a *accountSession) issuerReplaced(ctx context.Context, acct vault.Account, cred vault.Credential) bool {
+// one, or the root has no client at all.
+func (a *accountSession) issuerReplaced(ctx context.Context, acct vault.Account, cred vault.Credential) (bool, error) {
 	if cred.Kind == vault.KindAPIKey || cred.RefreshToken == "" || cred.IssuerClientID == "" {
-		return false
-	}
-	if a.clients == nil {
-		clients, err := a.store.ListOAuthClients(ctx)
-		if err != nil {
-			return true
-		}
-		a.clients = map[string]vault.OAuthClient{}
-		for _, c := range clients {
-			a.clients[c.Provider] = c
-		}
+		return false, nil
 	}
 	root := acct.Provider
 	if p, ok := a.catalog.Provider(acct.Provider); ok {
 		root = p.IdentityRoot
 	}
-	client, ok := a.clients[root]
-	return !ok || client.ClientID != cred.IssuerClientID
+	read, ok := a.clients[root]
+	if !ok {
+		read.client, read.err = a.store.GetOAuthClient(ctx, root)
+		if a.clients == nil {
+			a.clients = map[string]clientRead{}
+		}
+		a.clients[root] = read
+	}
+	if errors.Is(read.err, vault.ErrNotFound) {
+		return true, nil
+	}
+	if read.err != nil {
+		return false, read.err
+	}
+	return read.client.ClientID != cred.IssuerClientID, nil
 }
 
 const statusLegacy = "legacy"
@@ -271,7 +307,7 @@ func (s *Service) ListAccounts(ctx context.Context) ([]AccountListing, error) {
 func (a *accountSession) listings(ctx context.Context, accts []vault.Account) ([]AccountListing, error) {
 	rows := []AccountListing{}
 	for _, acct := range accts {
-		row, err := a.listing(ctx, acct)
+		row, err := a.localListing(ctx, acct)
 		if err != nil {
 			return nil, err
 		}
@@ -291,7 +327,22 @@ func (s *Service) ListGranted(ctx context.Context, g *Grant) ([]AccountListing, 
 	if err != nil {
 		return nil, err
 	}
-	return a.listings(ctx, accts)
+	states, err := a.current(ctx, accts)
+	if err != nil {
+		return nil, err
+	}
+	rows := []AccountListing{}
+	for _, state := range states {
+		if state == nil {
+			continue
+		}
+		row, err := a.grantedListing(ctx, *state)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
 }
 
 // ShowGranted is ShowAccount within a broker client's grant.
@@ -305,7 +356,34 @@ func (s *Service) ShowGranted(ctx context.Context, g *Grant, ref string) (Accoun
 	if err != nil {
 		return AccountListing{}, err
 	}
-	return a.listing(ctx, acct)
+	states, err := a.current(ctx, []vault.Account{acct})
+	if err != nil {
+		return AccountListing{}, err
+	}
+	if states[0] == nil {
+		return AccountListing{}, notGranted()
+	}
+	return a.grantedListing(ctx, *states[0])
+}
+
+// current reads the chosen accounts again together, by record id: the nth state is that of accts[n], or nil
+// once its alias no longer names that record.
+func (a *accountSession) current(ctx context.Context, accts []vault.Account) ([]*vault.AccountState, error) {
+	records := make([]string, len(accts))
+	for i, acct := range accts {
+		records[i] = acct.RecordID
+	}
+	read, err := a.store.RecordStates(ctx, records)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	states := make([]*vault.AccountState, len(accts))
+	for i, acct := range accts {
+		if state, ok := read[acct.RecordID]; ok && state.Account.Alias == acct.Alias {
+			states[i] = &state
+		}
+	}
+	return states, nil
 }
 
 // ShowAccount reports the account ref names, as <app>:<alias>.
@@ -319,7 +397,7 @@ func (s *Service) ShowAccount(ctx context.Context, ref string) (AccountListing, 
 	if err != nil {
 		return AccountListing{}, err
 	}
-	return a.listing(ctx, acct)
+	return a.localListing(ctx, acct)
 }
 
 // DefaultAccount is the account a call uses when it names none for its app.

@@ -62,25 +62,25 @@ func (s *Service) Remote(ctx context.Context) (*Remote, error) {
 	if !state.RemoteMarked {
 		return nil, nil
 	}
-	return s.storedRemote(ctx)
+	return s.openRemote(ctx, state.RemoteLogin)
 }
 
-func (s *Service) storedRemote(ctx context.Context) (*Remote, error) {
+// openRemote reads the login as it was seen with the mark, so a login stored since is not this command's.
+func (s *Service) openRemote(ctx context.Context, sealed string) (*Remote, error) {
 	st, err := vault.Open(ctx, s.d.Env)
 	if err != nil {
 		return nil, vaultError(err)
 	}
 	defer st.Close()
-	sealed, found, err := st.SealedBrokerValue(ctx, vault.BrokerState, stateRemote)
 	var value string
-	if err == nil && found {
+	if sealed != "" {
 		value, err = st.OpenBrokerValue(vault.BrokerState, stateRemote, sealed)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, vault.ErrBusy) {
 		return nil, vaultError(err)
 	}
 	login, parseErr := brokerchan.ParseRemoteValue(value)
-	if err != nil || !found || parseErr != nil {
+	if err != nil || parseErr != nil {
 		return nil, invalidRemote("the stored broker login is damaged; `addition remote logout --local` forgets it")
 	}
 	return &Remote{s: s, login: login, stored: sealed}, nil
@@ -100,7 +100,7 @@ func channelError(err error, unsure bool) *Error {
 	var typed *Error
 	switch {
 	case errors.Is(err, context.Canceled):
-		return interrupted()
+		typed = interrupted()
 	case errors.Is(err, brokerchan.ErrDenied):
 		typed = remoteDenied() // unsigned, and access may have ended after the call went out
 	case errors.Is(err, brokerchan.ErrOversize):
@@ -273,7 +273,7 @@ func (s *Service) RemoteLogin(ctx context.Context, o LoginOptions) (*LoginResult
 		}
 	}()
 	words := brokerchan.Words(remote.login.Broker, remote.login.Key.Public().(ed25519.PublicKey), invite.ID())
-	ok, err := s.confirmWords(tty, words, "the broker")
+	ok, err := s.confirmWordsBefore(ctx, invite.Expires, tty, words, "the broker")
 	if err != nil {
 		return nil, err
 	}

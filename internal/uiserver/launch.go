@@ -88,6 +88,25 @@ type Login struct {
 	Page string
 }
 
+// ErrRunning is a data dir whose UI lock another process holds.
+var ErrRunning = errors.New("another process holds the UI lock")
+
+// Reserve keeps any UI from starting for cfg's data dir until release is called, without running one.
+func Reserve(cfg Config) (release func(), err error) {
+	home, err := service.New(cfg.withDefaults().Service).PrepareDataDir()
+	if err != nil {
+		return nil, err
+	}
+	lock, err := tryLock(filepath.Join(home, lockFile))
+	switch {
+	case errors.Is(err, errLocked):
+		return nil, ErrRunning
+	case err != nil:
+		return nil, unavailable("cannot take the UI lock in the data dir")
+	}
+	return func() { unlock(lock) }, nil
+}
+
 // Launch starts the UI server for cfg, unless one already runs for this data dir; then it returns that one,
 // once it has answered as the instance its record names. The lock that decides this is held until the server stops.
 func Launch(ctx context.Context, cfg Config) (*Instance, error) {
@@ -115,7 +134,8 @@ func Launch(ctx context.Context, cfg Config) (*Instance, error) {
 			return inst, nil
 		}
 		if attempt == findAttempts {
-			return nil, unavailable("another addition ui holds the lock but does not answer; stop it, or try again in a moment")
+			return nil, unavailable("another addition ui, or an `addition serve` without a web UI, holds the lock but does not answer; " +
+				"stop it, or try again in a moment")
 		}
 		if err := wait(ctx, cfg.Service.Sleep, findWait); err != nil {
 			return nil, unavailable("interrupted while looking for the running addition ui")
