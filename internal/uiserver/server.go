@@ -24,11 +24,13 @@ import (
 const (
 	// maxRequestBody bounds a request body; the largest a route takes is an uploaded client_secret.json.
 	maxRequestBody     = 64 << 10
-	requestReadTimeout = 10 * time.Second
 	cookiePrefix       = "addition_session_"
 	defaultIdleTimeout = 30 * time.Minute
 	defaultCodeTTL     = 5 * time.Minute
 )
+
+// requestReadTimeout bounds how long a client may take to send a request; a variable for tests.
+var requestReadTimeout = 10 * time.Second
 
 // Config is one UI server. The server never decides who is human: whoever launches it holds its secret and
 // hands out login links.

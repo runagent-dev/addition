@@ -28,11 +28,13 @@ const (
 	// findAttempts and findWait bound how long a launch waits for the lock owner to publish a live record.
 	findAttempts = 20
 	findWait     = 100 * time.Millisecond
-	// shutdownGrace is how long stopping waits for requests before closing their connections, and streamsGrace
-	// how much longer it waits for event streams to end before releasing the lock regardless.
-	shutdownGrace = 5 * time.Second
-	streamsGrace  = 10 * time.Second
+	// streamsGrace is how much longer than shutdownGrace stopping waits for event streams to end before
+	// releasing the lock regardless.
+	streamsGrace = 10 * time.Second
 )
+
+// shutdownGrace is how long stopping waits for requests before closing their connections; a variable for tests.
+var shutdownGrace = 5 * time.Second
 
 // readHeaderTimeout bounds how long a client may take to send its request headers; a variable for tests.
 var readHeaderTimeout = 10 * time.Second
