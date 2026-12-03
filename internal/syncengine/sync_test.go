@@ -31,9 +31,12 @@ func gmailCred() vault.Credential {
 		ExpiresAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)}
 }
 
-func TestTwoDevicesShareEverythingThroughAFolderAndConvergeAfterOfflineEdits(t *testing.T) {
+func TestTwoDevicesShareEverythingThroughAMailboxAndConvergeAfterOfflineEdits(t *testing.T) {
+	forEachBackend(t, twoDevicesConverge)
+}
+
+func twoDevicesConverge(t *testing.T, w *world) {
 	ctx := context.Background()
-	w := newWorld(t)
 	a, b := w.node("a"), w.node("b")
 	a.must(a.store.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "client-a", ClientSecret: clientSecretA}))
 	a.connect("gmail", "work", gmailCred())
@@ -162,7 +165,10 @@ func TestOpsStayTheSameSizeAsTheGroupWrites(t *testing.T) {
 }
 
 func TestARetriedUploadAfterALostAcknowledgementSendsTheSameBytes(t *testing.T) {
-	w := newWorld(t)
+	forEachBackend(t, retriedUploadSendsTheSameBytes)
+}
+
+func retriedUploadSendsTheSameBytes(t *testing.T, w *world) {
 	a, b := w.node("a"), w.node("b")
 	a.init()
 	w.pair(a, b)

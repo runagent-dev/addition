@@ -1,0 +1,41 @@
+# Network mailbox request fixture (docs/sync-plan.md §5.10). Generated independently of the Go code (Python `cryptography`).
+#
+# request:    the signed request is Go's compact JSON of {v, method, path, query, date, nonce, body, signer}, in that
+#             order: path is the API path from /v1 on (never a proxy's prefix), query the raw query, date unix ms,
+#             nonce 16 random bytes in hex, body hex(sha256(request body)), signer a device id or "recovery".
+# signature:  Ed25519 over "addition-mailbox-request/v1" NUL request, sent as Addition-Device: <id> <base64 sig>
+#             (or Addition-Recovery: <base64 sig>) with Addition-Date and Addition-Nonce.
+# invite:     the invite's access token is HKDF-SHA256(ikm = the invite code's 16-byte secret, no salt,
+#             info = "addition-sync-invite-token/v1", 32 bytes), sent hex in Addition-Invite; the mailbox keeps
+#             only hex(sha256(token)).
+# sigv4:      AWS Signature Version 4, the "GET Object" example of the Amazon S3 API reference
+#             (sig-v4-header-based-auth), values as published there.
+#
+# Every value is made up.
+
+request:
+  signer_seed: UVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3A=
+  signer_public: FMcMfgxMdxJ1brvf0zMXvo/fdjWIJOY2CYkSztgcH7E=
+  body: '{"t":"change","change":{}}'
+  method: PUT
+  path: /v1/groups/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/blobs/9eb0ada2b782b8abc73ebf7f2c633fc22351883e6df2fd8b54f8b52e2080e436
+  query: ""
+  date: 1764669600000
+  nonce: 000102030405060708090a0b0c0d0e0f
+  signer: 00000000-0000-4000-8000-000000000001
+  message: '{"v":1,"method":"PUT","path":"/v1/groups/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/blobs/9eb0ada2b782b8abc73ebf7f2c633fc22351883e6df2fd8b54f8b52e2080e436","query":"","date":1764669600000,"nonce":"000102030405060708090a0b0c0d0e0f","body":"9eb0ada2b782b8abc73ebf7f2c633fc22351883e6df2fd8b54f8b52e2080e436","signer":"00000000-0000-4000-8000-000000000001"}'
+  signature: xa1mtGsP0uM8kRSkeMUEtTrLwjBMg25XaBYeIbPT0ClGk0gHf/zckNZSS3sS5Hi8Ud11yw56aC5Dymd40SsuDA==
+invite:
+  secret: 101112131415161718191a1b1c1d1e1f
+  token: 10f09cb7d626f2264297e66b4f98ba4e2e94bf518d44a14e835e30d9e4d3da99
+  token_hash: d4557c39be68068605d789e47a3c27de1182ab2991122e5d127362dcff91460d
+sigv4:
+  access_key_id: AKIAIOSFODNN7EXAMPLE
+  secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+  region: us-east-1
+  date: 20130524T000000Z
+  method: GET
+  url: https://examplebucket.s3.amazonaws.com/test.txt
+  range: bytes=0-9
+  payload_hash: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41

@@ -21,8 +21,9 @@ func connectionBody(origin string, wall int64, record, alias string) vault.OpBod
 }
 
 // threeDevices is a group of a (primary), b and c, all synced.
-func threeDevices(t *testing.T) (*world, *node, *node, *node) {
-	w := newWorld(t)
+func threeDevices(t *testing.T) (*world, *node, *node, *node) { return threeDevicesIn(newWorld(t)) }
+
+func threeDevicesIn(w *world) (*world, *node, *node, *node) {
 	a, b, c := w.node("a"), w.node("b"), w.node("c")
 	a.connect("github", "base", vault.Credential{AccessToken: githubToken})
 	a.init()
@@ -35,8 +36,12 @@ func threeDevices(t *testing.T) (*world, *node, *node, *node) {
 }
 
 func TestARemovedDeviceIsCutOffAndItsLateOpsAreRebuiltAway(t *testing.T) {
+	forEachBackend(t, removedDeviceIsCutOff)
+}
+
+func removedDeviceIsCutOff(t *testing.T, w *world) {
 	ctx := context.Background()
-	w, a, b, c := threeDevices(t)
+	w, a, b, c := threeDevicesIn(w)
 	b.connect("github", "early", vault.Credential{AccessToken: githubToken})
 	b.sync()
 	c.sync() // c applies b's op; a has not seen it

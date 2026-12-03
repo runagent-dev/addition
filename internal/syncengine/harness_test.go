@@ -101,6 +101,27 @@ func (a *adversary) Put(ctx context.Context, group string, blob []byte) (string,
 	return name, err
 }
 
+// UseCredentials hands the engine's credentials to a network mailbox underneath.
+func (a *adversary) UseCredentials(src mailbox.CredentialSource) {
+	if inner, ok := a.Mailbox.(mailbox.Authenticated); ok {
+		inner.UseCredentials(src)
+	}
+}
+
+func (a *adversary) RegisterInvite(ctx context.Context, group, tokenHash string, expires time.Time) error {
+	if inner, ok := a.Mailbox.(mailbox.InviteRegistrar); ok {
+		return inner.RegisterInvite(ctx, group, tokenHash, expires)
+	}
+	return nil
+}
+
+func (a *adversary) DeleteGroup(ctx context.Context, group string) error {
+	if inner, ok := a.Mailbox.(mailbox.Deleter); ok {
+		return inner.DeleteGroup(ctx, group)
+	}
+	return nil
+}
+
 func (a *adversary) hide(names ...string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -115,18 +136,66 @@ func (a *adversary) reveal() {
 	a.hidden, a.hideAll = map[string]bool{}, false
 }
 
-// world is one shared folder mailbox and a clock.
+// world is one shared mailbox and a clock. The mailbox is a folder, or `mailbox serve` storing its blobs in
+// that folder, reached over HTTP.
 type world struct {
 	t      *testing.T
 	folder string
 	clock  *clock
 	nodes  []*node
+	serve  *mailboxNet
 }
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	keyring.MockInit()
 	return &world{t: t, folder: t.TempDir(), clock: &clock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}}
+}
+
+const (
+	backendFolder = "folder"
+	backendServe  = "serve"
+)
+
+// newWorldOn is a world on the given backend.
+func newWorldOn(t *testing.T, backend string) *world {
+	t.Helper()
+	w := newWorld(t)
+	if backend == backendServe {
+		w.serve = startMailboxNet(t, w.folder, w.clock.Now)
+	}
+	return w
+}
+
+// forEachBackend runs a scenario once over a folder and once over `mailbox serve`.
+func forEachBackend(t *testing.T, scenario func(t *testing.T, w *world)) {
+	for _, backend := range []string{backendFolder, backendServe} {
+		t.Run(backend, func(t *testing.T) {
+			t.Parallel()
+			scenario(t, newWorldOn(t, backend))
+		})
+	}
+}
+
+// location is where devices reach the world's mailbox.
+func (w *world) location() string {
+	if w.serve != nil {
+		return w.serve.url()
+	}
+	return w.folder
+}
+
+// newBox is one device's own connection to the world's mailbox.
+func (w *world) newBox() mailbox.Mailbox {
+	w.t.Helper()
+	if w.serve != nil {
+		return w.serve.client(w.t)
+	}
+	folder, err := mailbox.OpenFolder(w.folder)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return folder
 }
 
 // node is one device: its own vault, and its own view of the shared mailbox.
@@ -161,11 +230,7 @@ func (w *world) node(name string) *node {
 		w.t.Fatal(err)
 	}
 	w.t.Cleanup(func() { _ = store.Close() })
-	folder, err := mailbox.OpenFolder(w.folder)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	box := &adversary{Mailbox: folder, hidden: map[string]bool{}}
+	box := &adversary{Mailbox: w.newBox(), hidden: map[string]bool{}}
 	n := &node{w: w, name: name, home: home, store: store, box: box,
 		eng: New(Options{Store: store, Mailbox: box, Rotates: rotation, Now: w.clock.Now, Random: rand.Reader})}
 	w.nodes = append(w.nodes, n)
@@ -207,7 +272,7 @@ func (n *node) init() syncrypto.RecoveryKey {
 	n.w.t.Helper()
 	rk, err := syncrypto.NewRecoveryKey(rand.Reader)
 	n.must(err)
-	_, err = n.eng.Init(context.Background(), n.w.folder, rk, func(string) error { return nil })
+	_, err = n.eng.Init(context.Background(), n.w.location(), rk, func(string) error { return nil })
 	n.must(err)
 	return rk
 }
@@ -218,7 +283,7 @@ func (w *world) pair(primary, joiner *node) {
 	ctx := context.Background()
 	inv, err := primary.eng.Invite(ctx)
 	primary.must(err)
-	joiner.must(joiner.eng.RequestJoin(ctx, inv.Code, w.folder))
+	joiner.must(joiner.eng.RequestJoin(ctx, inv.Code, w.location()))
 	enrolled, err := primary.eng.Enroll(ctx, joiner.id())
 	primary.must(err)
 	mine, ok, err := joiner.eng.MyPairing(ctx)
@@ -282,7 +347,7 @@ func (w *world) blobs() map[string][]byte {
 	w.t.Helper()
 	out := map[string][]byte{}
 	_ = filepath.WalkDir(w.folder, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || !mailbox.ValidName(d.Name()) {
 			return err
 		}
 		data, err := os.ReadFile(path)
@@ -384,8 +449,7 @@ func (n *node) twin() *node {
 		n.w.t.Fatal(err)
 	}
 	n.w.t.Cleanup(func() { _ = store.Close() })
-	folder, _ := mailbox.OpenFolder(n.w.folder)
-	box := &adversary{Mailbox: folder, hidden: map[string]bool{}}
+	box := &adversary{Mailbox: n.w.newBox(), hidden: map[string]bool{}}
 	return &node{w: n.w, name: n.name + "'", home: n.home, store: store, box: box,
 		eng: New(Options{Store: store, Mailbox: box, Rotates: rotation, Now: n.w.clock.Now, Random: rand.Reader})}
 }
