@@ -448,3 +448,46 @@ func TestSyncWatchRetriesAFailedBacklogPushAfterTheBackoff(t *testing.T) {
 	}, "--interval", "1h")
 	w.until(30, "the backlog pushed", has("pushed"))
 }
+
+// countingLists counts the mailbox listings a watch makes.
+type countingLists struct {
+	mailbox.Mailbox
+	lists *atomic.Int32
+}
+
+func (c countingLists) List(ctx context.Context, group, cursor string) ([]string, string, error) {
+	c.lists.Add(1)
+	return c.Mailbox.List(ctx, group, cursor)
+}
+
+// A device whose group moved, holding changes it cannot send until it rejoins, stays quiet: its own futile
+// pushes do not wake it again and again.
+func TestSyncWatchStaysIdleWhileMovedWithQueuedChanges(t *testing.T) {
+	r, _, _ := pairedWatchHarness(t)
+	r.tty.Reset()
+	r.atTerminal()
+	r.mustRun("sync", "move", privateTempDir(t))
+	st := openVaultAt(t, r.deps.env, r.other)
+	if err := st.RemoveAccount(context.Background(), "github", "old"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	var lists atomic.Int32
+	w := startWatch(t, r.deps, r.other, func(d *deps) {
+		d.openMailbox = func(ctx context.Context, location string) (mailbox.Mailbox, error) {
+			box, err := mailbox.OpenFolderContext(ctx, location)
+			return countingLists{Mailbox: box, lists: &lists}, err
+		}
+	}, "--interval", "1h")
+	w.until(10, "the move", has("moved"))
+	for range 5 {
+		w.tick()
+	}
+	settled := lists.Load()
+	for range 40 {
+		w.tick()
+	}
+	if more := lists.Load() - settled; more > 0 {
+		t.Errorf("a moved device kept reading its old mailbox: %d more listings in 40 idle rounds", more)
+	}
+}

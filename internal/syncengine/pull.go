@@ -54,6 +54,11 @@ func (e *Engine) Pull(ctx context.Context) (Report, error) {
 }
 
 func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.Resolution) map[int64]syncrypto.GroupKey) (Report, error) {
+	if e.pin != nil {
+		if err := e.sweepKept(ctx); err != nil {
+			return Report{}, err
+		}
+	}
 	names, changes, ops, err := e.scan(ctx, cfg)
 	if err != nil {
 		return Report{}, err
@@ -147,6 +152,7 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 	var ops []incomingOp
 	incomplete := 0
 	var rateLimited error
+	stored := e.storedResolution(ctx, cfg.Group)
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
@@ -181,6 +187,9 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 				return nil, nil, nil, err
 			}
 		case blobJoin, blobAccept:
+			if err := e.markIfSettled(ctx, stored, name, data); err != nil {
+				return nil, nil, nil, err
+			}
 		default:
 			if err := e.store.MarkBlobSeen(ctx, name); err != nil {
 				return nil, nil, nil, err

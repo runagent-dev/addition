@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/runagent-dev/addition/internal/runlock"
 )
@@ -86,5 +87,32 @@ func TestALockRefusesAHardLink(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(target); string(data) != "the vault" {
 		t.Errorf("the linked file now holds %q", data)
+	}
+}
+
+// A FIFO at the lock's name never holds a probe, an owner read or a lock: none waits for a writer.
+func TestALockRefusesAFIFOWithoutWaiting(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "sync-watch.lock")
+	if err := mkfifo(name); err != nil {
+		t.Skip("no FIFOs here:", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if held, _ := runlock.Held(name); held {
+			t.Error("a FIFO counted as a held lock")
+		}
+		if _, ok := runlock.Owner(name); ok {
+			t.Error("an owner was read from a FIFO")
+		}
+		if f, err := runlock.TryLock(name); err == nil {
+			runlock.Unlock(f)
+			t.Error("a FIFO was taken as the lock")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a FIFO at the lock's name held the caller")
 	}
 }

@@ -35,6 +35,24 @@ func (o ops) SetSyncValue(ctx context.Context, key, value string) error {
 	return err
 }
 
+// SyncKeys lists the sync-state keys that start with prefix.
+func (o ops) SyncKeys(ctx context.Context, prefix string) ([]string, error) {
+	rows, err := o.q.QueryContext(ctx, `SELECT key FROM sync_state WHERE substr(key, 1, length(?)) = ? ORDER BY key`, prefix, prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
+
 func (o ops) DeleteSyncValue(ctx context.Context, key string) error {
 	_, err := o.q.ExecContext(ctx, `DELETE FROM sync_state WHERE key = ?`, key)
 	return err

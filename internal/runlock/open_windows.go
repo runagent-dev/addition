@@ -12,7 +12,7 @@ import (
 // openNoFollow opens name itself, refusing a symlink or other reparse point planted there, and a file
 // with another name (a hard link): writing the owner must not rewrite a file it shares.
 func openNoFollow(name string, flag int) (*os.File, error) {
-	if info, err := os.Lstat(name); err == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+	if info, err := os.Lstat(name); err == nil && !info.Mode().IsRegular() {
 		return nil, errNotOwnFile
 	}
 	f, err := os.OpenFile(name, flag, 0o600)

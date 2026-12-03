@@ -157,6 +157,12 @@ func within[T any](ctx context.Context, call func() (T, error)) (T, error) {
 // Put writes blob to a temporary file, syncs it, and renames it into place, so a reader or a folder tool
 // never sees a partial blob. A rename over an existing name writes the same bytes.
 func (f *Folder) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	return f.PutChecked(ctx, group, blob, nil)
+}
+
+// PutChecked is Put asking check right before the write, after the existence check, in the same call: a
+// write that outlived its caller's deadline still asks, and writes nothing once the check fails.
+func (f *Folder) PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error) {
 	if len(blob) > MaxBlob {
 		return "", ErrTooLarge
 	}
@@ -171,6 +177,11 @@ func (f *Folder) Put(ctx context.Context, group string, blob []byte) (string, er
 				return "", fmt.Errorf("mailbox: %w", err)
 			}
 			return name, nil
+		}
+		if check != nil {
+			if err := check(ctx); err != nil {
+				return "", err
+			}
 		}
 		if err := f.fs.write(dir, name, blob); err != nil {
 			return "", fmt.Errorf("mailbox: %w", err)

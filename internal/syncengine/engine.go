@@ -76,6 +76,8 @@ type Engine struct {
 	pinned  *Config
 	pin     *Pin
 	pinHead headMark
+	// afterStatusChain runs in Status once the chain is read, before the identity is.
+	afterStatusChain func()
 }
 
 type Options struct {
@@ -148,6 +150,9 @@ func New(o Options) *Engine {
 	}
 	return e
 }
+
+// Pinned is the pin this engine acts on, or nil.
+func (e *Engine) Pinned() *Pin { return e.pin }
 
 // sameConfig is whether two readings of the config name the same group, mailbox and join.
 func sameConfig(a, b Config) bool {
@@ -416,6 +421,7 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 	}
 	var out []membership.Change
 	incomplete := 0
+	stored := e.storedResolution(ctx, group)
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
@@ -423,9 +429,14 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 			}
 			continue
 		}
-		data, ok, err := e.fetch(ctx, group, name, &incomplete)
+		data, ok, err := e.fetchKept(ctx, group, name, &incomplete)
 		if err != nil {
 			return nil, nil, err
+		}
+		if ok {
+			if err := e.markIfSettled(ctx, stored, name, data); err != nil {
+				return nil, nil, err
+			}
 		}
 		if !ok || blobKind(data) != blobChange {
 			continue
@@ -494,8 +505,10 @@ func (e *Engine) storeHead(ctx context.Context, tx *vault.Tx, group string, inco
 	if err != nil {
 		return res, c.head, err
 	}
-	if err := saveChain(ctx, tx, res.Valid(), res.Head().Head); err != nil {
-		return res, c.head, err
+	if valid := res.Valid(); res.Head().Head != c.head || !sameChanges(valid, c.changes) { // unchanged: nothing written
+		if err := saveChain(ctx, tx, valid, res.Head().Head); err != nil {
+			return res, c.head, err
+		}
 	}
 	if e.afterHead != nil {
 		if err := e.afterHead(); err != nil {
@@ -577,30 +590,146 @@ func (e *Engine) fetchKept(ctx context.Context, group, name string, incomplete *
 	if err != nil || !ok {
 		return data, ok, err
 	}
-	var index []string
-	if _, err := getJSON(ctx, e.store, keyFetchedIndex+group, &index); err != nil {
-		return nil, false, err
+	return data, true, e.keep(ctx, group, name, data)
+}
+
+// keptBlob is one entry of a group's kept-blob index, oldest first.
+type keptBlob struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+// keep stores a fetched blob and its index entry in one transaction, dropping the oldest kept blobs past the
+// caps; a dropped one is fetched again when it is needed.
+func (e *Engine) keep(ctx context.Context, group, name string, data []byte) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var index []keptBlob
+		if _, err := getJSON(ctx, tx, keyFetchedIndex+group, &index); err != nil {
+			return err
+		}
+		if err := tx.SetSyncValue(ctx, keyFetched+name, string(data)); err != nil {
+			return err
+		}
+		index = append(index, keptBlob{Name: name, Size: int64(len(data))})
+		var total int64
+		for _, k := range index {
+			total += k.Size
+		}
+		for len(index) > maxKeptBlobs || total > maxKeptBytes && len(index) > 1 {
+			if err := tx.DeleteSyncValue(ctx, keyFetched+index[0].Name); err != nil {
+				return err
+			}
+			total -= index[0].Size
+			index = index[1:]
+		}
+		return putJSON(ctx, tx, keyFetchedIndex+group, index)
+	})
+}
+
+// sweepKept drops kept blobs no index names, such as one a crash left between its two writes.
+func (e *Engine) sweepKept(ctx context.Context) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		indexes, err := tx.SyncKeys(ctx, keyFetchedIndex)
+		if err != nil {
+			return err
+		}
+		indexed := map[string]bool{}
+		for _, key := range indexes {
+			var index []keptBlob
+			if _, err := getJSON(ctx, tx, key, &index); err != nil {
+				return err
+			}
+			for _, k := range index {
+				indexed[keyFetched+k.Name] = true
+			}
+		}
+		kept, err := tx.SyncKeys(ctx, keyFetched)
+		if err != nil {
+			return err
+		}
+		for _, key := range kept {
+			if !indexed[key] {
+				if err := tx.DeleteSyncValue(ctx, key); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// storedResolution is the chain this device keeps for group, if it resolves.
+func (e *Engine) storedResolution(ctx context.Context, group string) *membership.Resolution {
+	c, err := loadChain(ctx, e.store)
+	if err != nil {
+		return nil
 	}
-	if err := e.store.SetSyncValue(ctx, keyFetched+name, string(data)); err != nil {
-		return nil, false, err
+	res, err := membership.Resolve(group, c.changes, c.head)
+	if err != nil {
+		return nil
 	}
-	if err := putJSON(ctx, e.store, keyFetchedIndex+group, append(index, name)); err != nil {
-		return nil, false, err
+	return &res
+}
+
+// markIfSettled marks a join request or acceptance seen once its device is past it on the stored head
+// (confirmed or removed), so every later read stops fetching it; pairing still finds a live one.
+func (e *Engine) markIfSettled(ctx context.Context, res *membership.Resolution, name string, data []byte) error {
+	if res == nil {
+		return nil
 	}
-	return data, true, nil
+	head := res.Head()
+	settled := false
+	switch blobKind(data) {
+	case blobJoin:
+		var b joinBlob
+		if decodeStrict(data, &b) == nil {
+			_, removed := head.Removal(b.Request.Device)
+			settled = head.Confirmed(b.Request.Device) || removed // approve reads it again while the device is pending
+		}
+	case blobAccept:
+		var b acceptBlob
+		if decodeStrict(data, &b) == nil {
+			_, removed := head.Removal(b.Accept.Device)
+			settled = head.Confirmed(b.Accept.Device) || removed
+		}
+	}
+	if !settled {
+		return nil
+	}
+	return e.store.MarkBlobSeen(ctx, name)
 }
 
 // forgetFetched drops what a watch step kept for group once a whole read went through.
 func (e *Engine) forgetFetched(ctx context.Context, group string) error {
-	var index []string
-	found, err := getJSON(ctx, e.store, keyFetchedIndex+group, &index)
-	if err != nil || !found {
-		return err
-	}
-	for _, name := range index {
-		if err := e.store.DeleteSyncValue(ctx, keyFetched+name); err != nil {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var index []keptBlob
+		found, err := getJSON(ctx, tx, keyFetchedIndex+group, &index)
+		if err != nil || !found {
 			return err
 		}
+		for _, k := range index {
+			if err := tx.DeleteSyncValue(ctx, keyFetched+k.Name); err != nil {
+				return err
+			}
+		}
+		return tx.DeleteSyncValue(ctx, keyFetchedIndex+group)
+	})
+}
+
+// The most a watch keeps of what rate-limited reads fetched; past it the oldest are dropped, to be fetched again.
+var (
+	maxKeptBlobs       = 4096
+	maxKeptBytes int64 = 64 << 20
+)
+
+func sameChanges(a, b []membership.Change) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return e.store.DeleteSyncValue(ctx, keyFetchedIndex+group)
+	for i := range a {
+		if a[i].Hash() != b[i].Hash() {
+			return false
+		}
+	}
+	return true
 }

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -155,6 +156,7 @@ type S3 struct {
 	now    func() time.Time
 	// unconditional is set once the store refused If-None-Match (Backblaze B2 does): a HEAD alone guards puts.
 	unconditional atomic.Bool
+	resume        *S3ListResume
 }
 
 // ErrOldVersionsRemain is a group deleted from a versioned bucket that would not let this device list or
@@ -165,6 +167,8 @@ type S3Options struct {
 	// Client sends the requests; nil uses one that honours HTTPS_PROXY and NO_PROXY like provider calls.
 	Client *http.Client
 	Now    func() time.Time
+	// Resume, when set, carries a listing a rate limit cut short over to the next List of that group.
+	Resume *S3ListResume
 }
 
 // ErrNoS3Credentials is a bucket mailbox opened without this device's credentials.
@@ -187,7 +191,7 @@ func OpenS3(raw string, creds S3Credentials, o S3Options) (*S3, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &S3{loc: loc, creds: creds, client: client, now: o.Now}, nil
+	return &S3{loc: loc, creds: creds, client: client, now: o.Now, resume: o.Resume}, nil
 }
 
 func (s *S3) key(group, name string) string {
@@ -323,8 +327,7 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 		return nil, "", ErrBadName
 	}
 	prefix := s.key(group, "") + "/"
-	var names []string
-	token := ""
+	token, names := s.resume.take(group)
 	for range maxListPages {
 		q := map[string]string{"list-type": "2", "prefix": prefix, "encoding-type": "url"}
 		if token != "" {
@@ -332,6 +335,9 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 		}
 		status, data, err := s.do(ctx, http.MethodGet, s.target("", awsQuery(q)), nil, 16<<20, nil)
 		if err != nil {
+			if errors.Is(err, ErrBusy) && token != "" {
+				s.resume.keep(group, token, names)
+			}
 			return nil, "", err
 		}
 		if status != http.StatusOK {
@@ -351,6 +357,7 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 			}
 		}
 		if !page.IsTruncated {
+			s.resume.keep("", "", nil)
 			slices.Sort(names)
 			return slices.Compact(names), "", nil
 		}
@@ -704,4 +711,34 @@ func awsQuery(q map[string]string) string {
 	}
 	sort.Strings(pairs)
 	return strings.Join(pairs, "&")
+}
+
+// S3ListResume keeps a listing a rate limit cut short, for a caller that lists one group again and again:
+// the next listing goes on from the page that was refused instead of starting over.
+type S3ListResume struct {
+	mu    sync.Mutex
+	group string
+	token string
+	names []string
+}
+
+func (r *S3ListResume) take(group string) (string, []string) {
+	if r == nil {
+		return "", nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.group != group {
+		return "", nil
+	}
+	return r.token, slices.Clone(r.names)
+}
+
+func (r *S3ListResume) keep(group, token string, names []string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.group, r.token, r.names = group, token, slices.Clone(names)
 }

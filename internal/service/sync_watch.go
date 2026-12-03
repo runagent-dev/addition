@@ -234,12 +234,13 @@ type mailboxLink struct {
 	location string
 	client   *http.Client
 	gate     *mailbox.Gate
+	listing  *mailbox.S3ListResume
 }
 
 func (w *watch) linkFor(location string) mailboxLink {
 	if w.link.location != location || w.link.client == nil {
 		w.closeLink()
-		w.link = mailboxLink{location: location, client: mailbox.NewClient(), gate: &mailbox.Gate{}}
+		w.link = mailboxLink{location: location, client: mailbox.NewClient(), gate: &mailbox.Gate{}, listing: &mailbox.S3ListResume{}}
 	}
 	return w.link
 }
@@ -385,7 +386,7 @@ func (s *Service) openWatchMailbox(ctx context.Context, st *vault.Store, link ma
 		if err != nil {
 			return nil, err
 		}
-		return mailbox.OpenS3(link.location, creds, mailbox.S3Options{Client: link.client, Now: s.now})
+		return mailbox.OpenS3(link.location, creds, mailbox.S3Options{Client: link.client, Now: s.now, Resume: link.listing})
 	}
 	return nil, mailbox.ErrBadLocation
 }
@@ -401,6 +402,10 @@ func (w *watch) waitForJoin() error {
 
 // push uploads this device's queued ops; a commit that queued none (a pull's own, say) costs one local read.
 func (w *watch) push(ctx context.Context, eng *syncengine.Engine) error {
+	if cannotUpload(eng) {
+		w.pushDue = time.Time{}
+		return nil
+	}
 	if n, err := eng.Unpushed(ctx); err != nil || n == 0 {
 		if err == nil {
 			w.pushDue = time.Time{}
@@ -435,6 +440,10 @@ func (w *watch) pull(ctx context.Context, eng *syncengine.Engine) error {
 	if err := w.out.emit(WatchEvent{Event: watchPulled, Report: &report}); err != nil {
 		return err
 	}
+	if cannotUpload(eng) {
+		w.pushDue = time.Time{}
+		return nil
+	}
 	if n, err := eng.Unpushed(ctx); err != nil || n == 0 {
 		if err == nil {
 			w.pushDue = time.Time{}
@@ -447,6 +456,13 @@ func (w *watch) pull(ctx context.Context, eng *syncengine.Engine) error {
 	}
 	w.pushDue = time.Time{}
 	return nil
+}
+
+// cannotUpload is a step on a group that moved: what is queued waits for the rejoin, so nothing is read or
+// written for it, and the watch is not woken by writes of its own.
+func cannotUpload(eng *syncengine.Engine) bool {
+	pin := eng.Pinned()
+	return pin != nil && pin.Moved
 }
 
 // failed reports a failed step and sets when to try again: an exponential backoff from the first failure,

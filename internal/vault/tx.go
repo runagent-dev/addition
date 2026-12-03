@@ -70,3 +70,15 @@ func (w guardedWrites) ExecContext(ctx context.Context, query string, args ...an
 	})
 	return res, err
 }
+
+// ReadView is s seen through one read transaction: every read through it sees the same moment, so values
+// another process commits meanwhile never mix with older ones. It must not write. done ends it.
+func (s *Store) ReadView(ctx context.Context) (view *Store, done func(), err error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	v := *s
+	v.ops.q = tx
+	return &v, func() { _ = tx.Rollback() }, nil
+}

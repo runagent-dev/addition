@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // stalled is a file system whose every call hangs until released, like a network share that stopped answering.
@@ -159,5 +161,60 @@ func TestAGatedFolderLetsEveryFinishedCallBeFollowedAtOnce(t *testing.T) {
 	close(failures)
 	for err := range failures {
 		t.Fatalf("a call right after the one before = %v", err)
+	}
+}
+
+// stallingRead is a file system whose reads hang until released, counting the writes that follow.
+type stallingRead struct {
+	quick
+	entered, release chan struct{}
+	writes           *atomic.Int32
+	wrote            chan struct{}
+}
+
+func (s stallingRead) readFile(string) ([]byte, error) {
+	s.entered <- struct{}{}
+	<-s.release
+	return nil, os.ErrNotExist
+}
+
+func (s stallingRead) write(string, string, []byte) error {
+	s.writes.Add(1)
+	s.wrote <- struct{}{}
+	return nil
+}
+
+// A folder put whose existence check stalled past its caller asks its check again before it writes.
+func TestAFolderPutChecksAgainAfterAStalledExistenceCheck(t *testing.T) {
+	var writes atomic.Int32
+	fsys := stallingRead{entered: make(chan struct{}, 1), release: make(chan struct{}), writes: &writes, wrote: make(chan struct{}, 1)}
+	box := &Folder{root: t.TempDir(), fs: fsys}
+	var moved atomic.Bool
+	checked := make(chan struct{}, 4)
+	check := func(context.Context) error {
+		checked <- struct{}{}
+		if moved.Load() {
+			return errors.New("the step's config moved")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := box.PutChecked(ctx, strings.Repeat("ab", 32), []byte("late"), check); done <- err }()
+	<-fsys.entered
+	cancel()
+	<-done
+	moved.Store(true)
+	for len(checked) > 0 {
+		<-checked
+	}
+	close(fsys.release)
+	select {
+	case <-fsys.wrote:
+	case <-checked:
+	case <-time.After(5 * time.Second):
+	}
+	if writes.Load() != 0 {
+		t.Error("the stalled put wrote its blob after its step had moved on")
 	}
 }

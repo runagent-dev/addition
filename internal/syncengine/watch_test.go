@@ -501,3 +501,96 @@ func primaryOfStatus(st Status) string {
 	}
 	return ""
 }
+
+// A push in a watch step resumes its read of the mailbox like a pull, so uploads go through a backlog larger
+// than the rate limit allows per step.
+func TestAPushResumesItsReadAcrossRateLimits(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	b.sync()
+	for i := range 12 {
+		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_backlog_%d", i)})
+	}
+	a.sync()
+	b.connect("github", "mine", vault.Credential{AccessToken: "gho_mine"})
+	ctx := context.Background()
+	for range 10 {
+		rateLimitAfter(b, 5, nil)
+		if n, err := b.pinnedEngine().Push(ctx); err == nil {
+			if n == 0 {
+				t.Fatal("the push went through without uploading")
+			}
+			return
+		}
+	}
+	t.Fatal("rate-limited pushes never got past the backlog to upload")
+}
+
+// Status reads the chain and this device's identity as one snapshot.
+func TestStatusReadsTheChainAndTheIdentityTogether(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	ctx := context.Background()
+	eng := New(Options{Store: b.store, Rotates: rotation, Now: w.clock.Now})
+	eng.afterStatusChain = func() {
+		dev, keys, err := vault.NewDeviceIdentity()
+		b.must(err)
+		b.must(b.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return tx.AdoptDevice(ctx, dev, keys) }))
+	}
+	st, err := eng.Status(ctx)
+	b.must(err)
+	if st.Role != RoleMember {
+		t.Errorf("a status read across an identity switch says %s", st.Role)
+	}
+}
+
+// What a rate-limited read kept is bounded, and a blob kept without its index entry (a crash between the
+// two) is swept away.
+func TestKeptBlobsAreBoundedAndSwept(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	b.sync()
+	ctx := context.Background()
+	b.must(b.store.SetSyncValue(ctx, keyFetched+strings.Repeat("ef", 32), "orphaned by a crash"))
+	for i := range 12 {
+		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_backlog_%d", i)})
+	}
+	a.sync()
+	saved := maxKeptBlobs
+	maxKeptBlobs = 4
+	t.Cleanup(func() { maxKeptBlobs = saved })
+	rateLimitAfter(b, 10, nil)
+	_, _ = b.pinnedEngine().Pull(ctx)
+	keys, err := b.store.SyncKeys(ctx, keyFetched)
+	b.must(err)
+	if len(keys) > 4 {
+		t.Errorf("%d blobs kept, past the cap of 4", len(keys))
+	}
+	if slices.Contains(keys, keyFetched+strings.Repeat("ef", 32)) {
+		t.Error("a kept blob without an index entry was not swept")
+	}
+}
+
+// Uploads a store kept answering 503 to stay a timeout when the step runs out of time, as in S1d: only a
+// real rate limit hands a wait back.
+func TestAnUploadThatKeepsFailingRunsOutAsATimeout(t *testing.T) {
+	w := newWorld(t)
+	a := w.node("a")
+	a.init()
+	a.connect("github", "late", vault.Credential{AccessToken: "gho_late"})
+	a.box.mu.Lock()
+	a.box.onPut = func([]byte) error { return mailbox.ErrBusy }
+	a.box.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	_, err := a.eng.Push(ctx)
+	if _, ok := mailbox.RetryAfter(err); ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("push = %v, want a timeout", err)
+	}
+}

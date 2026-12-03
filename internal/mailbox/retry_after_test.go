@@ -3,6 +3,7 @@ package mailbox_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -216,5 +217,106 @@ func TestS3CheckedPutAsksRightBeforeTheWrite(t *testing.T) {
 	defer fake.mu.Unlock()
 	if slices.ContainsFunc(fake.seen, func(r string) bool { return strings.HasPrefix(r, "PUT ") }) {
 		t.Error("the blob was written although its check failed")
+	}
+}
+
+var errStepMoved = errors.New("the step's config moved")
+
+// checkOnce passes its first check and refuses every later one.
+func checkOnce() (func(context.Context) error, *atomic.Int32) {
+	var calls atomic.Int32
+	return func(context.Context) error {
+		if calls.Add(1) > 1 {
+			return errStepMoved
+		}
+		return nil
+	}, &calls
+}
+
+// A retried upload to mailbox serve asks its check again before the retry is sent.
+func TestARemotePutChecksAgainBeforeEveryRetry(t *testing.T) {
+	var puts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && puts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(srv.Close)
+	remote, err := mailbox.OpenRemote(srv.URL, mailbox.RemoteOptions{Client: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check, calls := checkOnce()
+	if _, err := remote.PutChecked(context.Background(), group, []byte("retried"), check); !errors.Is(err, errStepMoved) {
+		t.Fatalf("a retried put whose check then failed = %v", err)
+	}
+	if puts.Load() != 1 || calls.Load() != 2 {
+		t.Errorf("%d puts, %d checks; want the retry refused before it was sent", puts.Load(), calls.Load())
+	}
+}
+
+func TestAnS3PutChecksAgainBeforeEveryRetry(t *testing.T) {
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	var puts atomic.Int32
+	fake.fail = func(r *http.Request) int {
+		if r.Method == http.MethodPut && puts.Add(1) == 1 {
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	}
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	check, calls := checkOnce()
+	if _, err := box.PutChecked(context.Background(), group, []byte("retried"), check); !errors.Is(err, errStepMoved) {
+		t.Fatalf("a retried put whose check then failed = %v", err)
+	}
+	if puts.Load() != 1 || calls.Load() != 2 {
+		t.Errorf("%d puts, %d checks; want the retry refused before it was sent", puts.Load(), calls.Load())
+	}
+}
+
+// A bucket listing cut short by a 429 on a later page resumes from that page's token.
+func TestAnS3ListingResumesAfterARateLimitedPage(t *testing.T) {
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	box, err := mailbox.OpenS3("s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region,
+		mailbox.S3Credentials{AccessKeyID: s3KeyID, SecretAccessKey: s3Secret},
+		mailbox.S3Options{Client: srv.Client(), Now: func() time.Time { return time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC) },
+			Resume: &mailbox.S3ListResume{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := range 5 {
+		if _, err := box.Put(ctx, group, fmt.Appendf(nil, "blob %d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lists []url.Values
+	limited := false
+	fake.mu.Lock()
+	fake.fail = func(r *http.Request) int {
+		q := r.URL.Query()
+		if q.Get("list-type") != "2" {
+			return 0
+		}
+		lists = append(lists, q)
+		if q.Get("continuation-token") != "" && !limited {
+			limited = true
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	fake.mu.Unlock()
+	if _, _, err := box.List(ctx, group, ""); !errors.Is(err, mailbox.ErrBusy) {
+		t.Fatalf("a listing limited on its second page = %v", err)
+	}
+	asked := len(lists)
+	names, _, err := box.List(ctx, group, "")
+	if err != nil || len(names) != 5 {
+		t.Fatalf("the resumed listing = %d names, %v", len(names), err)
+	}
+	if lists[asked].Get("continuation-token") == "" {
+		t.Error("the listing started over instead of resuming from the page the rate limit cut")
 	}
 }

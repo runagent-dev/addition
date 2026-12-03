@@ -170,7 +170,20 @@ func (e *Engine) Readable(ctx context.Context, r Removal) (Readable, error) {
 	return out, nil
 }
 
+// Status reads the device's view in one read transaction, so a move or rejoin committing meanwhile never
+// pairs one identity with another's chain.
 func (e *Engine) Status(ctx context.Context) (Status, error) {
+	view, done, err := e.store.ReadView(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	defer done()
+	v := *e
+	v.store = view
+	return v.status(ctx)
+}
+
+func (e *Engine) status(ctx context.Context) (Status, error) {
 	cfg, err := e.config(ctx)
 	if err != nil {
 		return Status{}, err
@@ -178,6 +191,9 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	res, err := e.resolution(ctx, cfg)
 	if err != nil {
 		return Status{}, err
+	}
+	if e.afterStatusChain != nil {
+		e.afterStatusChain()
 	}
 	id, err := e.identity(ctx)
 	if err != nil {
