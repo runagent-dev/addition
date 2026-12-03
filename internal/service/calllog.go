@@ -233,12 +233,12 @@ func (l *callLog) request(target *url.URL, rawPath string, secrets []string) Cal
 		d.RequestHeaders = scrubHeader(l.req.header, secrets)
 	}
 	if target != nil {
-		d.Path = scrub(target.EscapedPath(), secrets)
+		d.Path = scrubEscapedPath(target.EscapedPath(), secrets)
 		if !l.grant {
-			d.Query = scrub(target.RawQuery, secrets)
+			d.Query = scrubQuery(target.RawQuery, secrets)
 		}
 	} else {
-		d.Path = scrub(withoutUserinfo(withoutQuery(rawPath)), secrets)
+		d.Path = scrubEscapedPath(withoutUserinfo(withoutQuery(rawPath)), secrets)
 	}
 	if !l.grant {
 		d.RequestBody = recordBytes(l.req.body, requestContentType(l.req), secrets, !l.unsure)
@@ -342,7 +342,7 @@ func (l *callLog) sealed(event string, d CallDetails, secrets []string) (vault.C
 	row.Host, row.ClaimedAgent = scrub(row.Host, secrets), scrub(row.ClaimedAgent, secrets)
 	d.Path, d.Cwd, d.ParentProcess, d.Error = scrub(d.Path, secrets), scrub(d.Cwd, secrets), scrub(d.ParentProcess, secrets), scrub(d.Error, secrets)
 	details, err := json.Marshal(d)
-	row.Details = details
+	row.Details, row.Summary = details, summarize(d)
 	return row, err
 }
 
@@ -422,6 +422,63 @@ func scrub(s string, secrets []string) string {
 	return s
 }
 
+// scrubEscapedPath scrubs a path as written and once percent-decoded, so a secret with only some of its
+// characters encoded is caught; a path holding one is written again from its decoded, scrubbed form.
+func scrubEscapedPath(path string, secrets []string) string {
+	decoded, err := url.PathUnescape(path)
+	if err != nil {
+		return scrub(path, secrets)
+	}
+	if scrubbed := scrub(decoded, secrets); scrubbed != decoded {
+		return keepRedactedMarker((&url.URL{Path: scrubbed}).EscapedPath())
+	}
+	return scrub(path, secrets)
+}
+
+// scrubQuery scrubs each name and value of a raw query as written and once decoded, keeping its order.
+func scrubQuery(query string, secrets []string) string {
+	if query == "" {
+		return ""
+	}
+	parts := strings.Split(query, "&")
+	for i, part := range parts {
+		pieces := strings.SplitN(part, "=", 2)
+		for j, piece := range pieces {
+			decoded, err := url.QueryUnescape(piece)
+			if scrubbed := scrub(decoded, secrets); err == nil && scrubbed != decoded {
+				pieces[j] = keepRedactedMarker(url.QueryEscape(scrubbed))
+			} else {
+				pieces[j] = scrub(piece, secrets)
+			}
+		}
+		parts[i] = strings.Join(pieces, "=")
+	}
+	return strings.Join(parts, "&")
+}
+
+// keepRedactedMarker undoes the percent-encoding of the redaction marker, so it reads the same everywhere.
+func keepRedactedMarker(escaped string) string {
+	return strings.ReplaceAll(escaped, url.QueryEscape(redacted), redacted)
+}
+
+// minSecretFragment is the shortest end of a text taken for the start of a secret cut off by the end.
+const minSecretFragment = 6
+
+// dropSecretTail removes from the end of text the longest fragment, of at least minSecretFragment bytes, that
+// begins one of forms but is not the whole of it: what remains of a secret a cut or a short read split.
+func dropSecretTail(text []byte, forms []string) []byte {
+	longest := 0
+	for _, form := range forms {
+		for n := min(len(form)-1, len(text)); n >= minSecretFragment && n > longest; n-- {
+			if bytes.HasSuffix(text, []byte(form[:n])) {
+				longest = n
+				break
+			}
+		}
+	}
+	return text[:len(text)-longest]
+}
+
 func scrubEach(values, secrets []string) []string {
 	if values == nil {
 		return nil
@@ -491,6 +548,9 @@ func textOrDigest(data []byte, size int64, complete bool, digest string, secrets
 	}
 	truncated := !complete || len(data) > MaxLoggedBody
 	data = trimPartialRune(data[:min(len(data), MaxLoggedBody)], truncated)
+	if trimmed := dropSecretTail(data, secrets); len(trimmed) < len(data) {
+		data, truncated = trimmed, true
+	}
 	if !utf8.Valid(data) {
 		return &RecordedBody{Bytes: size, SHA256: digest, Binary: true, Truncated: truncated}
 	}

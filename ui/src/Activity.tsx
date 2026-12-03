@@ -31,10 +31,10 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
   // latest numbers each first-page load; an answer, or a further page, from before the newest load is dropped.
   const latest = useRef(0);
 
-  // load replaces the list with the newest first page; a load for new filters drops the old cursor at once.
+  // load replaces the list with the newest first page, dropping the old cursor at once.
   const load = useCallback(async (wanted: LogFilters, background: boolean) => {
     const seq = ++latest.current;
-    if (!background) setNext(null);
+    setNext(null);
     try {
       const page = await getLog(wanted, undefined, background);
       if (seq !== latest.current) return;

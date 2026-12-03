@@ -54,3 +54,4 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `unknown-account`, `unknown-call` | 2 | No such account or logged call |
 | `keychain-unavailable`, `no-master-key`, `wrong-master-key`, `invalid-master-key`, `key-file-unsupported` | 2 | Key problems: `addition guide troubleshooting` |
 | `insecure-key-file`, `insecure-home`, `relative-path`, `schema-too-new`, `invalid-account` | 2 | Fix permissions; absolute `ADDITION_HOME`; upgrade; `<app>:<alias>` |
+| `vault-needs-upgrade` | 2 | Only from `addition ui`'s read paths: run `addition doctor`, which applies the upgrade |

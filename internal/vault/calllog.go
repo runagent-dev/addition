@@ -66,9 +66,13 @@ type CallRecord struct {
 	// DetailsWithheld marks a row stored without its sealed details, because they could not be made safe to keep.
 	DetailsWithheld bool
 	Details         []byte
+	// Summary is the small part of Details a listing needs, sealed apart so a listing never opens the details.
+	Summary []byte
 }
 
 func callSlot(id int64) slot { return slot{"call_log", strconv.FormatInt(id, 10), "sealed"} }
+
+func summarySlot(id int64) slot { return slot{"call_log", strconv.FormatInt(id, 10), "summary"} }
 
 // AppendCall writes r as the newest row of the chain. It stops waiting for the writer lock when ctx ends.
 func (s *Store) AppendCall(ctx context.Context, r CallRecord) (int64, error) {
@@ -110,6 +114,12 @@ func (o ops) appendRow(ctx context.Context, r CallRecord, prev string) (int64, e
 			return 0, err
 		}
 	}
+	var summary string
+	if r.Summary != nil {
+		if summary, err = o.seal(summarySlot(row.ID), string(r.Summary)); err != nil {
+			return 0, err
+		}
+	}
 	row.rowHash = o.callRowHash(row)
 	_, err = o.q.ExecContext(ctx, `
 		UPDATE call_log SET account_id = ?, provider = ?, operation_id = ?, method = ?, host = ?, status = ?,
@@ -119,6 +129,9 @@ func (o ops) appendRow(ctx context.Context, r CallRecord, prev string) (int64, e
 		r.AccountID, r.Provider, r.OperationID, r.Method, r.Host, r.Status, r.DurationMS, r.RequestBytes, r.ResponseBytes,
 		r.RequestTruncated, r.ResponseTruncated, r.ClaimedAgent, r.PurgedThrough, r.PurgedRows, r.DetailsWithheld,
 		row.sealed, row.prevHash, row.rowHash, row.ID)
+	if err == nil && summary != "" {
+		_, err = o.q.ExecContext(ctx, `UPDATE call_log SET summary = ? WHERE id = ?`, summary, row.ID)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -353,6 +366,82 @@ func (o ops) CallDetails(ctx context.Context, id int64) ([]byte, error) {
 		return nil, fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, id)
 	}
 	return []byte(plaintext), nil
+}
+
+// CallSummary opens one row's sealed summary; found is false for a row stored without one.
+func (o ops) CallSummary(ctx context.Context, id int64) (summary []byte, found bool, err error) {
+	var sealed string
+	if err := o.q.QueryRowContext(ctx, `SELECT summary FROM call_log WHERE id = ?`, id).Scan(&sealed); err != nil {
+		return nil, false, err
+	}
+	if sealed == "" {
+		return nil, false, nil
+	}
+	plaintext, err := o.open(summarySlot(id), sealed)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: call log row %d's summary does not open", ErrCorrupt, id)
+	}
+	return []byte(plaintext), true, nil
+}
+
+// callSummaryBatch is the most rows one backfill transaction summarises.
+const callSummaryBatch = 500
+
+// BackfillCallSummaries gives each row stored with details but no summary the summary derive makes of its
+// details. A summary is outside the hash chain, so this changes nothing verify checks.
+func (s *Store) BackfillCallSummaries(ctx context.Context, derive func(details []byte) []byte) (int, error) {
+	total := 0
+	for {
+		done := 0
+		err := s.WithImmediateTx(ctx, func(tx *Tx) error {
+			rows, err := tx.q.QueryContext(ctx, `SELECT id, sealed FROM call_log WHERE summary = '' AND sealed != '' ORDER BY id LIMIT ?`, callSummaryBatch)
+			if err != nil {
+				return err
+			}
+			type pending struct {
+				id     int64
+				sealed string
+			}
+			var batch []pending
+			for rows.Next() {
+				var p pending
+				if err := rows.Scan(&p.id, &p.sealed); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				batch = append(batch, p)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			for _, p := range batch {
+				details, err := tx.open(callSlot(p.id), p.sealed)
+				if err != nil {
+					return fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, p.id)
+				}
+				summary, err := tx.seal(summarySlot(p.id), string(derive([]byte(details))))
+				if err != nil {
+					return err
+				}
+				if _, err := tx.q.ExecContext(ctx, `UPDATE call_log SET summary = ? WHERE id = ?`, summary, p.id); err != nil {
+					return err
+				}
+			}
+			done = len(batch)
+			return nil
+		})
+		total += done
+		if err != nil || done < callSummaryBatch {
+			return total, err
+		}
+	}
+}
+
+// SecretsVersion changes, in the same transaction, with every write to a table that holds a secret.
+func (o ops) SecretsVersion(ctx context.Context) (int64, error) {
+	var v int64
+	err := o.q.QueryRowContext(ctx, `SELECT version FROM secrets_version WHERE id = 1`).Scan(&v)
+	return v, err
 }
 
 // HasStart reports whether a call's started or refused row is still in the log.

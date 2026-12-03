@@ -34,6 +34,7 @@ var vaultErrorCodes = []struct {
 	{vault.ErrKeyFileUnsupported, "key-file-unsupported"},
 	{vault.ErrSchemaTooNew, "schema-too-new"},
 	{vault.ErrNotInitialized, "not-initialized"},
+	{vault.ErrNeedsUpgrade, "vault-needs-upgrade"},
 	{vault.ErrRelativePath, "relative-path"},
 	{vault.ErrInvalidAccount, "invalid-account"},
 }
@@ -97,10 +98,17 @@ func (s *Service) Setup(ctx context.Context) (SetupStatus, error) {
 		status.CanInit = true
 		return status, nil
 	}
-	st, err := vault.Open(ctx, s.d.Env)
+	open := vault.Open
+	if s.d.ReadOnly {
+		open = vault.OpenReadOnly
+	}
+	st, err := open(ctx, s.d.Env)
 	switch {
 	case err == nil:
 		_ = st.Close()
+		status.Initialized = true
+		return status, nil
+	case errors.Is(err, vault.ErrNeedsUpgrade):
 		status.Initialized = true
 		return status, nil
 	case errors.Is(err, vault.ErrNotInitialized):

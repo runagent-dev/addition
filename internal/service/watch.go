@@ -10,7 +10,10 @@ import (
 // vault since the previous poll. A vault that cannot be opened yet is retried; its first opening counts as a change.
 // It returns nil when ctx ends, or onPoll's error.
 func (s *Service) WatchVault(ctx context.Context, onPoll func(changed bool) error) error {
-	var w vaultWatch
+	w := vaultWatch{openStore: vault.Open}
+	if s.d.ReadOnly {
+		w.openStore = vault.OpenReadOnly
+	}
 	defer w.close()
 	for {
 		changed := w.poll(ctx, s.d.Env)
@@ -28,8 +31,9 @@ func (s *Service) WatchVault(ctx context.Context, onPoll func(changed bool) erro
 
 // vaultWatch keeps a store and its watcher open between polls, reopening them after a failure.
 type vaultWatch struct {
-	store   *vault.Store
-	watcher *vault.ChangeWatcher
+	openStore func(context.Context, vault.Env) (*vault.Store, error)
+	store     *vault.Store
+	watcher   *vault.ChangeWatcher
 	// unavailable is set while the vault could not be watched, so its return counts as a change.
 	unavailable bool
 }
@@ -48,7 +52,7 @@ func (w *vaultWatch) poll(ctx context.Context, env vault.Env) bool {
 }
 
 func (w *vaultWatch) open(ctx context.Context, env vault.Env) bool {
-	store, err := vault.Open(ctx, env)
+	store, err := w.openStore(ctx, env)
 	if err != nil {
 		w.unavailable = true
 		return false

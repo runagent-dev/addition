@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -89,8 +90,9 @@ type Deps struct {
 	MaxRequestBody int64
 	// LocalFiles lets callers name local files to write, as `call -o` does; an HTTP caller leaves it false.
 	LocalFiles bool
-	// ReadOnlyCallLog keeps reads of the call log from pruning it, so a caller that only reads, like the UI, never writes.
-	ReadOnlyCallLog bool
+	// ReadOnly makes the read paths (listings, the call log, doctor, the redactor and the vault watcher) open the
+	// vault read-only: no migration, pruning, classification or file removal. PrepareVault does those once.
+	ReadOnly bool
 	// LinkInDirectory publishes a file without replacing one; tests swap it for a file system without hard links.
 	LinkInDirectory func(dir *os.Root, oldName, newName string) error
 }
@@ -194,6 +196,35 @@ func (s *Service) openVault(ctx context.Context) (*vault.Store, error) {
 		s.syncOn.Store(true)
 	}
 	return st, nil
+}
+
+// openForReading opens the vault for a read path: read-only when the caller asked for that, else as usual.
+func (s *Service) openForReading(ctx context.Context) (*vault.Store, error) {
+	if !s.d.ReadOnly {
+		return s.openVault(ctx)
+	}
+	st, err := vault.OpenReadOnly(ctx, s.d.Env)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	return st, nil
+}
+
+// PrepareVault applies once what a read-only caller's reads never do: migrations, refresh-token classification,
+// leftover key files, and summaries for call-log rows stored without one. A vault not initialised yet needs none.
+func (s *Service) PrepareVault(ctx context.Context) error {
+	st, err := s.openVault(ctx)
+	if typed, ok := errors.AsType[*Error](err); ok && typed.Code == "not-initialized" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if _, err := st.BackfillCallSummaries(ctx, summarizeDetails); err != nil {
+		return vaultError(err)
+	}
+	return nil
 }
 
 // classifyRefreshTokens tells an upgraded vault, once, which refresh tokens may sync: those of providers

@@ -478,3 +478,69 @@ func TestLogReadsNeverPruneAnExpiredLog(t *testing.T) {
 		t.Errorf("reading an expired log changed it: %s, was %s", after, before)
 	}
 }
+
+func TestLogScrubsAMixedEscapeTokenInABodyCutAtCapture(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t)
+	mixed := testAccessToken[:4] + `\u002e` + testAccessToken[5:]
+	if testAccessToken[4] != '.' {
+		t.Fatal("the test token changed shape")
+	}
+	body := `{"first":"` + mixed + `","filler":"` + strings.Repeat("x", 300<<10) + `","late":"` + mixed + `","more":"`
+	l.log(loggedCall{id: "cut", account: l.account, closing: vault.CallFinished, status: 200,
+		response: &service.RecordedBody{Text: body, Bytes: int64(len(body)) * 2, Truncated: true}})
+
+	var call callDetail
+	l.getJSON("/api/v1/log/cut", &call)
+	if text := call.Events[1].Details.ResponseBody.Text; strings.Contains(text, testAccessToken[5:]) {
+		t.Errorf("the mixed-escape token came back from a body cut at capture")
+	}
+	if b := call.Events[1].Details.ResponseBody; b == nil || !b.Truncated || len(b.Text) > 256<<10 {
+		t.Errorf("response body = %d bytes, truncated %v; want it capped and marked", len(b.Text), b.Truncated)
+	}
+}
+
+func TestLogDropsATrailingTokenFragmentFromAShownBody(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t)
+	text := `{"note":"cut ` + testAccessToken[:15]
+	l.log(loggedCall{id: "tail", account: l.account, closing: vault.CallFinished, status: 200,
+		response: &service.RecordedBody{Text: text, Bytes: 400, Truncated: true}})
+
+	var call callDetail
+	l.getJSON("/api/v1/log/tail", &call)
+	if got := call.Events[1].Details.ResponseBody.Text; strings.Contains(got, testAccessToken[:8]) || !strings.HasPrefix(got, `{"note":"cut`) {
+		t.Errorf("shown body = %q, want it without the token's first characters", got)
+	}
+}
+
+func TestLogReadsChangeNothingInAVaultAwaitingAnUpgradeStep(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t)
+	l.seedFilters()
+	db, err := sql.Open("sqlite", filepath.Join(l.home, "addition.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`INSERT INTO meta (key, value) VALUES ('sync_refresh_unclassified', '1')`); err != nil {
+		t.Fatal(err)
+	}
+	version := func() int64 {
+		var v int64
+		if err := db.QueryRow(`PRAGMA data_version`).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	before := version()
+	for _, path := range []string{"/api/v1/log", "/api/v1/log/a", "/api/v1/log/verify"} {
+		if resp := l.b.get(path); resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d", path, resp.StatusCode)
+		}
+	}
+	if after := version(); after != before {
+		t.Errorf("a log GET committed to the vault (data_version %d → %d)", before, after)
+	}
+}

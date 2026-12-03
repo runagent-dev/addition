@@ -241,12 +241,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, id string) {
 			_ = stream.Flush()
 			return errSessionEnded
 		case polls == 1:
-			lastRow, _ = s.svc.LastCallLogRow(r.Context())
+			lastRow, _ = s.lastCallLogRow(r.Context())
 			_, err = fmt.Fprint(w, "event: ready\ndata: {}\n\n")
 		case changed:
 			_, err = fmt.Fprint(w, "event: change\ndata: {\"topic\":\"vault\"}\n\n")
-			if row, rowErr := s.svc.LastCallLogRow(r.Context()); err == nil && rowErr == nil && row != lastRow {
-				lastRow = row
+			// A row that cannot be read may be a new call; the page reloading once too often is harmless.
+			row, rowErr := s.lastCallLogRow(r.Context())
+			if err == nil && (rowErr != nil || row != lastRow) {
+				if rowErr == nil {
+					lastRow = row
+				}
 				_, err = fmt.Fprint(w, "event: call-log\ndata: {\"topic\":\"call-log\"}\n\n")
 			}
 		case polls%keepAliveEvery == 0:

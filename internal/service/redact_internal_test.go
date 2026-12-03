@@ -36,7 +36,7 @@ func internalVault(t *testing.T, token string) (*Service, vault.Env, int64) {
 	if err := st.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: token, TokenType: "Bearer"}); err != nil {
 		t.Fatal(err)
 	}
-	s := New(Deps{Env: env, ReadOnlyCallLog: true})
+	s := New(Deps{Env: env, ReadOnly: true})
 	t.Cleanup(s.Close)
 	return s, env, acct.ID
 }
@@ -63,6 +63,17 @@ func TestRedactorReadsTheSecretsAgainOnlyAfterTheVaultChanges(t *testing.T) {
 	other, err := vault.Open(ctx, env)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for i := range 10 {
+		if _, err := other.AppendCall(ctx, vault.CallRecord{CallID: strings.Repeat("c", i+1), Event: vault.CallStarted, Provider: "gmail", Method: "GET"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Redactor(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if loads != 1 {
+		t.Fatalf("ten logged calls made the redactor read the secrets %d times, want none", loads-1)
 	}
 	if err := other.PutCredential(ctx, id, vault.Credential{AccessToken: "ya29.second-token", TokenType: "Bearer"}); err != nil {
 		t.Fatal(err)
@@ -95,7 +106,7 @@ func TestSecretFormsCoverJSONEscapes(t *testing.T) {
 	}
 }
 
-func TestLogListOpensDetailsOnlyForTheCallsItReturns(t *testing.T) {
+func TestLogListNeverOpensABodysDetails(t *testing.T) {
 	t.Parallel()
 	s, env, id := internalVault(t, "ya29.token")
 	ctx := context.Background()
@@ -103,11 +114,17 @@ func TestLogListOpensDetailsOnlyForTheCallsItReturns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacy, _ := json.Marshal(CallDetails{Path: "/old"})
+	if _, err := st.AppendCall(ctx, vault.CallRecord{CallID: "legacy", Event: vault.CallStarted, Provider: "gmail", Method: "GET", Details: legacy}); err != nil {
+		t.Fatal(err)
+	}
 	for i := range 6 {
 		call := strings.Repeat(string(rune('a'+i)), 4)
 		for _, event := range []string{vault.CallStarted, vault.CallFinished} {
-			details, _ := json.Marshal(CallDetails{Path: "/p"})
-			if _, err := st.AppendCall(ctx, vault.CallRecord{CallID: call, Event: event, AccountID: id, Provider: "gmail", Method: "GET", Status: 200, Details: details}); err != nil {
+			d := CallDetails{Path: "/p"}
+			details, _ := json.Marshal(d)
+			if _, err := st.AppendCall(ctx, vault.CallRecord{CallID: call, Event: event, AccountID: id, Provider: "gmail", Method: "GET", Status: 200,
+				Details: details, Summary: summarize(d)}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -119,7 +136,22 @@ func TestLogListOpensDetailsOnlyForTheCallsItReturns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Calls) != 2 || page.Next == 0 || opened != 4 {
-		t.Errorf("a page of 2 of 6 calls opened %d sealed rows (calls %d, next %d); want 4, its own two rows each", opened, len(page.Calls), page.Next)
+	if len(page.Calls) != 2 || page.Next == 0 || opened != 0 {
+		t.Errorf("a page of 2 of 6 calls opened %d rows' details (calls %d, next %d); want none", opened, len(page.Calls), page.Next)
+	}
+	all, err := s.CallLogPage(ctx, LogFilter{})
+	if err != nil || len(all.Calls) != 7 || all.Calls[6].Path != "/old" || opened != 1 {
+		t.Fatalf("a row from before summaries: path %q after %d detail reads (%v); want /old after 1", all.Calls[6].Path, opened, err)
+	}
+	if err := s.PrepareVault(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := s.CallLogPage(ctx, LogFilter{}); again.Calls[6].Path != "/old" || opened != 1 {
+		t.Errorf("after PrepareVault the old row still needed its details read (%d reads)", opened)
+	}
+	for _, c := range page.Calls {
+		if c.Path != "/p" {
+			t.Errorf("call %s path = %q, want it from the row's summary", c.CallID, c.Path)
+		}
 	}
 }

@@ -89,6 +89,8 @@ type CallSummary struct {
 	RequestBytes  int64     `json:"request_bytes"`
 	ResponseBytes int64     `json:"response_bytes"`
 	ClaimedAgent  string    `json:"claimed_agent,omitempty"`
+	// Attempts is how many attempts the call made, when it made more than none.
+	Attempts int `json:"attempts,omitempty"`
 	// StartPurged marks a call whose started row a purge removed; it is described from its closing row.
 	StartPurged bool `json:"start_purged,omitempty"`
 }
@@ -107,16 +109,18 @@ type callLogSession struct {
 }
 
 func (s *Service) openCallLog(ctx context.Context) (*callLogSession, error) {
-	st, err := s.openVault(ctx)
+	st, err := s.openForReading(ctx)
 	if err != nil {
 		return nil, err
 	}
 	// A busy or tampered log is not pruned now; reading it still works, and `log verify` reports a tamper.
-	if !s.d.ReadOnlyCallLog {
+	if !s.d.ReadOnly {
 		if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) && !errors.Is(err, vault.ErrCallLogTampered) {
 			_ = st.Close()
 			return nil, vaultError(err)
 		}
+		// Rows from before summaries are summarised now, so later listings need not open their details.
+		_, _ = st.BackfillCallSummaries(ctx, summarizeDetails)
 	}
 	l := &callLogSession{store: st}
 	if err := l.loadAccounts(ctx); err != nil {
@@ -290,21 +294,47 @@ func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall, hoo
 		if id == 0 {
 			continue
 		}
-		hooks.count(hooks.detailsOpened)
-		raw, err := v.CallDetails(ctx, id)
+		raw, found, err := v.CallSummary(ctx, id)
+		if err == nil && !found {
+			// A row from before summaries, not backfilled yet: derive its summary here, writing nothing.
+			hooks.count(hooks.detailsOpened)
+			var details []byte
+			details, err = v.CallDetails(ctx, id)
+			raw = summarizeDetails(details)
+		}
 		if err != nil {
 			return err
 		}
-		var d CallDetails
-		_ = json.Unmarshal(raw, &d)
-		if d.Path != "" {
-			call.Path = d.Path
+		var sum eventSummary
+		_ = json.Unmarshal(raw, &sum)
+		if sum.Path != "" {
+			call.Path = sum.Path
 		}
-		if d.Reason != "" {
-			call.Reason = d.Reason
+		if sum.Reason != "" {
+			call.Reason = sum.Reason
 		}
+		call.Attempts = max(call.Attempts, sum.Attempts)
 	}
 	return nil
+}
+
+// eventSummary is what a listing shows of one event's sealed details, sealed beside them when it is logged.
+type eventSummary struct {
+	Path     string `json:"path,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
+}
+
+func summarize(d CallDetails) []byte {
+	raw, _ := json.Marshal(eventSummary{Path: d.Path, Reason: d.Reason, Attempts: len(d.Attempts)})
+	return raw
+}
+
+// summarizeDetails is summarize over a row's stored details.
+func summarizeDetails(details []byte) []byte {
+	var d CallDetails
+	_ = json.Unmarshal(details, &d)
+	return summarize(d)
 }
 
 // ValidLogStatus reports whether status is one a log filter takes.
@@ -424,7 +454,7 @@ func (s *Service) ShowCall(ctx context.Context, callID string) (CallDetail, erro
 
 // LastCallLogRow is the id of the newest call_log row, 0 for an empty log; it only grows as calls are logged.
 func (s *Service) LastCallLogRow(ctx context.Context) (int64, error) {
-	st, err := s.openVault(ctx)
+	st, err := s.openForReading(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -444,7 +474,7 @@ type LogVerification struct {
 
 // VerifyCallLog walks the hash chain; it never prunes or writes anything.
 func (s *Service) VerifyCallLog(ctx context.Context) (LogVerification, error) {
-	st, err := s.openVault(ctx)
+	st, err := s.openForReading(ctx)
 	if err != nil {
 		return LogVerification{}, err
 	}

@@ -66,6 +66,19 @@ func (s *Service) openAccountSession(ctx context.Context) (*accountSession, erro
 	return &accountSession{catalog: c, store: st, pullOnce: pull}, nil
 }
 
+// openReadingSession is an account session on a read-only vault, which never syncs.
+func (s *Service) openReadingSession(ctx context.Context) (*accountSession, error) {
+	c, err := s.loadCatalog()
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.openForReading(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &accountSession{catalog: c, store: st}, nil
+}
+
 // getAccount reads provider:alias, pulling from the mailbox once when it is unknown here.
 func (a *accountSession) getAccount(ctx context.Context, provider, alias string) (vault.Account, error) {
 	acct, err := a.store.GetAccount(ctx, provider, alias)
@@ -239,7 +252,11 @@ const statusLegacy = "legacy"
 
 // ListAccounts lists every connected account.
 func (s *Service) ListAccounts(ctx context.Context) ([]AccountListing, error) {
-	a, err := s.openAccountSession(ctx)
+	open := s.openAccountSession
+	if s.d.ReadOnly {
+		open = s.openReadingSession
+	}
+	a, err := open(ctx)
 	if err != nil {
 		return nil, err
 	}

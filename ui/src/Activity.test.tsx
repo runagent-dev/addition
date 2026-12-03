@@ -372,3 +372,15 @@ test("an open call still in flight refreshes on new log events until it closes",
   expect(requests.filter((r) => r.path === "/api/v1/log/open").length).toBe(shown);
   delete details.open;
 });
+
+test("a live refresh drops the cursor of the list it replaces", async () => {
+  await open();
+  expect(button("Load more").disabled).toBe(false);
+  holding.add("/api/v1/log");
+  await act(async () => FakeEventSource.last?.emit("call-log"));
+  await settle();
+  const more = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Load more");
+  expect(more === undefined || more.disabled).toBe(true);
+  await release("/api/v1/log");
+  expect(button("Load more").disabled).toBe(false);
+});

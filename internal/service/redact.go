@@ -13,43 +13,66 @@ import (
 // Redactor returns a function that replaces, in any text, every credential the vault holds, in each form a
 // URL, body or JSON string may carry it, as the call log does. Only a vault that does not exist yet has nothing
 // to redact; any other failure to read the credentials is an error, so callers never pass text through unchecked.
-// The secrets are read again only after a commit to the vault, by any process.
+// The secrets are read again only after a write to a table that holds one, by any process.
 func (s *Service) Redactor(ctx context.Context) (func(string) string, error) {
-	forms, err := s.redactor.forms(ctx, s.d.Env, s.hooks)
+	forms, err := s.secretFormsNow(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return func(text string) string { return scrub(text, forms) }, nil
 }
 
-// redactorCache holds the secret forms with a connection that sees, through PRAGMA data_version, any later commit.
-type redactorCache struct {
-	mu      sync.Mutex
-	store   *vault.Store
-	watcher *vault.ChangeWatcher
-	// file is the database the watcher reads, so a vault replaced on disk is noticed too.
-	file   os.FileInfo
-	cached []string
+// SecretTailTrimmer returns a function that drops from the end of a text a fragment that begins a secret, as a
+// text cut short may end with one.
+func (s *Service) SecretTailTrimmer(ctx context.Context) (func(string) string, error) {
+	forms, err := s.secretFormsNow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func(text string) string { return string(dropSecretTail([]byte(text), forms)) }, nil
 }
 
-func (c *redactorCache) forms(ctx context.Context, env vault.Env, hooks testHooks) ([]string, error) {
+func (s *Service) secretFormsNow(ctx context.Context) ([]string, error) {
+	open := vault.Open
+	if s.d.ReadOnly {
+		open = vault.OpenReadOnly
+	}
+	return s.redactor.forms(ctx, s.d.Env, open, s.hooks)
+}
+
+// redactorCache holds the secret forms, with the store they came from and the secrets version they match.
+type redactorCache struct {
+	mu    sync.Mutex
+	store *vault.Store
+	// file is the database the store reads, so a vault replaced on disk is noticed too.
+	file    os.FileInfo
+	version int64
+	cached  []string
+}
+
+func (c *redactorCache) forms(ctx context.Context, env vault.Env, open func(context.Context, vault.Env) (*vault.Store, error), hooks testHooks) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.watcher != nil {
-		changed, err := c.watcher.Changed(ctx)
-		switch {
-		case err != nil || !c.sameFile(env):
-			c.close()
-		case !changed:
-			return c.cached, nil
-		}
+	if c.store != nil && !c.sameFile(env) {
+		c.close()
 	}
-	if c.watcher == nil {
-		if err := c.open(ctx, env); errors.Is(err, vault.ErrNotInitialized) {
+	if c.store == nil {
+		st, err := open(ctx, env)
+		if errors.Is(err, vault.ErrNotInitialized) {
 			return nil, nil
-		} else if err != nil {
+		}
+		if err != nil {
 			return nil, vaultError(err)
 		}
+		c.store, c.file, c.version = st, databaseInfo(env), -1
+	}
+	version, err := c.store.SecretsVersion(ctx)
+	if err != nil {
+		c.close()
+		return nil, vaultError(err)
+	}
+	if version == c.version {
+		return c.cached, nil
 	}
 	hooks.count(hooks.secretsLoaded)
 	held, err := c.store.AllSecrets(ctx)
@@ -57,23 +80,9 @@ func (c *redactorCache) forms(ctx context.Context, env vault.Env, hooks testHook
 		c.close()
 		return nil, vaultError(err)
 	}
-	c.cached = secretForms(held)
+	// Reading the version first means a write in between is seen as a change next time.
+	c.cached, c.version = secretForms(held), version
 	return c.cached, nil
-}
-
-// open starts watching before the secrets are read, so a commit in between is seen as a change.
-func (c *redactorCache) open(ctx context.Context, env vault.Env) error {
-	st, err := vault.Open(ctx, env)
-	if err != nil {
-		return err
-	}
-	watcher, err := st.WatchChanges(ctx)
-	if err != nil {
-		_ = st.Close()
-		return err
-	}
-	c.store, c.watcher, c.file = st, watcher, databaseInfo(env)
-	return nil
 }
 
 func (c *redactorCache) sameFile(env vault.Env) bool {
@@ -94,13 +103,10 @@ func databaseInfo(env vault.Env) os.FileInfo {
 }
 
 func (c *redactorCache) close() {
-	if c.watcher != nil {
-		_ = c.watcher.Close()
-	}
 	if c.store != nil {
 		_ = c.store.Close()
 	}
-	c.store, c.watcher, c.file, c.cached = nil, nil, nil, nil
+	c.store, c.file, c.cached = nil, nil, nil
 }
 
 func (c *redactorCache) reset() {

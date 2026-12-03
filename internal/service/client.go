@@ -117,7 +117,7 @@ type ClientListing struct {
 
 // ListClients lists the stored OAuth clients.
 func (s *Service) ListClients(ctx context.Context) ([]ClientListing, error) {
-	st, err := s.openVault(ctx)
+	st, err := s.openForReading(ctx)
 	if err != nil {
 		return nil, err
 	}

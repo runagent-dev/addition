@@ -21,6 +21,7 @@ var (
 	ErrInsecureHome        = errors.New("the data dir is not private to this user")
 	ErrKeyFileUnsupported  = errors.New("key files are not supported on Windows yet; use the Windows Credential Manager (the default keychain source) or set ADDITION_MASTER_KEY")
 	ErrSchemaTooNew        = errors.New("the vault was written by a newer version of Addition")
+	ErrNeedsUpgrade        = errors.New("the vault needs an upgrade first; any addition command, such as addition doctor, applies it")
 	ErrCorrupt             = errors.New("the vault database is corrupt")
 	ErrNotFound            = errors.New("not found")
 	ErrAliasTaken          = errors.New("alias already in use for this provider")
@@ -204,6 +205,57 @@ func Open(ctx context.Context, env Env) (*Store, error) {
 	}
 	if err == nil && !found {
 		err = notInitializedAt(home.path)
+	}
+	var key crypto.Key
+	if err == nil {
+		key, err = unlock(env, home, rec)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{ops: ops{q: db, key: key, vaultID: rec.vaultID, now: env.Now}, db: db, home: home.path}, nil
+}
+
+// OpenReadOnly opens an initialised vault for reading only: it never migrates, removes a file or writes a row,
+// and refuses a vault whose schema is not this binary's (ErrNeedsUpgrade), which an ordinary Open upgrades.
+func OpenReadOnly(ctx context.Context, env Env) (*Store, error) {
+	env = env.withDefaults()
+	home, err := openHome(env, false)
+	if err != nil {
+		return nil, err
+	}
+	defer home.Close()
+	if err := checkDBFiles(home); errors.Is(err, fs.ErrNotExist) {
+		return nil, notInitializedAt(home.path)
+	} else if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", readOnlyDSN(home.path))
+	if err != nil {
+		return nil, err
+	}
+	var tables int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'`).Scan(&tables)
+	version := 0
+	if err == nil && tables > 0 {
+		version, err = schemaVersion(ctx, db)
+	}
+	var rec initRecords
+	var found bool
+	switch {
+	case err != nil:
+	case version == 0:
+		err = notInitializedAt(home.path)
+	case version > SchemaVersion:
+		err = fmt.Errorf("%w: database is at version %d, this version supports up to %d; upgrade Addition", ErrSchemaTooNew, version, SchemaVersion)
+	case version < SchemaVersion:
+		err = ErrNeedsUpgrade
+	default:
+		rec, found, err = loadInitRecordsSnapshot(ctx, db)
+		if err == nil && !found {
+			err = notInitializedAt(home.path)
+		}
 	}
 	var key crypto.Key
 	if err == nil {

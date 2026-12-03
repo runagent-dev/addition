@@ -3,6 +3,7 @@
 package uiserver
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -62,7 +63,7 @@ func (c Config) withDefaults() Config {
 		c.Service.Env.Now = time.Now
 	}
 	c.Service.LocalFiles = false
-	c.Service.ReadOnlyCallLog = true
+	c.Service.ReadOnly = true
 	c.Service.Sync = false
 	c.Service.Prompter = nil
 	c.Service.Terminal = nil
@@ -89,6 +90,8 @@ type Server struct {
 	// streams counts the open event streams, each holding a vault watcher, so stopping can wait for them.
 	streams     atomic.Int64
 	streamsDone sync.WaitGroup
+	// lastCallLogRow reads the newest call-log row's id; tests make it fail.
+	lastCallLogRow func(context.Context) (int64, error)
 }
 
 // NewServer builds the handler for one launch; secret signs its login codes.
@@ -107,6 +110,9 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 		instanceID: instanceID(secret),
 	}
 	s.authorizations = newAuthorizations(s.now)
+	s.lastCallLogRow = s.svc.LastCallLogRow
+	// Reads never upgrade the vault, so the server does it once now; one that fails shows on the pages.
+	_ = s.svc.PrepareVault(context.Background())
 	s.cookieName = cookiePrefix + s.instanceID[:12]
 	s.home, _ = vault.ResolveHome(cfg.Service.Env)
 	for _, h := range cfg.AllowHosts {

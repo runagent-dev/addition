@@ -26,6 +26,16 @@ var busyTimeout = 10 * time.Second
 
 // dsn is a file: URI for the existing database; mode=rw stops SQLite creating it with its own permissions.
 // Every transaction is BEGIN IMMEDIATE, so a writer takes the lock before it reads.
+// readOnlyDSN opens the database so that no statement can change it and reads never take the writer lock.
+func readOnlyDSN(home string) string {
+	u, _ := url.Parse(dsn(home))
+	q := u.Query()
+	q.Set("_txlock", "deferred")
+	q.Set("_pragma", "query_only(1)")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func dsn(home string) string {
 	path := filepath.ToSlash(filepath.Join(home, dbFile))
 	if !strings.HasPrefix(path, "/") {
@@ -213,6 +223,8 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 			if err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", refreshHomeColumn); err == nil {
 				err = migrateForSync(ctx, tx, unlockKey, now)
 			}
+		case summaryMigration:
+			err = addColumnIfMissing(ctx, tx, "call_log", "summary", "TEXT NOT NULL DEFAULT '' CHECK (typeof(summary) = 'text')")
 		case mailboxMigration:
 			err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", refreshHomeColumn)
 			if err == nil {
@@ -230,6 +242,9 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 }
 
 const mailboxMigration = 7
+
+// summaryMigration adds each call-log row's sealed summary and the secrets version.
+const summaryMigration = 8
 
 const refreshHomeColumn = "TEXT NOT NULL DEFAULT ''"
 
