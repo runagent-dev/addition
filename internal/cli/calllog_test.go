@@ -258,7 +258,7 @@ func TestACallIsNotSentWhenItsStartCannotBeLogged(t *testing.T) {
 	}
 	for name, fail := range failures {
 		t.Run(name, func(t *testing.T) {
-			c := newParallelCallHarness(t)
+			c := newCallHarness(t)
 			undo := fail(c)
 			r := c.call("GET", "/gmail/v1/users/me/profile")
 			undo()

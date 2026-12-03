@@ -516,12 +516,12 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 	}
 	// A provider that echoed the grant into the identity or scopes must not leave a token in a stored field,
 	// where no later scrub could recognise it once the token is refreshed away.
-	forms := secretForms([]string{g.tokens.AccessToken, g.tokens.RefreshToken, t.client.Secret})
-	if scrub(g.identity.Subject, forms) != g.identity.Subject {
+	secrets := newSecretMatcher([]string{g.tokens.AccessToken, g.tokens.RefreshToken, t.client.Secret})
+	if secrets.redact(g.identity.Subject) != g.identity.Subject {
 		return ConnectResult{}, identityEcho()
 	}
-	result := ConnectResult{Provider: t.provider.ID, Alias: t.alias, Identity: scrub(g.identity.Display, forms),
-		Scopes: scrubEach(granted, forms), Method: catalog.MethodOAuth2}
+	result := ConnectResult{Provider: t.provider.ID, Alias: t.alias, Identity: secrets.redact(g.identity.Display),
+		Scopes: scrubEach(granted, secrets), Method: catalog.MethodOAuth2}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		if err := sameClient(ctx, tx, t); err != nil {
 			return err

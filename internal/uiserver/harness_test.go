@@ -128,6 +128,7 @@ func (f *fixture) serve(cfg uiserver.Config, tls bool) *httptest.Server {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	f.t.Cleanup(handler.Close)
 	srv := httptest.NewUnstartedServer(handler)
 	if tls {
 		srv.StartTLS()

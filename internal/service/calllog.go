@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -28,6 +27,9 @@ import (
 const MaxLoggedBody = 1 << 20
 
 const maxAgentName = 64
+
+// redactLookahead is how far past the cap a body is still read, so a secret straddling the cap is seen whole.
+const redactLookahead = 64 << 10
 
 // redacted replaces a token wherever the call log would otherwise hold one.
 const redacted = "[redacted]"
@@ -95,12 +97,12 @@ func (s *Service) newCallLog(ctx context.Context, a *accountSession, provider *c
 		caller = s.d.Caller()
 	}
 	l := &callLog{s: s, store: a.store, notices: notices, caller: caller, req: req, provider: provider, row: vault.CallRecord{
-		CallID: newCallID(), AccountID: acct.ID, Method: req.method, ClaimedAgent: claimedAgent(caller.ClaimedAgent),
+		CallID: newCallID(), AccountID: acct.ID, Method: req.method,
 	}}
 	if provider != nil {
 		l.row.Provider = provider.ID
 	}
-	l.secrets(ctx)
+	l.gather(ctx)
 	return l
 }
 
@@ -110,16 +112,17 @@ func newCallID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// claimedAgent keeps an ADDITION_AGENT value printable and short; it is only ever shown as claimed.
-func claimedAgent(name string) string {
+// claimedAgent keeps an ADDITION_AGENT value printable, scrubbed and then short; it is only ever shown as claimed.
+func claimedAgent(name string, secrets *secretMatcher) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) {
 			return r
 		}
 		return -1
 	}, strings.TrimSpace(name))
+	name = secrets.redact(name)
 	if utf8.RuneCountInString(name) > maxAgentName {
-		name = string([]rune(name)[:maxAgentName])
+		name = secrets.trim(string([]rune(name)[:maxAgentName]), true)
 	}
 	return name
 }
@@ -147,9 +150,14 @@ func isGrantEndpoint(p *catalog.Provider, target *url.URL) bool {
 	return false
 }
 
-// secrets adds every credential the vault holds now, for any account, to every one seen before in this call,
-// and returns all of them in each form a URL, header or body may carry them.
-func (l *callLog) secrets(ctx context.Context, sent ...string) []string {
+// secrets gathers the credentials and returns a matcher of every one seen during the call.
+func (l *callLog) secrets(ctx context.Context, sent ...string) *secretMatcher {
+	l.gather(ctx, sent...)
+	return newSecretMatcher(l.seen)
+}
+
+// gather adds every credential the vault holds now, for any account, to every one seen before in this call.
+func (l *callLog) gather(ctx context.Context, sent ...string) {
 	l.seen = append(l.seen, sent...)
 	if l.obtained != nil {
 		l.seen = append(l.seen, l.obtained()...)
@@ -157,44 +165,21 @@ func (l *callLog) secrets(ctx context.Context, sent ...string) []string {
 	held, err := l.store.AllSecrets(ctx)
 	l.unsure = l.unsure || err != nil
 	l.seen = append(l.seen, held...)
-	return secretForms(l.seen)
-}
-
-var percentEscape = regexp.MustCompile(`%[0-9A-F]{2}`)
-
-// secretForms is each secret raw, query-escaped and path-escaped, with upper- and lower-case percent-encoding.
-func secretForms(secrets []string) []string {
-	var forms []string
-	for _, secret := range secrets {
-		if secret == "" {
-			continue
-		}
-		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
-			lower := percentEscape.ReplaceAllStringFunc(form, strings.ToLower)
-			for _, f := range []string{form, lower} {
-				if !slices.Contains(forms, f) {
-					forms = append(forms, f)
-				}
-			}
-		}
-	}
-	slices.SortFunc(forms, func(a, b string) int { return len(b) - len(a) })
-	return forms
 }
 
 // request is what the caller asked to send, before addition attaches a token.
-func (l *callLog) request(target *url.URL, rawPath string, secrets []string) CallDetails {
+func (l *callLog) request(target *url.URL, rawPath string, secrets *secretMatcher) CallDetails {
 	d := CallDetails{Cwd: l.caller.Cwd, ParentProcess: l.caller.ParentProcess, ParentPID: l.caller.ParentPID}
 	if !l.grant {
 		d.RequestHeaders = scrubHeader(l.req.header, secrets)
 	}
 	if target != nil {
-		d.Path = scrub(target.EscapedPath(), secrets)
+		d.Path = secrets.redact(target.EscapedPath())
 		if !l.grant {
-			d.Query = scrub(target.RawQuery, secrets)
+			d.Query = secrets.redact(target.RawQuery)
 		}
 	} else {
-		d.Path = scrub(withoutUserinfo(withoutQuery(rawPath)), secrets)
+		d.Path = secrets.redact(withoutUserinfo(withoutQuery(rawPath)))
 	}
 	if !l.grant {
 		d.RequestBody = recordBytes(l.req.body, requestContentType(l.req), secrets, !l.unsure)
@@ -242,7 +227,7 @@ func (l *callLog) refuse(ctx context.Context, c *catalog.Catalog, target *url.UR
 	} else if parsed, err := url.Parse(withoutUserinfo(rawPath)); err == nil {
 		l.row.Host = parsed.Host
 	}
-	l.settle(ctx, vault.CallRefused, func(secrets []string) CallDetails {
+	l.settle(ctx, vault.CallRefused, func(secrets *secretMatcher) CallDetails {
 		d := l.request(target, rawPath, secrets)
 		d.Query, d.RequestBody = "", nil
 		l.row.RequestTruncated = false
@@ -285,27 +270,27 @@ func logUnavailable(err error) *Error {
 // sealed is the row for event with d as its details, every value scrubbed of secrets. When the vault's
 // credentials could not be read, nothing can be scrubbed for sure: the row keeps its plain columns only,
 // without the claimed agent or a refused call's host, and is marked as withheld.
-func (l *callLog) sealed(event string, d CallDetails, secrets []string) (vault.CallRecord, error) {
+func (l *callLog) sealed(event string, d CallDetails, secrets *secretMatcher) (vault.CallRecord, error) {
 	row := l.row
 	row.Event = event
 	if l.unsure {
-		row.DetailsWithheld, row.ClaimedAgent = true, ""
+		row.DetailsWithheld = true
 		if event == vault.CallRefused {
 			row.Host = ""
 		}
 		return row, nil
 	}
-	row.Host, row.ClaimedAgent = scrub(row.Host, secrets), scrub(row.ClaimedAgent, secrets)
-	d.Path, d.Cwd, d.ParentProcess, d.Error = scrub(d.Path, secrets), scrub(d.Cwd, secrets), scrub(d.ParentProcess, secrets), scrub(d.Error, secrets)
+	row.Host, row.ClaimedAgent = secrets.redact(row.Host), claimedAgent(l.caller.ClaimedAgent, secrets)
+	d.Path, d.Cwd, d.ParentProcess, d.Error = secrets.redact(d.Path), secrets.redact(d.Cwd), secrets.redact(d.ParentProcess), secrets.redact(d.Error)
 	details, err := json.Marshal(d)
-	row.Details = details
+	row.Details, row.Summary = details, summarize(d)
 	return row, err
 }
 
 // fail records a call that got no usable response; status is the last one the API answered with, 0 if none.
 func (l *callLog) fail(ctx context.Context, failure *Error, status int, attempts []int) {
 	l.row.Status = status
-	l.settle(ctx, vault.CallFailed, func([]string) CallDetails {
+	l.settle(ctx, vault.CallFailed, func(*secretMatcher) CallDetails {
 		return CallDetails{Reason: failure.Code, Error: failure.Message, Attempts: attempts}
 	})
 }
@@ -316,7 +301,7 @@ func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCa
 	l.seen = append(l.seen, resp.Tokens...)
 	l.row.Status = resp.Status
 	l.row.ResponseBytes = body.read
-	l.settle(ctx, vault.CallFinished, func(secrets []string) CallDetails {
+	l.settle(ctx, vault.CallFinished, func(secrets *secretMatcher) CallDetails {
 		d := CallDetails{Attempts: resp.Attempts}
 		if !l.grant {
 			d.ResponseHeaders = scrubHeader(resp.Header, secrets)
@@ -334,7 +319,7 @@ func (l *callLog) finish(ctx context.Context, resp *proxy.Response, body *bodyCa
 // renewed: its status, every attempt and why the call stopped, with no headers or body.
 func (l *callLog) finishUnread(ctx context.Context, status int, attempts []int, failure *Error) {
 	l.row.Status = status
-	l.settle(ctx, vault.CallFinished, func([]string) CallDetails {
+	l.settle(ctx, vault.CallFinished, func(*secretMatcher) CallDetails {
 		return CallDetails{Attempts: attempts, Reason: failure.Code, Error: failure.Message}
 	})
 }
@@ -342,7 +327,7 @@ func (l *callLog) finishUnread(ctx context.Context, status int, attempts []int, 
 // settle writes a closing event whatever ctx says, within AuditTimeout, then prunes past the retention.
 // The credential scan runs under that same detached deadline, so a cancelled call keeps its details;
 // build makes them from the secrets. The call has happened by now, so a failed write is a notice, not an error.
-func (l *callLog) settle(ctx context.Context, event string, build func(secrets []string) CallDetails) {
+func (l *callLog) settle(ctx context.Context, event string, build func(secrets *secretMatcher) CallDetails) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.s.d.AuditTimeout)
 	defer cancel()
 	secrets := l.secrets(ctx)
@@ -371,30 +356,15 @@ func (l *callLog) settle(ctx context.Context, event string, build func(secrets [
 	}
 }
 
-func scrub(s string, secrets []string) string {
-	for _, secret := range secrets {
-		s = strings.ReplaceAll(s, secret, redacted)
-	}
-	return s
-}
-
-func scrubEach(values, secrets []string) []string {
+func scrubEach(values []string, secrets *secretMatcher) []string {
 	if values == nil {
 		return nil
 	}
 	out := make([]string, len(values))
 	for i, v := range values {
-		out[i] = scrub(v, secrets)
+		out[i] = secrets.redact(v)
 	}
 	return out
-}
-
-// scrubName removes a secret from a header name, whatever case the name was given in.
-func scrubName(name string, secrets []string) string {
-	for _, secret := range secrets {
-		name = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(secret)).ReplaceAllLiteralString(name, redacted)
-	}
-	return name
 }
 
 // credentialHeaders carry credentials by definition; the log keeps their names only.
@@ -405,7 +375,7 @@ var credentialHeaders = map[string]bool{
 // omittedHeaders carry the token itself, so the log keeps not even their names.
 var omittedHeaders = map[string]bool{"Authorization": true, "Proxy-Authorization": true}
 
-func scrubHeader(h http.Header, secrets []string) http.Header {
+func scrubHeader(h http.Header, secrets *secretMatcher) http.Header {
 	if len(h) == 0 {
 		return nil
 	}
@@ -414,19 +384,19 @@ func scrubHeader(h http.Header, secrets []string) http.Header {
 		if omittedHeaders[http.CanonicalHeaderKey(name)] {
 			continue
 		}
-		key := scrubName(name, secrets)
+		key := secrets.redactName(name)
 		for _, v := range values {
 			if credentialHeaders[http.CanonicalHeaderKey(name)] {
 				v = redacted
 			}
-			out[key] = append(out[key], scrub(v, secrets))
+			out[key] = append(out[key], secrets.redact(v))
 		}
 	}
 	return out
 }
 
 // recordBytes logs a body held whole in memory.
-func recordBytes(data []byte, contentType string, secrets []string, textAllowed bool) *RecordedBody {
+func recordBytes(data []byte, contentType string, secrets *secretMatcher, textAllowed bool) *RecordedBody {
 	if len(data) == 0 {
 		return nil
 	}
@@ -441,12 +411,16 @@ func isLoggableText(contentType string, data []byte) bool {
 
 // textOrDigest keeps data as scrubbed text up to MaxLoggedBody beside the body's size and digest, or only
 // those when it is not text or text is not allowed. complete is false when data is less than the whole body.
-func textOrDigest(data []byte, size int64, complete bool, digest string, secrets []string, textAllowed bool) *RecordedBody {
-	for _, secret := range secrets {
-		data = bytes.ReplaceAll(data, []byte(secret), []byte(redacted))
+func textOrDigest(data []byte, size int64, complete bool, digest string, secrets *secretMatcher, textAllowed bool) *RecordedBody {
+	if len(data) > MaxLoggedBody+redactLookahead {
+		data, complete = data[:MaxLoggedBody+redactLookahead], false
 	}
+	data = []byte(secrets.redact(string(data)))
 	truncated := !complete || len(data) > MaxLoggedBody
 	data = trimPartialRune(data[:min(len(data), MaxLoggedBody)], truncated)
+	if trimmed := secrets.trim(string(data), truncated); len(trimmed) < len(data) {
+		data, truncated = []byte(trimmed), true
+	}
 	if !utf8.Valid(data) {
 		return &RecordedBody{Bytes: size, SHA256: digest, Binary: true, Truncated: truncated}
 	}
@@ -499,7 +473,7 @@ func (c *bodyCapture) Read(p []byte) (int, error) {
 
 func (c *bodyCapture) Close() error { return c.src.Close() }
 
-func (c *bodyCapture) recorded(contentType string, secrets []string, textAllowed bool) *RecordedBody {
+func (c *bodyCapture) recorded(contentType string, secrets *secretMatcher, textAllowed bool) *RecordedBody {
 	if c.read == 0 && c.eof {
 		return nil
 	}

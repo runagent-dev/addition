@@ -376,3 +376,141 @@ button:disabled {
     flex: 1 1 auto;
   }
 }
+
+.activity-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.activity-head h2 {
+  margin: 0;
+  flex: 1 1 auto;
+}
+
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  align-items: end;
+  margin-bottom: 12px;
+}
+
+.filters label {
+  display: grid;
+  gap: 4px;
+  font-size: 0.85rem;
+}
+
+.calls {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.call {
+  width: 100%;
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  justify-items: start;
+}
+
+.call-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  max-width: 100%;
+}
+
+.call-path,
+.call-reason {
+  overflow-wrap: anywhere;
+}
+
+.call-reason {
+  color: var(--fail);
+  font-size: 0.9rem;
+}
+
+.verify {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.verify .banner {
+  margin: 0;
+}
+
+.event {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+
+.event h3 {
+  font-size: 1rem;
+  margin: 0 0 8px;
+  text-transform: capitalize;
+}
+
+.event h3 time {
+  font-weight: normal;
+  color: var(--muted);
+  text-transform: none;
+  margin-left: 6px;
+}
+
+.event h4 {
+  font-size: 0.9rem;
+  margin: 12px 0 4px;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.event pre {
+  margin: 0;
+  padding: 8px;
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+  .facts {
+    grid-template-columns: 1fr;
+  }
+
+  .facts dd {
+    margin-bottom: 4px;
+  }
+}

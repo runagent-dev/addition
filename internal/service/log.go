@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,6 +38,9 @@ type LogFilter struct {
 	Since   time.Time
 	Until   time.Time
 	Limit   int
+	// Before, when set, lists only calls older than this cursor, which a LogPage's Next gives; Seen is that
+	// page's Newest.
+	Before, Seen int64
 }
 
 // LoggedEvent is one call_log row's plain columns.
@@ -87,6 +91,8 @@ type CallSummary struct {
 	RequestBytes  int64     `json:"request_bytes"`
 	ResponseBytes int64     `json:"response_bytes"`
 	ClaimedAgent  string    `json:"claimed_agent,omitempty"`
+	// Attempts is how many attempts the call made, when it made more than none.
+	Attempts int `json:"attempts,omitempty"`
 	// StartPurged marks a call whose started row a purge removed; it is described from its closing row.
 	StartPurged bool `json:"start_purged,omitempty"`
 }
@@ -102,24 +108,43 @@ type CallDetail struct {
 type callLogSession struct {
 	store    *vault.Store
 	accounts map[int64]string
+	// expired is the last row past the retention that is still stored, because this session may not prune it.
+	expired int64
 }
 
 func (s *Service) openCallLog(ctx context.Context) (*callLogSession, error) {
-	st, err := s.openVault(ctx)
+	st, err := s.openForReading(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// A busy or tampered log is not pruned now; reading it still works, and `log verify` reports a tamper.
-	if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) && !errors.Is(err, vault.ErrCallLogTampered) {
-		_ = st.Close()
-		return nil, vaultError(err)
-	}
 	l := &callLogSession{store: st}
+	if s.d.ReadOnly {
+		if l.expired, err = st.ExpiredCallsThrough(ctx); err != nil {
+			_ = st.Close()
+			return nil, vaultError(err)
+		}
+	} else {
+		if err := pruneExpiredCalls(ctx, st); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		// Rows from before summaries are summarised now, so later listings need not open their details.
+		_, _ = st.BackfillCallSummaries(ctx, summarizeDetails)
+	}
 	if err := l.loadAccounts(ctx); err != nil {
 		_ = st.Close()
 		return nil, err
 	}
 	return l, nil
+}
+
+// pruneExpiredCalls applies the retention. A busy or tampered log is not pruned now; reading it still works,
+// and `log verify` reports a tamper.
+func pruneExpiredCalls(ctx context.Context, st *vault.Store) error {
+	if _, err := st.PruneCalls(ctx); err != nil && !errors.Is(err, vault.ErrBusy) && !errors.Is(err, vault.ErrCallLogTampered) {
+		return vaultError(err)
+	}
+	return nil
 }
 
 // loadAccounts names the accounts as they are now, so one connected or re-created since is found.
@@ -158,14 +183,27 @@ func (l *callLogSession) event(r vault.CallRecord) LoggedEvent {
 
 // query turns the filter's app, account and agent into a vault query.
 func (l *callLogSession) query(f LogFilter) vault.CallQuery {
-	return vault.CallQuery{Provider: f.App, Account: f.Account, Agent: f.Agent, Since: f.Since, Until: f.Until}
+	return vault.CallQuery{Provider: f.App, Account: f.Account, Agent: f.Agent, Since: f.Since, Until: f.Until, BeforeID: f.Before, AfterID: l.expired}
 }
 
 // CallLog lists calls newest first.
 func (s *Service) CallLog(ctx context.Context, f LogFilter) ([]CallSummary, error) {
+	page, err := s.CallLogPage(ctx, f)
+	return page.Calls, err
+}
+
+// LogPage is one page of calls, newest first; Next is the cursor of the page after it, 0 when there is none,
+// and Newest the last row the log held when the page was read.
+type LogPage struct {
+	Calls        []CallSummary
+	Next, Newest int64
+}
+
+// CallLogPage lists up to the filter's limit of calls older than its cursor, and the cursor after them.
+func (s *Service) CallLogPage(ctx context.Context, f LogFilter) (LogPage, error) {
 	matches, err := statusMatcher(f.Status)
 	if err != nil {
-		return nil, err
+		return LogPage{}, err
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -173,30 +211,47 @@ func (s *Service) CallLog(ctx context.Context, f LogFilter) ([]CallSummary, erro
 	}
 	l, err := s.openCallLog(ctx)
 	if err != nil {
-		return nil, err
+		return LogPage{}, err
 	}
 	defer l.store.Close()
 	q := l.query(f)
 	q.Events = []string{vault.CallStarted, vault.CallRefused, vault.CallFinished, vault.CallFailed}
-	var out []CallSummary
+	var page LogPage
 	err = l.store.ReadCallLog(ctx, func(v vault.CallLogView) error {
-		calls, err := l.listCalls(ctx, v, q, matches, limit)
+		var late []listedCall
+		var err error
+		if f.Before > 0 && f.Seen > 0 {
+			if late, err = l.closedAfterTheirStartWasPurged(ctx, v, f, matches); err != nil {
+				return err
+			}
+		}
+		// Late calls take places on this page; at least one older call keeps the cursor moving.
+		room := max(limit-len(late), 1)
+		calls, err := l.listCalls(ctx, v, q, matches, room+1)
 		if err != nil {
 			return err
 		}
-		out = make([]CallSummary, len(calls))
+		if len(calls) > room {
+			calls = calls[:room]
+			page.Next = calls[room-1].rowID
+		}
+		if page.Newest, err = v.LastCallID(ctx); err != nil {
+			return err
+		}
+		calls = append(late, calls...)
+		page.Calls = make([]CallSummary, len(calls))
 		for i, call := range calls {
-			if err := openDetails(ctx, v, &call); err != nil {
+			if err := openDetails(ctx, v, &call, s.hooks); err != nil {
 				return err
 			}
-			out[i] = call.CallSummary
+			page.Calls[i] = call.CallSummary
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, vaultError(err)
+		return LogPage{}, vaultError(err)
 	}
-	return out, nil
+	return page, nil
 }
 
 // listCalls picks up to limit calls, newest first, from plain columns only. A closing row whose call still
@@ -230,12 +285,21 @@ func (l *callLogSession) listCalls(ctx context.Context, v vault.CallLogView, q v
 	return calls, errors.Join(err, lookupErr)
 }
 
+// closedAfterTheirStartWasPurged lists the calls that closed since the previous page and have no start left:
+// a purge between the pages moved each from below the cursor to its closing row above it.
+func (l *callLogSession) closedAfterTheirStartWasPurged(ctx context.Context, v vault.CallLogView, f LogFilter, matches func(CallSummary) bool) ([]listedCall, error) {
+	q := l.query(f)
+	q.BeforeID, q.AfterID = 0, max(f.Seen, l.expired)
+	q.Events = []string{vault.CallFinished, vault.CallFailed}
+	return l.listCalls(ctx, v, q, matches, math.MaxInt)
+}
+
 // orphan describes a call whose started row a purge removed, from its closing row alone.
 func (l *callLogSession) orphan(closing vault.CallRecord) listedCall {
 	call := l.summary(vault.CallRecord{CallID: closing.CallID, CreatedAt: closing.CreatedAt, Provider: closing.Provider,
 		AccountID: closing.AccountID, OperationID: closing.OperationID, Method: closing.Method, Host: closing.Host,
 		ClaimedAgent: closing.ClaimedAgent, Event: vault.CallStarted}, closing)
-	call.firstID, call.StartPurged = 0, true
+	call.firstID, call.rowID, call.StartPurged = 0, closing.ID, true
 	return call
 }
 
@@ -243,11 +307,13 @@ func (l *callLogSession) orphan(closing vault.CallRecord) listedCall {
 type listedCall struct {
 	CallSummary
 	firstID, closingID int64
+	// rowID is the row the call was listed from, the cursor for the calls after it.
+	rowID int64
 }
 
 // summary describes a call from its plain columns: the call's first row (started or refused) and its closing row.
 func (l *callLogSession) summary(first, closing vault.CallRecord) listedCall {
-	call := listedCall{firstID: first.ID, closingID: closing.ID, CallSummary: CallSummary{
+	call := listedCall{firstID: first.ID, closingID: closing.ID, rowID: first.ID, CallSummary: CallSummary{
 		CallID: first.CallID, StartedAt: first.CreatedAt, App: first.Provider, Account: l.accounts[first.AccountID],
 		AccountID: first.AccountID, Operation: first.OperationID, Method: first.Method, Host: first.Host,
 		RequestBytes: first.RequestBytes, ClaimedAgent: first.ClaimedAgent, Outcome: OutcomeIncomplete,
@@ -263,25 +329,58 @@ func (l *callLogSession) summary(first, closing vault.CallRecord) listedCall {
 }
 
 // openDetails adds what only the sealed details hold: the path, and why a call was refused or failed.
-func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall) error {
+func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall, hooks testHooks) error {
 	for _, id := range []int64{call.firstID, call.closingID} {
 		if id == 0 {
 			continue
 		}
-		raw, err := v.CallDetails(ctx, id)
+		raw, found, err := v.CallSummary(ctx, id)
+		if err == nil && !found {
+			// A row from before summaries, not backfilled yet: derive its summary here, writing nothing.
+			hooks.count(hooks.detailsOpened)
+			var details []byte
+			details, err = v.CallDetails(ctx, id)
+			raw = summarizeDetails(details)
+		}
 		if err != nil {
 			return err
 		}
-		var d CallDetails
-		_ = json.Unmarshal(raw, &d)
-		if d.Path != "" {
-			call.Path = d.Path
+		var sum eventSummary
+		_ = json.Unmarshal(raw, &sum)
+		if sum.Path != "" {
+			call.Path = sum.Path
 		}
-		if d.Reason != "" {
-			call.Reason = d.Reason
+		if sum.Reason != "" {
+			call.Reason = sum.Reason
 		}
+		call.Attempts = max(call.Attempts, sum.Attempts)
 	}
 	return nil
+}
+
+// eventSummary is what a listing shows of one event's sealed details, sealed beside them when it is logged.
+type eventSummary struct {
+	Path     string `json:"path,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
+}
+
+func summarize(d CallDetails) []byte {
+	raw, _ := json.Marshal(eventSummary{Path: d.Path, Reason: d.Reason, Attempts: len(d.Attempts)})
+	return raw
+}
+
+// summarizeDetails is summarize over a row's stored details.
+func summarizeDetails(details []byte) []byte {
+	var d CallDetails
+	_ = json.Unmarshal(details, &d)
+	return summarize(d)
+}
+
+// ValidLogStatus reports whether status is one a log filter takes.
+func ValidLogStatus(status string) bool {
+	_, err := statusMatcher(status)
+	return err == nil
 }
 
 // statusMatcher reads --status: an HTTP status, a class such as 4xx, or an outcome.
@@ -305,7 +404,7 @@ func statusMatcher(status string) (func(CallSummary) bool, error) {
 // FollowCallLog passes each new event to emit, in order, until ctx ends; ending that way, at any point, is
 // not an error. Only app, account and agent filter it.
 func (s *Service) FollowCallLog(ctx context.Context, f LogFilter, emit func(LoggedEvent) error) error {
-	if f.Status != "" || !f.Since.IsZero() || !f.Until.IsZero() || f.Limit != 0 {
+	if f.Status != "" || !f.Since.IsZero() || !f.Until.IsZero() || f.Limit != 0 || f.Before != 0 || f.Seen != 0 {
 		return usageError("--follow takes only --app, --account and --agent")
 	}
 	if err := s.follow(ctx, f, emit); err != nil && ctx.Err() == nil {
@@ -376,7 +475,7 @@ func (s *Service) ShowCall(ctx context.Context, callID string) (CallDetail, erro
 	defer l.store.Close()
 	detail := CallDetail{CallID: callID, Outcome: OutcomeIncomplete, Events: []LoggedEventDetail{}}
 	if callID != "" {
-		err = l.store.CallEvents(ctx, vault.CallQuery{CallID: callID, Ascending: true, WithDetails: true}, func(r vault.CallRecord) bool {
+		err = l.store.CallEvents(ctx, vault.CallQuery{CallID: callID, AfterID: l.expired, Ascending: true, WithDetails: true}, func(r vault.CallRecord) bool {
 			detail.Events = append(detail.Events, LoggedEventDetail{LoggedEvent: l.event(r), Details: r.Details})
 			if r.Event != vault.CallStarted {
 				detail.Outcome = r.Event
@@ -393,6 +492,20 @@ func (s *Service) ShowCall(ctx context.Context, callID string) (CallDetail, erro
 	return detail, nil
 }
 
+// LastCallLogRow is the id of the newest call_log row, 0 for an empty log; it only grows as calls are logged.
+func (s *Service) LastCallLogRow(ctx context.Context) (int64, error) {
+	st, err := s.openForReading(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer st.Close()
+	id, err := st.LastCallID(ctx)
+	if err != nil {
+		return 0, vaultError(err)
+	}
+	return id, nil
+}
+
 // LogVerification is the result of walking the call log's hash chain.
 type LogVerification struct {
 	OK   bool `json:"ok"`
@@ -401,7 +514,7 @@ type LogVerification struct {
 
 // VerifyCallLog walks the hash chain; it never prunes or writes anything.
 func (s *Service) VerifyCallLog(ctx context.Context) (LogVerification, error) {
-	st, err := s.openVault(ctx)
+	st, err := s.openForReading(ctx)
 	if err != nil {
 		return LogVerification{}, err
 	}

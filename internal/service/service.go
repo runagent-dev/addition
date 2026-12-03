@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -89,6 +90,9 @@ type Deps struct {
 	MaxRequestBody int64
 	// LocalFiles lets callers name local files to write, as `call -o` does; an HTTP caller leaves it false.
 	LocalFiles bool
+	// ReadOnly makes the read paths (listings, the call log, doctor, the redactor and the vault watcher) open the
+	// vault read-only: no migration, pruning, classification or file removal. PrepareVault does those once.
+	ReadOnly bool
 	// LinkInDirectory publishes a file without replacing one; tests swap it for a file system without hard links.
 	LinkInDirectory func(dir *os.Root, oldName, newName string) error
 }
@@ -110,6 +114,26 @@ type Service struct {
 	// givenBucket is the bucket credentials this command was given explicitly (--s3-credentials), by location:
 	// for this command they win over the environment.
 	givenBucket sync.Map
+	// redactor keeps the vault's secrets in every form between calls to Redactor, until the vault changes.
+	redactor redactorCache
+	// hooks let internal tests count expensive reads.
+	hooks testHooks
+}
+
+type testHooks struct {
+	secretsLoaded func()
+	detailsOpened func()
+}
+
+func (h testHooks) count(hook func()) {
+	if hook != nil {
+		hook()
+	}
+}
+
+// Close releases what the service keeps open between calls; a service that is still used reopens it.
+func (s *Service) Close() {
+	s.redactor.reset()
 }
 
 // New returns a Service over d, filling unset limits with their defaults.
@@ -172,6 +196,39 @@ func (s *Service) openVault(ctx context.Context) (*vault.Store, error) {
 		s.syncOn.Store(true)
 	}
 	return st, nil
+}
+
+// openForReading opens the vault for a read path: read-only when the caller asked for that, else as usual.
+func (s *Service) openForReading(ctx context.Context) (*vault.Store, error) {
+	if !s.d.ReadOnly {
+		return s.openVault(ctx)
+	}
+	st, err := vault.OpenReadOnly(ctx, s.d.Env)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	return st, nil
+}
+
+// PrepareVault applies once what a read-only caller's reads never do: migrations, refresh-token classification,
+// leftover key files, the call log's retention, and summaries for rows stored without one. A vault not
+// initialised yet needs none.
+func (s *Service) PrepareVault(ctx context.Context) error {
+	st, err := s.openVault(ctx)
+	if typed, ok := errors.AsType[*Error](err); ok && typed.Code == "not-initialized" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := pruneExpiredCalls(ctx, st); err != nil {
+		return err
+	}
+	if _, err := st.BackfillCallSummaries(ctx, summarizeDetails); err != nil {
+		return vaultError(err)
+	}
+	return nil
 }
 
 // classifyRefreshTokens tells an upgraded vault, once, which refresh tokens may sync: those of providers

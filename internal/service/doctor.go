@@ -84,7 +84,11 @@ func (s *Service) Doctor(ctx context.Context, o DoctorOptions) (*DoctorReport, e
 		rep.Checks = append(rep.Checks, missing...)
 		return finishDoctor(rep)
 	}
-	store, err := vault.Open(ctx, s.d.Env)
+	open := vault.Open
+	if s.d.ReadOnly {
+		open = vault.OpenReadOnly
+	}
+	store, err := open(ctx, s.d.Env)
 	if err != nil {
 		failed, ok := openFailureChecks(rep.Home, err)
 		if !ok {
@@ -94,8 +98,10 @@ func (s *Service) Doctor(ctx context.Context, o DoctorOptions) (*DoctorReport, e
 		return finishDoctor(rep)
 	}
 	defer store.Close()
-	if err := s.classifyRefreshTokens(ctx, store); err != nil {
-		return nil, err
+	if !s.d.ReadOnly {
+		if err := s.classifyRefreshTokens(ctx, store); err != nil {
+			return nil, err
+		}
 	}
 	snap, err := store.Snapshot(ctx)
 	if err != nil {
@@ -220,6 +226,7 @@ var openFailures = []struct {
 	{vault.ErrNotInitialized, "vault", "there is no vault in the data dir yet", fixInitVault},
 	{vault.ErrCorrupt, "vault", "the vault database is corrupt or only partly initialised", "restore the vault from a backup, or move it aside and run `addition init`"},
 	{vault.ErrSchemaTooNew, "vault", "the vault was written by a newer version of addition", "upgrade addition"},
+	{vault.ErrNeedsUpgrade, "vault", "the vault needs an upgrade that addition ui applies when it starts", "run `addition doctor` in your terminal, which applies it"},
 	{vault.ErrInsecureHome, "vault", "the data dir is not private to this user", "make the data dir accessible to your user only (chmod 700)"},
 	{vault.ErrNoMasterKey, "master-key", "the master key is not available from its recorded source", "restore the master key (OS keychain entry, key file or ADDITION_MASTER_KEY)"},
 	{vault.ErrWrongMasterKey, "master-key", "the master key does not match this vault", "set ADDITION_MASTER_KEY to the key this vault was created with"},
