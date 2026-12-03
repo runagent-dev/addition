@@ -73,7 +73,13 @@ func TestStatusNamesExposedClientsAndDeletedAccounts(t *testing.T) {
 	ctx := context.Background()
 	history, _ := st.ClientHistory(ctx)
 	accounts, _ := st.CredentialHistory(ctx)
-	exposed := []syncengine.Exposure{{Record: history[0].Records[0], Kind: "client"}, {Record: accounts[0].AccountRecordID, Kind: "connection"}}
+	var oldClient string
+	for _, h := range history {
+		if strings.HasPrefix(h.ClientID, "old-client") {
+			oldClient = h.Records[0]
+		}
+	}
+	exposed := []syncengine.Exposure{{Record: oldClient, Kind: "client"}, {Record: accounts[0].AccountRecordID, Kind: "connection"}}
 	steps, err := exposedSteps(ctx, c, st, exposed)
 	if err != nil {
 		t.Fatal(err)

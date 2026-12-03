@@ -334,8 +334,13 @@ func (o ops) insertOp(ctx context.Context, op Op) error {
 	if err != nil {
 		return err
 	}
-	_, err = o.q.ExecContext(ctx, `INSERT INTO sync_ops (author, seq, body_encrypted) VALUES (?, ?, ?)`, op.Author, op.Seq, sealed)
-	return err
+	if _, err := o.q.ExecContext(ctx, `INSERT INTO sync_ops (author, seq, body_encrypted) VALUES (?, ?, ?)`, op.Author, op.Seq, sealed); err != nil {
+		return err
+	}
+	if op.Body.Kind == OpClient {
+		return o.recordClientHistory(ctx, op)
+	}
+	return nil
 }
 
 func (o ops) loadOps(ctx context.Context) ([]Op, error) {

@@ -35,23 +35,30 @@ func TestSyncStateValuesAreSealed(t *testing.T) {
 	}
 }
 
-func TestTheOutboxKeepsTheSealedBytes(t *testing.T) {
+func TestTheOutboxKeepsTheSealedBytesPerGroup(t *testing.T) {
 	ctx := context.Background()
 	s, f := newStore(t)
 	dev, _ := s.Device(ctx)
+	const group, other = "group-one", "group-two"
 	blob := []byte(`{"t":"op","outbox-marker-0001":true}`)
-	if err := s.PutOutbox(ctx, vault.OutboxEntry{Device: dev.ID, Seq: 1, Name: "n1", Blob: blob}); err != nil {
+	if err := s.PutOutbox(ctx, vault.OutboxEntry{Group: group, Device: dev.ID, Seq: 1, Name: "n1", Blob: blob}); err != nil {
 		t.Fatal(err)
 	}
-	pending, _ := s.Outbox(ctx, dev.ID, true)
+	pending, _ := s.Outbox(ctx, group, dev.ID, true)
 	if len(pending) != 1 || string(pending[0].Blob) != string(blob) || pending[0].Uploaded {
 		t.Fatalf("outbox = %+v", pending)
 	}
-	_ = s.MarkUploaded(ctx, dev.ID, 1)
-	if pending, _ := s.Outbox(ctx, dev.ID, true); len(pending) != 0 {
+	if elsewhere, _ := s.Outbox(ctx, other, dev.ID, true); len(elsewhere) != 0 {
+		t.Error("an op sealed for one group is queued for another")
+	}
+	if last, _ := s.LastOutboxSeq(ctx, other, dev.ID); last != 0 {
+		t.Error("another group's outbox counts this group's ops")
+	}
+	_ = s.MarkUploaded(ctx, group, dev.ID, 1)
+	if pending, _ := s.Outbox(ctx, group, dev.ID, true); len(pending) != 0 {
 		t.Error("an uploaded entry is still pending")
 	}
-	if all, _ := s.Outbox(ctx, dev.ID, false); len(all) != 1 || string(all[0].Blob) != string(blob) {
+	if all, _ := s.Outbox(ctx, group, dev.ID, false); len(all) != 1 || string(all[0].Blob) != string(blob) {
 		t.Error("the outbox lost the bytes it sent")
 	}
 	if strings.Contains(dumpAllText(t, f.home), "outbox-marker-0001") {
@@ -343,5 +350,29 @@ func TestASchemaFiveVaultWithOAuthAndTokenAccountsOpens(t *testing.T) {
 		if cred, err := s.GetCredential(ctx, want.id); err != nil || cred.AccessToken != want.access {
 			t.Errorf("account %d after the upgrade: %+v, %v", want.id, cred, err)
 		}
+	}
+}
+
+func TestClientHistorySurvivesTheClientOpBeingDropped(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newStore(t)
+	b, _ := newStore(t)
+	_ = b.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "client-of-a-cut-off-device", ClientSecret: "secret"})
+	_ = a.MergeOps(ctx, opsOf(t, b), rotation)
+	author, _ := b.Device(ctx)
+	if err := a.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if _, err := tx.DropOps(ctx, author.ID, func(int64) bool { return true }); err != nil {
+			return err
+		}
+		return tx.Rebuild(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := a.ClientHistory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(history, func(c vault.ClientHistoryEntry) bool { return c.ClientID == "client-of-a-cut-off-device" && !c.Current }) {
+		t.Errorf("client history = %+v, want the dropped client kept, not current", history)
 	}
 }

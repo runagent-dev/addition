@@ -101,8 +101,9 @@ func (o ops) DropSyncHeaders(ctx context.Context, device string, from int64) err
 	return err
 }
 
-// OutboxEntry is one of this device's ops sealed for the mailbox.
+// OutboxEntry is one of this device's ops sealed for a group's mailbox.
 type OutboxEntry struct {
+	Group    string
 	Device   string
 	Seq      int64
 	Name     string
@@ -110,39 +111,39 @@ type OutboxEntry struct {
 	Uploaded bool
 }
 
-func outboxSlot(device string, seq int64) slot {
-	return slot{"sync_outbox", fmt.Sprintf("%s/%d", device, seq), "blob_encrypted"}
+func outboxSlot(group, device string, seq int64) slot {
+	return slot{"sync_outbox", fmt.Sprintf("%s/%s/%d", group, device, seq), "blob_encrypted"}
 }
 
 func (o ops) PutOutbox(ctx context.Context, e OutboxEntry) error {
-	sealed, err := o.seal(outboxSlot(e.Device, e.Seq), string(e.Blob))
+	sealed, err := o.seal(outboxSlot(e.Group, e.Device, e.Seq), string(e.Blob))
 	if err != nil {
 		return err
 	}
-	_, err = o.q.ExecContext(ctx, `INSERT INTO sync_outbox (device, seq, name, blob_encrypted, uploaded) VALUES (?, ?, ?, ?, 0)`,
-		e.Device, e.Seq, e.Name, sealed)
+	_, err = o.q.ExecContext(ctx, `INSERT INTO sync_outbox (group_id, device, seq, name, blob_encrypted, uploaded) VALUES (?, ?, ?, ?, ?, 0)`,
+		e.Group, e.Device, e.Seq, e.Name, sealed)
 	return err
 }
 
-// Outbox is device's sealed ops in seq order; pending only leaves out uploaded ones.
-func (o ops) Outbox(ctx context.Context, device string, pending bool) ([]OutboxEntry, error) {
-	query := `SELECT seq, name, blob_encrypted, uploaded FROM sync_outbox WHERE device = ?`
+// Outbox is device's ops sealed for group, in seq order; pending only leaves out uploaded ones.
+func (o ops) Outbox(ctx context.Context, group, device string, pending bool) ([]OutboxEntry, error) {
+	query := `SELECT seq, name, blob_encrypted, uploaded FROM sync_outbox WHERE group_id = ? AND device = ?`
 	if pending {
 		query += ` AND uploaded = 0`
 	}
-	rows, err := o.q.QueryContext(ctx, query+` ORDER BY seq`, device)
+	rows, err := o.q.QueryContext(ctx, query+` ORDER BY seq`, group, device)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []OutboxEntry
 	for rows.Next() {
-		e := OutboxEntry{Device: device}
+		e := OutboxEntry{Group: group, Device: device}
 		var sealed string
 		if err := rows.Scan(&e.Seq, &e.Name, &sealed, &e.Uploaded); err != nil {
 			return nil, err
 		}
-		blob, err := o.open(outboxSlot(device, e.Seq), sealed)
+		blob, err := o.open(outboxSlot(group, device, e.Seq), sealed)
 		if err != nil {
 			return nil, err
 		}
@@ -152,14 +153,14 @@ func (o ops) Outbox(ctx context.Context, device string, pending bool) ([]OutboxE
 	return out, rows.Err()
 }
 
-func (o ops) LastOutboxSeq(ctx context.Context, device string) (int64, error) {
+func (o ops) LastOutboxSeq(ctx context.Context, group, device string) (int64, error) {
 	var seq int64
-	err := o.q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM sync_outbox WHERE device = ?`, device).Scan(&seq)
+	err := o.q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM sync_outbox WHERE group_id = ? AND device = ?`, group, device).Scan(&seq)
 	return seq, err
 }
 
-func (o ops) MarkUploaded(ctx context.Context, device string, seq int64) error {
-	_, err := o.q.ExecContext(ctx, `UPDATE sync_outbox SET uploaded = 1 WHERE device = ? AND seq = ?`, device, seq)
+func (o ops) MarkUploaded(ctx context.Context, group, device string, seq int64) error {
+	_, err := o.q.ExecContext(ctx, `UPDATE sync_outbox SET uploaded = 1 WHERE group_id = ? AND device = ? AND seq = ?`, group, device, seq)
 	return err
 }
 

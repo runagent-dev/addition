@@ -19,10 +19,9 @@ type Proof struct {
 }
 
 // Proof storage is capped, per device and in all.
-const (
-	maxProofsPerDevice = 4
-	maxProofs          = 64
-)
+const maxProofsPerDevice = 4
+
+var maxProofs = 64
 
 // observedPerDevice bounds how many signed headers of one device this device keeps to compare against.
 const observedPerDevice = 256
@@ -79,12 +78,38 @@ func (e *Engine) observe(ctx context.Context, head membership.State, headers []S
 		if err := putJSON(ctx, tx, keyObserved, observed); err != nil {
 			return err
 		}
-		return putJSON(ctx, tx, keyProofs, proofs)
+		if err := putJSON(ctx, tx, keyProofs, proofs); err != nil {
+			return err
+		}
+		if e.afterProof != nil {
+			if err := e.afterProof(); err != nil {
+				return err
+			}
+		}
+		return e.enforceStored(ctx, tx) // a new proof and the drop it causes commit together
 	})
 }
 
-// keepLowest keeps each device's lowest-seq proofs, then the lowest overall, so every replica keeps the same
-// evidence whatever order it arrived in: the earliest fork is what a cutoff or a removal needs.
+// enforceStored enforces the head stored under tx.
+func (e *Engine) enforceStored(ctx context.Context, tx *vault.Tx) error {
+	var cfg Config
+	if _, err := getJSON(ctx, tx, keyConfig, &cfg); err != nil {
+		return err
+	}
+	c, err := loadChain(ctx, tx)
+	if err != nil {
+		return err
+	}
+	res, err := membership.Resolve(cfg.Group, c.changes, c.head)
+	if err != nil {
+		return err
+	}
+	_, err = e.enforceTx(ctx, tx, res, nil)
+	return err
+}
+
+// keepLowest keeps every device's lowest-seq proof, then other proofs lowest first up to the caps, so every
+// replica keeps the same evidence whatever order it arrived in and no device's earliest fork is ever evicted.
 func keepLowest(proofs []Proof) []Proof {
 	slices.SortFunc(proofs, func(a, b Proof) int {
 		if a.Seq != b.Seq {
@@ -93,14 +118,16 @@ func keepLowest(proofs []Proof) []Proof {
 		return strings.Compare(a.Device, b.Device)
 	})
 	perDevice := map[string]int{}
-	var kept []Proof
+	var first, extra []Proof
 	for _, p := range proofs {
-		if perDevice[p.Device] < maxProofsPerDevice && len(kept) < maxProofs {
-			perDevice[p.Device]++
-			kept = append(kept, p)
+		switch perDevice[p.Device]++; {
+		case perDevice[p.Device] == 1:
+			first = append(first, p) // a device's lowest divergence is never evicted
+		case perDevice[p.Device] <= maxProofsPerDevice:
+			extra = append(extra, p)
 		}
 	}
-	return kept
+	return append(first, extra[:max(0, min(len(extra), maxProofs-len(first)))]...)
 }
 
 func (e *Engine) proofs(ctx context.Context) ([]Proof, error) {
@@ -344,6 +371,35 @@ func (e *Engine) needsNewID(ctx context.Context, res membership.Resolution, me s
 	return len(sealed) > 0, err
 }
 
+// heldCandidates are the ops this device accepted or sealed, with the record each names.
+func (e *Engine) heldCandidates(ctx context.Context) ([]exposureCandidate, error) {
+	latest, err := e.store.LatestSyncHeaders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []exposureCandidate
+	for _, l := range latest {
+		headers, err := e.store.SyncHeadersOf(ctx, l.Device)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range headers {
+			h, err := parseStoredHeader(s)
+			if err != nil {
+				return nil, err
+			}
+			op, found, err := e.store.OpAt(ctx, h.Header.Device, h.Header.Seq)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				out = append(out, exposureCandidate{header: h.Header, record: op.Body.Record, kind: string(op.Body.Kind)})
+			}
+		}
+	}
+	return out, nil
+}
+
 // Exposure is a record a removed device may have read without the remover knowing: sealed under an epoch
 // it held, by an op past what the removing primary had seen.
 type Exposure struct {
@@ -353,7 +409,16 @@ type Exposure struct {
 }
 
 // noteExposure applies the exposure rule to every op this device holds.
-func (e *Engine) noteExposure(ctx context.Context, res membership.Resolution) error {
+// exposureCandidate is an op this device saw: its header and the record its body names.
+type exposureCandidate struct {
+	header CoreHeader
+	record string
+	kind   string
+}
+
+// noteExposure applies the exposure rule to every op this device holds and to extra, the ops it saw but did
+// not keep (refused by a cutoff or a voided branch): sealed under an epoch, they are readable all the same.
+func (e *Engine) noteExposure(ctx context.Context, res membership.Resolution, extra ...exposureCandidate) error {
 	type removal struct {
 		held    int64
 		devices []string
@@ -376,43 +441,28 @@ func (e *Engine) noteExposure(ctx context.Context, res membership.Resolution) er
 	if len(removals) == 0 {
 		return nil
 	}
-	latest, err := e.store.LatestSyncHeaders(ctx)
+	candidates, err := e.heldCandidates(ctx)
 	if err != nil {
 		return err
 	}
+	candidates = append(candidates, extra...)
 	byRecord := map[string]*Exposure{}
 	var order []string
-	for _, l := range latest {
-		headers, err := e.store.SyncHeadersOf(ctx, l.Device)
-		if err != nil {
-			return err
-		}
-		for _, s := range headers {
-			h, err := parseStoredHeader(s)
-			if err != nil {
-				return err
+	for _, cand := range candidates {
+		h := cand.header
+		for _, r := range removals {
+			if h.Epoch > r.held || h.Seq <= r.seen[h.Device] || slices.Contains(r.devices, h.Device) {
+				continue
 			}
-			for _, r := range removals {
-				if h.Header.Epoch > r.held || h.Header.Seq <= r.seen[h.Header.Device] || slices.Contains(r.devices, h.Header.Device) {
-					continue
-				}
-				op, found, err := e.store.OpAt(ctx, h.Header.Device, h.Header.Seq)
-				if err != nil {
-					return err
-				}
-				if !found {
-					continue
-				}
-				x, ok := byRecord[op.Body.Record]
-				if !ok {
-					x = &Exposure{Record: op.Body.Record, Kind: string(op.Body.Kind)}
-					byRecord[op.Body.Record] = x
-					order = append(order, op.Body.Record)
-				}
-				for _, d := range r.devices {
-					if !slices.Contains(x.Removed, d) {
-						x.Removed = append(x.Removed, d)
-					}
+			x, ok := byRecord[cand.record]
+			if !ok {
+				x = &Exposure{Record: cand.record, Kind: cand.kind}
+				byRecord[cand.record] = x
+				order = append(order, cand.record)
+			}
+			for _, d := range r.devices {
+				if !slices.Contains(x.Removed, d) {
+					x.Removed = append(x.Removed, d)
 				}
 			}
 		}

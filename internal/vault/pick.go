@@ -2,10 +2,12 @@ package vault
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // ConflictClaim is one record claiming a conflicted alias or identity root: the one holding it, or one kept
@@ -179,33 +181,77 @@ type ClientHistoryEntry struct {
 	Current bool     `json:"current"`
 }
 
-// ClientHistory lists every OAuth client the op log ever set, the current one of each root marked.
-func (o ops) ClientHistory(ctx context.Context) ([]ClientHistoryEntry, error) {
-	all, err := o.loadOps(ctx)
-	if err != nil {
-		return nil, err
+func clientHistorySlot(key string) slot { return slot{"client_history", key, "body_encrypted"} }
+
+// recordClientHistory adds a client op's root, client id and record to the append-only client history.
+func (o ops) recordClientHistory(ctx context.Context, op Op) error {
+	var f ClientFields
+	if err := json.Unmarshal(op.Body.Fields, &f); err != nil {
+		return invalidOp("its fields are malformed")
 	}
+	key := o.groupKey("client-history\x00" + f.Root + "\x00" + f.ClientID)
+	entry := ClientHistoryEntry{Root: f.Root, ClientID: f.ClientID}
+	var sealed string
+	err := o.q.QueryRowContext(ctx, `SELECT body_encrypted FROM client_history WHERE client_key = ?`, key).Scan(&sealed)
+	switch {
+	case err == nil:
+		plain, err := o.open(clientHistorySlot(key), sealed)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(plain), &entry); err != nil {
+			return fmt.Errorf("%w: a client history entry is malformed", ErrCorrupt)
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	if slices.Contains(entry.Records, op.Body.Record) {
+		return nil
+	}
+	entry.Records = append(entry.Records, op.Body.Record)
+	body, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	if sealed, err = o.seal(clientHistorySlot(key), string(body)); err != nil {
+		return err
+	}
+	_, err = o.q.ExecContext(ctx, `INSERT INTO client_history (client_key, body_encrypted) VALUES (?, ?)
+		ON CONFLICT (client_key) DO UPDATE SET body_encrypted = excluded.body_encrypted`, key, sealed)
+	return err
+}
+
+// ClientHistory lists every OAuth client the group ever set, the current one of each root marked; it only
+// grows, whatever ops a cutoff later drops.
+func (o ops) ClientHistory(ctx context.Context) ([]ClientHistoryEntry, error) {
 	current, err := o.ListOAuthClients(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var out []ClientHistoryEntry
-	for _, op := range all {
-		if op.Body.Kind != OpClient {
-			continue
-		}
-		var f ClientFields
-		if json.Unmarshal(op.Body.Fields, &f) != nil {
-			continue
-		}
-		if i := slices.IndexFunc(out, func(e ClientHistoryEntry) bool { return e.Root == f.Root && e.ClientID == f.ClientID }); i >= 0 {
-			if !slices.Contains(out[i].Records, op.Body.Record) {
-				out[i].Records = append(out[i].Records, op.Body.Record)
-			}
-			continue
-		}
-		isCurrent := slices.ContainsFunc(current, func(c OAuthClient) bool { return c.Provider == f.Root && c.ClientID == f.ClientID })
-		out = append(out, ClientHistoryEntry{Root: f.Root, ClientID: f.ClientID, Records: []string{op.Body.Record}, Current: isCurrent})
+	rows, err := o.q.QueryContext(ctx, `SELECT client_key, body_encrypted FROM client_history`)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer rows.Close()
+	var out []ClientHistoryEntry
+	for rows.Next() {
+		var key, sealed string
+		if err := rows.Scan(&key, &sealed); err != nil {
+			return nil, err
+		}
+		plain, err := o.open(clientHistorySlot(key), sealed)
+		if err != nil {
+			return nil, err
+		}
+		var e ClientHistoryEntry
+		if err := json.Unmarshal([]byte(plain), &e); err != nil {
+			return nil, fmt.Errorf("%w: a client history entry is malformed", ErrCorrupt)
+		}
+		e.Current = slices.ContainsFunc(current, func(c OAuthClient) bool { return c.Provider == e.Root && c.ClientID == e.ClientID })
+		out = append(out, e)
+	}
+	slices.SortFunc(out, func(a, b ClientHistoryEntry) int {
+		return strings.Compare(a.Root+"\x00"+a.ClientID, b.Root+"\x00"+b.ClientID)
+	})
+	return out, rows.Err()
 }

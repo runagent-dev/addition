@@ -556,7 +556,8 @@ independently of the Go code.
   voided), past a cutoff, not yet proven on the pinned chain, or past a divergence is dropped from the log, the state is
   rebuilt, and every blob is judged again, so devices that saw the branches in any order converge. A push applies the
   same rule before the command reads anything, and before it uploads. Storing a new head and enforcing it happen in one
-  writer transaction (pull, push and the primary's own changes alike), and enforcement always resolves the head stored
+  writer transaction (pull, push, a join request and the primary's own changes alike, all through one function that
+  merges with the chain as stored under the lock), and enforcement always resolves the head stored
   under that lock, so no state has a new head with a credential it refuses still in use, so a failed upload never leaves a known cutoff
   unenforced. A device never drops its own ops. Only a blob bad in itself (a failed signature, a body that does not open,
   an op the vault refuses) is set aside for good; one refused on what the chain says (a fork, a cutoff, a voided branch,
@@ -565,10 +566,12 @@ independently of the Go code.
   lock before it seals, so two processes never act on different heads. Which account a connection id belongs to is
   derived from the ops in the log, with the rest of the state.
 - **Proofs:** only a confirmed member's headers are observed, after their signature verifies against its key; the
-  lowest-seq proofs are kept, 4 per device and 64 in all, so every replica keeps the same evidence whatever order it
-  arrived in; observed headers are capped at 256 per device.
+  lowest-seq proof of every device is always kept, then other proofs lowest first, up to 4 per device and 64 in all,
+  so every replica keeps the same evidence whatever order it arrived in; observed headers are capped at 256 per
+  device. A new proof and the drop it causes commit in one writer transaction.
 - **Exposure:** an op (any device's, this one's included) sealed under an epoch a removed device held, past the removing
-  change's `seen` for its author, puts its record on `sync status`'s exposed list, after a pull and after a push alike.
+  change's `seen` for its author, puts its record on `sync status`'s exposed list, after a pull and after a push alike;
+  the ops a pull saw but refused count too, and a push records exposure before its upload, whatever becomes of it.
   The list only grows: a later cutoff or takeover never erases an exposure, since the removed device can still read the
   old blob.
 - **Queue:** an own op is sealed once, at the first push after it is written, under the newest epoch the push reads,
@@ -613,6 +616,16 @@ independently of the Go code.
 - **`sync init`** shows the recovery kit before anything is written; if the terminal cannot show it, no group exists.
 - **Takeover** plans on the head it read and checks, under the writer lock, that the head is still that one, taking the
   previous key from that exact head; if it moved, the takeover is planned again.
+- **Client history** is an append-only, sealed record of every OAuth client the group ever set (root, client id,
+  records; never a secret), so rotation guidance still names a client whose op a cutoff later dropped.
+- **`sync init`** checks, under the writer lock that stores the group, that no group is configured, so of two
+  concurrent inits one fails with `sync-configured`; the outbox is kept per group. **`sync remove`** of a device
+  already removed (a run that failed after storing the change) publishes it and prints the checklist again.
+- **`sync home`** asks for a refresh token by intent: the authorization records its purpose, so the grant is refused
+  without one even if the account changed meanwhile.
+- **Folder durability:** a blob is synced, then its directory after the rename, and the mailbox folder after a new
+  group directory; a failed directory sync fails the write. Resolving the mailbox path at `init` and `join` runs under
+  the command's deadline.
 - **The mailbox and the data dir never nest**, either way, symlinks resolved (`mailbox-in-data-dir`). A `sync join` on a
   device already in a group pulls first, so a device the mailbox shows removed can join with a new invite.
 - **Upgrades:** schema 6's seeding runs after schema 7's `credentials.refresh_home` column exists, so a schema-5 vault

@@ -51,6 +51,7 @@ type deps struct {
 	// syncTimeout, syncCommandTimeout and openMailbox are for tests: shorter deadlines and a mailbox that stalls.
 	syncTimeout, syncCommandTimeout time.Duration
 	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
+	resolveMailbox                  func(ctx context.Context, location string) (string, error)
 }
 
 func productionDeps() deps {
@@ -91,7 +92,7 @@ func (d deps) serviceDeps() service.Deps {
 		BeforeCallLog:        d.beforeCallLog, Caller: d.observeCaller,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
 		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
-		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox,
+		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,
 	}
 }
 

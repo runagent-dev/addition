@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/runagent-dev/addition/internal/membership"
@@ -44,7 +45,16 @@ func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.Recover
 	if _, err := e.box.Put(ctx, group, encode(changeBlob{T: blobChange, Change: create.Marshal()})); err != nil {
 		return Created{}, err
 	}
+	if e.beforeInitStore != nil {
+		e.beforeInitStore()
+	}
 	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if _, found, err := getRawConfig(ctx, tx); err != nil || found {
+			if err == nil {
+				err = ErrConfigured // another init got here first: its group stands
+			}
+			return err
+		}
 		if err := putJSON(ctx, tx, keyConfig, Config{Group: group, Location: location}); err != nil {
 			return err
 		}
@@ -105,6 +115,13 @@ func (e *Engine) Remove(ctx context.Context, device string) (Removed, error) {
 	if device == id.device.ID {
 		return Removed{}, ErrSelf
 	}
+	if cut, removed := res.Head().Removal(device); removed {
+		// a removal already made, perhaps by a run that failed later: publish it and report it again
+		if _, err := e.Sync(ctx); err != nil {
+			return Removed{}, err
+		}
+		return Removed{Device: device, Seq: cut.Seq, Epoch: removalEpoch(res, device)}, nil
+	}
 	if _, ok := res.Head().Member(device); !ok {
 		return Removed{}, ErrNoDevice
 	}
@@ -136,6 +153,16 @@ func (e *Engine) Remove(ctx context.Context, device string) (Removed, error) {
 		return Removed{}, err
 	}
 	return Removed{Device: device, Seq: cutoff.Seq, Epoch: made.Epoch}, nil
+}
+
+// removalEpoch is the epoch the change that removed device started.
+func removalEpoch(res membership.Resolution, device string) int64 {
+	for i, c := range res.Line {
+		if i > 0 && len(c.Removed) > len(res.Line[i-1].Removed) && slices.ContainsFunc(c.Removed[len(res.Line[i-1].Removed):], func(p membership.Position) bool { return p.Device == device }) {
+			return c.Epoch
+		}
+	}
+	return res.Head().Epoch
 }
 
 func (e *Engine) lastAccepted(ctx context.Context, device string) (membership.Position, error) {

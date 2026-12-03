@@ -38,11 +38,10 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err := e.sealNewOps(ctx, cfg, id); err != nil {
 		return 0, err
 	}
-	sent, err := e.upload(ctx, cfg, id.device.ID)
-	if err != nil {
-		return sent, err
+	if err := e.noteExposure(ctx, res); err != nil { // before the upload, whatever becomes of it
+		return 0, err
 	}
-	return sent, e.noteExposure(ctx, res) // an op sealed under an epoch a removal just ended is exposed
+	return e.upload(ctx, cfg, id.device.ID)
 }
 
 func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error {
@@ -67,7 +66,7 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 		if !ok {
 			return fmt.Errorf("%w: this device cannot open the current epoch's key", ErrNotMember)
 		}
-		last, err := tx.LastOutboxSeq(ctx, me)
+		last, err := tx.LastOutboxSeq(ctx, cfg.Group, me)
 		if err != nil {
 			return err
 		}
@@ -104,7 +103,7 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 				return err
 			}
 			data := encode(blob)
-			if err := tx.PutOutbox(ctx, vault.OutboxEntry{Device: me, Seq: op.Seq, Name: nameOf(data), Blob: data}); err != nil {
+			if err := tx.PutOutbox(ctx, vault.OutboxEntry{Group: cfg.Group, Device: me, Seq: op.Seq, Name: nameOf(data), Blob: data}); err != nil {
 				return err
 			}
 			if err := tx.PutSyncHeader(ctx, storedHeader(blob.Header)); err != nil {
@@ -149,7 +148,7 @@ func parseStoredHeader(h vault.SyncHeader) (SignedHeader, error) {
 
 // upload sends every sealed op the mailbox has not acknowledged, in order, byte for byte.
 func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error) {
-	pending, err := e.store.Outbox(ctx, me, true)
+	pending, err := e.store.Outbox(ctx, cfg.Group, me, true)
 	if err != nil {
 		return 0, err
 	}
@@ -158,7 +157,7 @@ func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error)
 		if _, err := e.box.Put(ctx, cfg.Group, entry.Blob); err != nil {
 			return sent, err
 		}
-		if err := e.store.MarkUploaded(ctx, me, entry.Seq); err != nil {
+		if err := e.store.MarkUploaded(ctx, cfg.Group, me, entry.Seq); err != nil {
 			return sent, err
 		}
 		sent++
@@ -168,15 +167,19 @@ func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error)
 
 // Unpushed counts this device's ops not yet acknowledged by the mailbox.
 func (e *Engine) Unpushed(ctx context.Context) (int, error) {
+	cfg, found, err := loadRawConfig(ctx, e.store)
+	if err != nil || !found {
+		return 0, err
+	}
 	dev, err := e.store.Device(ctx)
 	if err != nil {
 		return 0, err
 	}
-	pending, err := e.store.Outbox(ctx, dev.ID, true)
+	pending, err := e.store.Outbox(ctx, cfg.Group, dev.ID, true)
 	if err != nil {
 		return 0, err
 	}
-	last, err := e.store.LastOutboxSeq(ctx, dev.ID)
+	last, err := e.store.LastOutboxSeq(ctx, cfg.Group, dev.ID)
 	if err != nil {
 		return 0, err
 	}

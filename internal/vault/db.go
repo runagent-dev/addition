@@ -215,6 +215,9 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 			}
 		case mailboxMigration:
 			err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", refreshHomeColumn)
+			if err == nil {
+				err = addColumnIfMissing(ctx, tx, "pending_auth", "purpose", "TEXT NOT NULL DEFAULT ''")
+			}
 		}
 		if err != nil {
 			return err

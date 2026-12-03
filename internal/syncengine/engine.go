@@ -55,7 +55,9 @@ type Engine struct {
 	random  io.Reader
 	// beforeMerge and beforeSeal are for tests: they run just before an op is merged and just before this
 	// device's ops are sealed, so a test can change the vault from another process in that window.
-	beforeMerge, beforeSeal, beforeEnforce, beforeTakeover func()
+	beforeMerge, beforeSeal, beforeEnforce, beforeTakeover, beforeHeadStore, beforeInitStore func()
+	// afterProof runs inside the transaction that stores a new proof, before the drop it causes.
+	afterProof func() error
 	// afterHead runs inside the transaction that stores a new head, before it is enforced; an error aborts both.
 	afterHead func() error
 	// recovering lets Recover's own steps use a group whose recovery has not finished.
@@ -119,8 +121,12 @@ func LoadConfig(ctx context.Context, store *vault.Store) (Config, bool, error) {
 }
 
 func loadRawConfig(ctx context.Context, store *vault.Store) (Config, bool, error) {
+	return getRawConfig(ctx, store)
+}
+
+func getRawConfig(ctx context.Context, s valueStore) (Config, bool, error) {
 	var c Config
-	found, err := getJSON(ctx, store, keyConfig, &c)
+	found, err := getJSON(ctx, s, keyConfig, &c)
 	return c, found, err
 }
 
@@ -262,31 +268,37 @@ func (e *Engine) refreshChain(ctx context.Context, cfg Config, incoming []member
 	var res membership.Resolution
 	var before string
 	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		c, err := loadChain(ctx, tx)
-		if err != nil {
-			return err
-		}
-		before = c.head
-		all := append(slices.Clone(c.changes), incoming...)
-		res, err = membership.Resolve(cfg.Group, all, c.head)
-		if errors.Is(err, membership.ErrNoGroup) {
-			return ErrNoChain
-		}
-		if err != nil {
-			return err
-		}
-		if err := saveChain(ctx, tx, res.Valid(), res.Head().Head); err != nil {
-			return err
-		}
-		if e.afterHead != nil {
-			if err := e.afterHead(); err != nil {
-				return err
-			}
-		}
-		_, err = e.enforceTx(ctx, tx, res, ops)
+		var err error
+		res, before, err = e.storeHead(ctx, tx, cfg.Group, incoming, ops)
 		return err
 	})
 	return res, before, err
+}
+
+// storeHead is the one way a head is stored: under the writer lock, it merges incoming with the chain as
+// stored now, follows the resolved line, and enforces that line before the transaction commits.
+func (e *Engine) storeHead(ctx context.Context, tx *vault.Tx, group string, incoming []membership.Change, ops []incomingOp) (membership.Resolution, string, error) {
+	c, err := loadChain(ctx, tx)
+	if err != nil {
+		return membership.Resolution{}, "", err
+	}
+	res, err := membership.Resolve(group, append(slices.Clone(c.changes), incoming...), c.head)
+	if errors.Is(err, membership.ErrNoGroup) {
+		return res, c.head, ErrNoChain
+	}
+	if err != nil {
+		return res, c.head, err
+	}
+	if err := saveChain(ctx, tx, res.Valid(), res.Head().Head); err != nil {
+		return res, c.head, err
+	}
+	if e.afterHead != nil {
+		if err := e.afterHead(); err != nil {
+			return res, c.head, err
+		}
+	}
+	_, err = e.enforceTx(ctx, tx, res, ops)
+	return res, c.head, err
 }
 
 // publishChanges uploads every change on the line the mailbox lacks; anyone may, the bytes are signed.

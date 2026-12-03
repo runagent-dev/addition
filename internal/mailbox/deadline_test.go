@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -50,5 +51,25 @@ func TestOpeningAStalledFolderRespectsTheDeadline(t *testing.T) {
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Errorf("opening a stalled folder: %v", err)
+	}
+}
+
+func TestAFailedDirectorySyncIsAnErrorAndANewGroupSyncsTheFolder(t *testing.T) {
+	root := t.TempDir()
+	var synced []string
+	box := &Folder{root: root, fs: osFS{root: root, syncDir: func(r *os.Root, dir string) error {
+		synced = append(synced, dir)
+		return nil
+	}}}
+	group := strings.Repeat("ab", 32)
+	if _, err := box.Put(context.Background(), group, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(synced, ".") || !slices.Contains(synced, group) {
+		t.Errorf("synced %v, want the new group's parent and the group dir", synced)
+	}
+	failing := &Folder{root: root, fs: osFS{root: root, syncDir: func(*os.Root, string) error { return errors.New("fsync failed") }}}
+	if _, err := failing.Put(context.Background(), group, []byte("second")); err == nil {
+		t.Error("a blob whose directory did not sync was acknowledged")
 	}
 }

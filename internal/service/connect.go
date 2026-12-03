@@ -28,6 +28,9 @@ type ConnectOptions struct {
 	Notices   io.Writer
 	// TokenFlagsConflict is set by the cli when both --token-stdin and --token-env were given.
 	TokenFlagsConflict bool
+	// RequireRefreshToken refuses a grant without a refresh token: `sync home` asks it, whatever the vault
+	// holds when the grant comes back.
+	RequireRefreshToken bool
 	// RedirectURI, with NoBrowser, is the loopback callback a caller serves itself, http://127.0.0.1:<port>/<path>
 	// (or [::1], localhost);
 	// empty picks a free port for a redirect the person pastes back.
@@ -62,6 +65,7 @@ type connectTarget struct {
 	alias         string
 	scopes        []string
 	accountScopes []string
+	needRefresh   bool
 }
 
 // Connect connects an account of f.App: with a token, through the browser and a loopback listener, or with
@@ -102,6 +106,7 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, err
 	}
 	target.scopes = unionScopes(target.accountScopes, provider.OAuth2.DefaultScopes)
+	target.needRefresh = f.RequireRefreshToken
 	if f.NoBrowser {
 		pending, err := s.startTwoStep(ctx, st, target, f.RedirectURI)
 		return ConnectOutcome{Pending: pending}, err
@@ -276,7 +281,7 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 	expires := s.now().Add(pendingAuthTTL).UTC().Truncate(time.Second)
 	err = st.PutPendingAuth(ctx, vault.PendingAuth{
 		State: auth.State, Provider: t.provider.ID, Alias: t.alias, Scopes: t.scopes, AccountScopes: t.accountScopes,
-		RedirectURI: redirectURI, Verifier: auth.Verifier, ExpiresAt: expires,
+		RedirectURI: redirectURI, Verifier: auth.Verifier, ExpiresAt: expires, Purpose: purposeOf(t),
 	})
 	if err != nil {
 		return nil, vaultError(err)
@@ -353,6 +358,7 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 		return nil, err
 	}
 	t.scopes, t.accountScopes = pending.Scopes, pending.AccountScopes
+	t.needRefresh = pending.Purpose == vault.PurposeHome
 	if _, err := st.ClaimPendingAuth(ctx, pending.State); err != nil {
 		return nil, pendingError(err)
 	}
@@ -466,7 +472,7 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 				cred.RefreshToken, cred.IssuerClientID = old.RefreshToken, old.IssuerClientID
 			}
 		}
-		if old, err := tx.GetCredential(ctx, acct.ID); err == nil && old.RefreshHome != "" && cred.RefreshToken == "" {
+		if old, err := tx.GetCredential(ctx, acct.ID); (t.needRefresh || err == nil && old.RefreshHome != "") && cred.RefreshToken == "" {
 			return noRefreshToken(t.provider.ID, t.alias) // moving the home here needs a token of its own
 		}
 		if g.tokens.ExpiresIn > 0 {
@@ -615,4 +621,11 @@ func noRefreshToken(app, alias string) *Error {
 func (s *Service) pullBeforeConnect(ctx context.Context, c *catalog.Catalog, st *vault.Store, app, alias string) {
 	_, err := st.GetAccount(ctx, app, alias)
 	s.syncBeforeRead(ctx, c, st, errors.Is(err, vault.ErrNotFound))
+}
+
+func purposeOf(t connectTarget) string {
+	if t.needRefresh {
+		return vault.PurposeHome
+	}
+	return ""
 }

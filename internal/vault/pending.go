@@ -25,7 +25,12 @@ type PendingAuth struct {
 	RedirectURI   string
 	Verifier      string
 	ExpiresAt     time.Time
+	// Purpose is what the authorization is for beyond a connect: PurposeHome moves a refresh token's home here.
+	Purpose string
 }
+
+// PurposeHome marks an authorization made by `sync home`, which must yield a refresh token.
+const PurposeHome = "home"
 
 const sortableTime = "2006-01-02T15:04:05.000000000Z"
 
@@ -63,10 +68,10 @@ func (o ops) PutPendingAuth(ctx context.Context, p PendingAuth) error {
 		return err
 	}
 	_, err = o.q.ExecContext(ctx, `
-		INSERT INTO pending_auth (state, provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO pending_auth (state, provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, created_at, expires_at, purpose)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.State, p.Provider, p.Alias, string(scopes), string(accountScopes), p.RedirectURI, verifier,
-		o.timestamp(), formatSortable(p.ExpiresAt))
+		o.timestamp(), formatSortable(p.ExpiresAt), p.Purpose)
 	return err
 }
 
@@ -120,9 +125,9 @@ func (o ops) readPendingAuth(ctx context.Context, state string) (PendingAuth, bo
 	var scopes, accountScopes, expires string
 	var verifier, claimedAt sql.NullString
 	err := o.q.QueryRowContext(ctx, `
-		SELECT provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, claimed_at, expires_at
+		SELECT provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, claimed_at, expires_at, purpose
 		FROM pending_auth WHERE state = ?`, state).
-		Scan(&p.Provider, &p.Alias, &scopes, &accountScopes, &p.RedirectURI, &verifier, &claimedAt, &expires)
+		Scan(&p.Provider, &p.Alias, &scopes, &accountScopes, &p.RedirectURI, &verifier, &claimedAt, &expires, &p.Purpose)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PendingAuth{}, false, fmt.Errorf("pending authorization: %w", ErrNotFound)
 	}

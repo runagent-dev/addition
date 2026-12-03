@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 )
 
@@ -42,7 +43,20 @@ func OpenFolderContext(ctx context.Context, path string) (*Folder, error) {
 	if err != nil {
 		return nil, ErrNoFolder
 	}
-	return openFolder(ctx, abs, osFS{root: abs})
+	return openFolder(ctx, abs, osFS{root: abs, syncDir: fsyncDir})
+}
+
+// ResolveFolder checks, within ctx's deadline, that path is an existing folder and returns its absolute
+// path with every symlink resolved.
+func ResolveFolder(ctx context.Context, path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", ErrNoFolder
+	}
+	if _, err := OpenFolderContext(ctx, abs); err != nil {
+		return "", err
+	}
+	return within(ctx, func() (string, error) { return filepath.EvalSymlinks(abs) })
 }
 
 func openFolder(ctx context.Context, abs string, fsys folderFS) (*Folder, error) {
@@ -161,7 +175,11 @@ func (f *Folder) Get(ctx context.Context, group, name string) ([]byte, error) {
 
 // osFS is the real file system under the folder, reached through os.Root: no path, symlink included,
 // leads out of the folder.
-type osFS struct{ root string }
+type osFS struct {
+	root string
+	// syncDir makes a directory's entries durable; nil syncs it for real.
+	syncDir func(r *os.Root, dir string) error
+}
 
 func (o osFS) statRoot() error {
 	info, err := os.Stat(o.root)
@@ -208,8 +226,18 @@ func (o osFS) write(dir, name string, data []byte) error {
 		return err
 	}
 	defer r.Close()
+	syncDir := o.syncDir
+	if syncDir == nil {
+		syncDir = fsyncDir
+	}
+	_, statErr := r.Stat(dir)
 	if err := r.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if errors.Is(statErr, fs.ErrNotExist) {
+		if err := syncDir(r, "."); err != nil { // the new group dir must survive a crash too
+			return err
+		}
 	}
 	var suffix [8]byte
 	_, _ = rand.Read(suffix[:])
@@ -222,11 +250,22 @@ func (o osFS) write(dir, name string, data []byte) error {
 		_ = r.Remove(tmp)
 		return err
 	}
-	if d, err := r.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	return syncDir(r, dir) // an unsynced rename is not acknowledged
+}
+
+func fsyncDir(r *os.Root, dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil // Windows cannot flush a directory handle; NTFS journals the rename
 	}
-	return nil
+	d, err := r.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 func writeSynced(r *os.Root, name string, data []byte) error {

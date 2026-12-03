@@ -65,6 +65,9 @@ type Deps struct {
 	SyncCommandTimeout time.Duration
 	// OpenMailbox opens the mailbox at a location; nil opens a folder. Tests swap it for a stalled one.
 	OpenMailbox func(ctx context.Context, location string) (mailbox.Mailbox, error)
+	// ResolveMailbox checks a mailbox folder exists and returns its path with symlinks resolved; nil uses the
+	// file system. Tests swap it for one that stalls.
+	ResolveMailbox func(ctx context.Context, location string) (string, error)
 
 	// Limits; zero means the default.
 	VerifyTimeout  time.Duration

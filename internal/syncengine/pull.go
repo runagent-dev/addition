@@ -92,10 +92,34 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 	if err := e.republishFormer(ctx, res); err != nil {
 		return report, err
 	}
-	if err := e.noteExposure(ctx, res); err != nil {
+	if err := e.noteExposure(ctx, res, seenCandidates(res, keysFor(res), ops)...); err != nil {
 		return report, err
 	}
 	return report, e.finishPull(ctx, res)
+}
+
+// seenCandidates are the incoming ops whose signature holds and whose body this device can open, whatever
+// became of them.
+func seenCandidates(res membership.Resolution, keys map[int64]syncrypto.GroupKey, ops []incomingOp) []exposureCandidate {
+	signers := signingKeys(res)
+	var out []exposureCandidate
+	for _, in := range ops {
+		h := in.blob.Header.Header
+		key, known := signers[h.Device]
+		gk, haveKey := keys[h.Epoch]
+		if !known || !haveKey || !in.blob.verify(key) {
+			continue
+		}
+		plain, err := in.blob.openBody(gk)
+		if err != nil {
+			continue
+		}
+		var body vault.OpBody
+		if decodeStrict(plain, &body) == nil {
+			out = append(out, exposureCandidate{header: h, record: body.Record, kind: string(body.Kind)})
+		}
+	}
+	return out
 }
 
 // maxEnforceRounds bounds how often one pull re-judges the mailbox after dropping ops a cutoff or proof refuses.
@@ -225,6 +249,7 @@ func (e *Engine) applyIncoming(ctx context.Context, cfg Config, res membership.R
 		if err := e.observe(ctx, res.Head(), append([]SignedHeader{in.blob.Header}, in.blob.Gossip...), signers); err != nil {
 			return report, err
 		}
+
 		byDevice[h.Device] = append(byDevice[h.Device], in)
 	}
 	devices := make([]string, 0, len(byDevice))

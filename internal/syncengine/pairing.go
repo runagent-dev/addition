@@ -221,12 +221,16 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if err != nil {
 		return err
 	}
+	if e.beforeHeadStore != nil {
+		e.beforeHeadStore()
+	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		cfg := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC()}}
 		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
 			return err
 		}
-		return saveChain(ctx, tx, res.Valid(), head.Head)
+		_, _, err := e.storeHead(ctx, tx, invite.group, res.Valid(), nil)
+		return err
 	})
 }
 

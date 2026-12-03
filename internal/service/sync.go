@@ -325,14 +325,21 @@ func (s *Service) mailboxFolder(ctx context.Context, location string) (string, e
 	if err != nil {
 		return "", usageError("the mailbox path cannot be resolved")
 	}
-	if _, err := mailbox.OpenFolderContext(ctx, abs); err != nil {
+	resolve := s.d.ResolveMailbox
+	if resolve == nil {
+		resolve = mailbox.ResolveFolder
+	}
+	probe, cancel := s.commandContext(ctx, false)
+	defer cancel()
+	folder, err := resolve(probe, abs)
+	if err != nil {
 		return "", syncError(err)
 	}
 	home, err := vault.ResolveHome(s.d.Env)
 	if err != nil {
 		return "", vaultError(err)
 	}
-	folder, dataDir := realPath(abs), realPath(home)
+	dataDir := realPath(home)
 	if within(folder, dataDir) || within(dataDir, folder) {
 		return "", &Error{Code: "mailbox-in-data-dir", Exit: ExitUsage,
 			Message: "the mailbox folder and addition's data dir must not contain each other; share a folder outside the data dir"}
@@ -1122,7 +1129,7 @@ func (s *Service) SyncHome(ctx context.Context, ref string, f ConnectOptions) (C
 	if cred.RefreshHome == "" {
 		return ConnectOutcome{}, &Error{Code: "already-home", Exit: ExitUsage, Message: ref + " can already be refreshed on this device"}
 	}
-	f.App, f.Alias, f.Method = acct.Provider, acct.Alias, vault.KindOAuth2
+	f.App, f.Alias, f.Method, f.RequireRefreshToken = acct.Provider, acct.Alias, vault.KindOAuth2, true
 	return s.Connect(ctx, f)
 }
 
