@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"testing"
 	"time"
@@ -131,5 +132,23 @@ func TestTwoProcessesRenewingTheSameRejectedTokenHitTheEndpointOnce(t *testing.T
 
 	if hits := f.endpoint.hits.Load(); hits != 1 {
 		t.Errorf("token endpoint hits = %d, want 1: the provider answered with the same access token text, which is not a reason to refresh again", hits)
+	}
+}
+
+func TestAPinnedManagerRefusesAnotherConnection(t *testing.T) {
+	f := newVaultFixture(t, expiringIn(time.Hour))
+	pinned := f.manager(f.open())
+	current, err := f.store.GetAccount(context.Background(), "gmail", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned.Connection = current.ConnectionID
+	if _, err := pinned.Access(context.Background()); err != nil {
+		t.Fatalf("the pinned connection: %v", err)
+	}
+	other := f.manager(f.open())
+	other.Connection = "a-connection-since-replaced"
+	if token, err := other.Access(context.Background()); !errors.Is(err, proxy.ErrAccountChanged) || token != "" {
+		t.Errorf("got %q, %v; want ErrAccountChanged", token, err)
 	}
 }

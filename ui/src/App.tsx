@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AccountsPage } from "./Accounts";
 import { ActivityPage } from "./Activity";
+import { GuidePage } from "./Guide";
 import { APIError, eventsURL, getAccounts, getDoctor, getSetup, type Account, type DoctorCheck, type DoctorReport, type Setup } from "./api";
+import { ToolsPage } from "./Tools";
 import { Wizard } from "./Wizard";
 
 type Session = "loading" | "failed" | "live" | "needed" | "ended";
@@ -141,9 +143,12 @@ function useOverview(): Overview {
   return { ...state, reload: () => void load(false) };
 }
 
-type Page = "overview" | "accounts" | "activity";
+const pages = ["overview", "accounts", "activity", "tools", "guide"] as const;
+type Page = (typeof pages)[number];
 
-const pageOf = (hash: string): Page => (hash === "#accounts" ? "accounts" : hash === "#activity" ? "activity" : "overview");
+const pageOf = (hash: string): Page => pages.find((page) => `#${page}` === hash) ?? "overview";
+const hashOf = (page: Page) => (page === "overview" ? "" : `#${page}`);
+const titleOf = (page: Page) => page[0]!.toUpperCase() + page.slice(1);
 
 // usePage follows the page named in the URL's hash, so a reload or a link opens the same page.
 function usePage(): [Page, (page: Page) => void] {
@@ -154,7 +159,7 @@ function usePage(): [Page, (page: Page) => void] {
     return () => window.removeEventListener("hashchange", follow);
   }, []);
   const go = useCallback((next: Page) => {
-    window.location.hash = next === "overview" ? "" : `#${next}`;
+    window.location.hash = hashOf(next);
     setPage(next);
   }, []);
   return [page, go];
@@ -240,15 +245,11 @@ export function App() {
         </h1>
         {live && !wizard && (
           <nav className="tabs">
-            <a href="#" aria-current={page === "overview" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("overview"))}>
-              Overview
-            </a>
-            <a href="#accounts" aria-current={page === "accounts" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("accounts"))}>
-              Accounts
-            </a>
-            <a href="#activity" aria-current={page === "activity" ? "page" : undefined} onClick={(e) => (e.preventDefault(), go("activity"))}>
-              Activity
-            </a>
+            {pages.map((name) => (
+              <a key={name} href={hashOf(name) || "#"} aria-current={page === name ? "page" : undefined} onClick={(e) => (e.preventDefault(), go(name))}>
+                {titleOf(name)}
+              </a>
+            ))}
           </nav>
         )}
         {live && <span className={`pill ${overview.connected ? "pill-live" : "pill-off"}`}>{overview.connected ? "Live" : "Reconnecting"}</span>}
@@ -293,6 +294,15 @@ function body(overview: Overview, page: Page, secretsAllowed: boolean) {
       </>
     );
   }
+  if (page === "tools") {
+    return (
+      <>
+        {overview.error && <p className="banner banner-fail">{overview.error}</p>}
+        <ToolsPage accounts={overview.accounts ?? []} />
+      </>
+    );
+  }
+  if (page === "guide") return <GuidePage />;
   if (page === "accounts") {
     return (
       <>

@@ -37,6 +37,10 @@ type CallOptions struct {
 	Force   bool
 	Status  func(status int)
 	Notices io.Writer
+	// Reply, when set, keeps the response for showing; nothing is then written to Call's writer.
+	Reply *Reply
+	// Connection, when set, is the connection a person confirmed; the call is refused if the account names another.
+	Connection string
 }
 
 // BodySource yields the request body, at most limit bytes; the service never reads stdin or local files itself.
@@ -169,13 +173,20 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		calls.aimAt(a.catalog, target)
 		err = proxy.CheckTarget(provider.API, target, s.d.LoopbackProviders)
 	}
-	if err != nil {
-		failure := requestFailure(err)
-		calls.refuse(ctx, a.catalog, target, f.Path, failure)
-		return nil, failure
+	var refusal *Error
+	switch {
+	case err != nil:
+		refusal = requestFailure(err)
+	case f.Connection != "" && f.Connection != acct.ConnectionID:
+		refusal = connectionChanged(acct)
+	}
+	if refusal != nil {
+		calls.refuse(ctx, a.catalog, target, f.Path, refusal)
+		return nil, refusal
 	}
 
-	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct, Now: s.now}
+	tokens := &proxy.TokenManager{Store: a.store, Client: s.d.HTTPClient, Provider: provider, Account: acct,
+		Connection: f.Connection, Now: s.now}
 	calls.obtained = tokens.Obtained
 	token, err := tokens.Access(ctx)
 	if err != nil {
@@ -193,11 +204,17 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		Renewer: tokens, Now: s.now, Sleep: s.d.Sleep,
 	}
 	resp, err := engine.Do(ctx, proxy.Request{Method: req.method, URL: target, Header: req.header, Body: req.body}, token)
+	attempted, sent := errors.AsType[*proxy.Attempted](err)
+	if f.Reply != nil {
+		f.Reply.Sent = err == nil || sent
+	}
 	if err != nil {
 		failure := callFailure(acct, provider, err)
-		attempted, sent := errors.AsType[*proxy.Attempted](err)
 		if sent && answered(attempted.Attempts) {
 			calls.finishUnread(ctx, attempted.Status, attempted.Attempts, failure)
+			if f.Reply != nil {
+				calls.showUnread(ctx, f.Reply, target, attempted.Status)
+			}
 			s.recordCall(ctx, f.Notices, a.store, acct, req.method, attempted.Status)
 		} else if sent {
 			calls.fail(ctx, failure, attempted.Status, attempted.Attempts)
@@ -214,13 +231,51 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 	s.recordCall(ctx, f.Notices, a.store, acct, req.method, resp.Status)
 	body := captureBody(resp, req.out != nil && resp.Status >= 200 && resp.Status <= 299)
 	resp.Body = body
-	saved, err := deliver(ctx, w, req.method, resp, req.out)
+	var saved *SavedFile
+	if f.Reply != nil {
+		err = f.Reply.receive(ctx, req.method, resp)
+	} else {
+		saved, err = deliver(ctx, w, req.method, resp, req.out)
+	}
 	failure := sealCallError(ctx, err)
 	calls.finish(ctx, resp, body, failure)
+	if f.Reply != nil {
+		calls.show(ctx, f.Reply, target, resp, body, failure)
+	}
 	if failure != nil {
 		return saved, failure
 	}
 	return saved, nil
+}
+
+func connectionChanged(acct vault.Account) *Error {
+	return &Error{Code: "account-changed", Exit: ExitUsage, Message: fmt.Sprintf(
+		"%s:%s no longer names the connection that was confirmed; nothing was sent, so review the call again", acct.Provider, acct.Alias)}
+}
+
+// Connected is the connection an alias names now, and who the account of it is.
+type Connected struct {
+	ID       string
+	Identity string
+}
+
+// Connection is the one a call to app with alias would use now.
+func (s *Service) Connection(ctx context.Context, app, alias string) (Connected, error) {
+	open := s.openAccountSession
+	if s.d.ReadOnly {
+		open = s.openReadingSession
+	}
+	a, err := open(ctx)
+	if err != nil {
+		return Connected{}, err
+	}
+	defer a.store.Close()
+	provider, err := a.app(ctx, app, alias)
+	if err != nil {
+		return Connected{}, err
+	}
+	acct, err := a.callAccount(ctx, provider, alias)
+	return Connected{ID: acct.ConnectionID, Identity: acct.Identity}, err
 }
 
 // answered reports a call whose last attempt got a response, such as a 401 that could not be renewed or a

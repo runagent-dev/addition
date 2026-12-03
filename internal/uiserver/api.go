@@ -26,6 +26,10 @@ var errSessionEnded = errors.New("session ended")
 // client secret, because the service returns none.
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(r.URL.Path, "/api/v1/operations/") {
+		// Nothing has been sent to a provider until the call handler says otherwise.
+		w.Header().Set(notSentHeader, "1")
+	}
 	if r.URL.Path == "/api/v1/events" && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		writeAPIError(w, http.StatusBadRequest, "body-not-allowed", "the event stream takes no request body")
 		return
@@ -85,6 +89,12 @@ func (s *Server) routes(path string) (methods map[string]handler, found bool) {
 	}
 	if path == "/api/v1/log" || strings.HasPrefix(path, "/api/v1/log/") {
 		return s.logRoutes(path)
+	}
+	if path == "/api/v1/operations" || strings.HasPrefix(path, "/api/v1/operations/") {
+		return s.operationRoutes(path)
+	}
+	if path == "/api/v1/guide" || strings.HasPrefix(path, "/api/v1/guide/") {
+		return s.guideRoutes(path)
 	}
 	return s.accountRoutes(path)
 }
@@ -183,16 +193,20 @@ func (s *Server) respondScrubbed(w http.ResponseWriter, r *http.Request, v any, 
 	respond(w, tree, nil)
 }
 
-// scrubError is err with every credential the vault holds, and also, replaced in its message.
+const withheldMessage = "the message is withheld: the vault's credentials could not be read to check it; run addition doctor in your terminal"
+
+// scrubError is err with every credential the vault holds, and also, replaced in its message. A message that
+// cannot be checked is withheld.
 func (s *Server) scrubError(r *http.Request, err error, also []string) error {
 	typed, ok := errors.AsType[*service.Error](err)
 	if !ok {
 		return err
 	}
 	scrubbed := *typed
-	scrubbed.Message = service.ScrubSecrets(scrubbed.Message, also...)
 	if stored, err := s.svc.Redactor(r.Context()); err == nil {
-		scrubbed.Message = stored(scrubbed.Message)
+		scrubbed.Message = stored(service.ScrubSecrets(scrubbed.Message, also...))
+	} else {
+		scrubbed.Message = withheldMessage
 	}
 	return &scrubbed
 }

@@ -105,6 +105,8 @@ export class APIError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    // notSent is the server's word that no provider received anything; without it, one may have.
+    readonly notSent = false,
   ) {
     super(message);
   }
@@ -131,8 +133,10 @@ async function request<T>(method: string, path: string, body?: unknown, backgrou
   const answer = await response.json().catch(() => null);
   if (!response.ok) {
     const error = answer?.error ?? {};
-    throw new APIError(response.status, error.code ?? "internal", error.message ?? `HTTP ${response.status}`);
+    const notSent = response.headers.get("Addition-Not-Sent") === "1";
+    throw new APIError(response.status, error.code ?? "internal", error.message ?? `HTTP ${response.status}`, notSent);
   }
+  if (answer === null && response.status !== 204) throw new Error("The server's answer could not be read");
   return answer as T;
 }
 
@@ -272,3 +276,108 @@ export function logPath(filters: LogFilters, cursor?: string): string {
 export const getLog = (filters: LogFilters, cursor?: string, background = false) => getJSON<LogPage>(logPath(filters, cursor), background);
 export const getCall = (id: string, background = false) => getJSON<CallDetail>(`/api/v1/log/${encodeURIComponent(id)}`, background);
 export const verifyLog = () => getJSON<Verification>("/api/v1/log/verify", false);
+
+export type Effect = "read" | "write" | "destructive";
+
+export interface SearchResult {
+  op: string;
+  app: string;
+  summary: string;
+  effect: Effect;
+  method: string;
+  path: string;
+  required: string[];
+}
+
+export interface AppCount {
+  app: string;
+  operations: number;
+  effects: Partial<Record<Effect, number>>;
+}
+
+export interface SearchOutput {
+  query: string;
+  total: number;
+  results: SearchResult[];
+  truncated?: boolean;
+  apps?: AppCount[];
+}
+
+export interface OperationParam {
+  name: string;
+  in: "path" | "query";
+  type: string;
+  required: boolean;
+  default?: string;
+  enum?: string[];
+  pattern?: string;
+  description?: string;
+}
+
+export interface Operation {
+  op: string;
+  app: string;
+  summary: string;
+  method: string;
+  path: string;
+  effect: Effect;
+  scopes_any_of: string[];
+  params: OperationParam[];
+  // The body's keys are capitalised, as `addition describe` prints them.
+  body?: { Schema: string; Fields?: { Name: string; Type: string }[] };
+  upload_path?: string;
+  call: string;
+  docs?: string;
+}
+
+export interface OperationForm {
+  account: string;
+  params: Record<string, string[]>;
+  body?: string;
+}
+
+export interface Preview {
+  op: string;
+  app: string;
+  account: string;
+  identity: string;
+  effect: Effect;
+  method: string;
+  url: string;
+  body?: string;
+  connection: string;
+  digest: string;
+}
+
+export interface CallResult {
+  request: { method: string; url: string };
+  status: number;
+  headers?: HeaderMap;
+  body?: { text?: string; bytes: number; binary?: boolean; truncated?: boolean; shown_bytes?: number; partial?: boolean };
+  error?: { code: string; message: string };
+  notices?: string[];
+}
+
+export function searchOperations(q: string, app: string, effect: string): Promise<SearchOutput> {
+  const query = new URLSearchParams();
+  if (q.trim()) query.set("q", q.trim());
+  if (app) query.set("app", app);
+  if (effect) query.set("effect", effect);
+  const text = query.toString();
+  return getJSON<SearchOutput>(text ? `/api/v1/operations?${text}` : "/api/v1/operations", false);
+}
+
+const operationPath = (id: string) => `/api/v1/operations/${encodeURIComponent(id)}`;
+export const getOperation = (id: string) => getJSON<Operation>(operationPath(id), false);
+export const previewOperation = (id: string, form: OperationForm) => request<Preview>("POST", `${operationPath(id)}/preview`, form);
+export type Confirmation = Pick<Preview, "connection" | "digest">;
+export const callOperation = (id: string, form: OperationForm & Partial<Confirmation> & { confirm?: boolean }) =>
+  request<CallResult>("POST", `${operationPath(id)}/call`, form);
+
+export interface Guide {
+  index: string;
+  topics: { id: string; summary: string; command: string }[];
+}
+
+export const getGuide = () => getJSON<Guide>("/api/v1/guide", false);
+export const getGuideTopic = (id: string) => getJSON<{ id: string; body: string }>(`/api/v1/guide/${encodeURIComponent(id)}`, false);

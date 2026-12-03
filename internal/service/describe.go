@@ -39,17 +39,25 @@ type DescribeOutput struct {
 
 // Describe shows the operation id names, offline, with the `addition call` that runs it.
 func (s *Service) Describe(id string) (DescribeOutput, error) {
-	index, err := s.loadOperationIndex()
+	entry, err := s.findOperation(id)
 	if err != nil {
 		return DescribeOutput{}, err
 	}
+	return describeEntry(s, entry), nil
+}
+
+func (s *Service) findOperation(id string) (opsearch.Entry, error) {
+	index, err := s.loadOperationIndex()
+	if err != nil {
+		return opsearch.Entry{}, err
+	}
 	entry, ok := index.Find(id)
 	if !ok {
-		return DescribeOutput{}, &Error{Code: "unknown-operation", Exit: ExitUsage, Message: fmt.Sprintf(
+		return opsearch.Entry{}, &Error{Code: "unknown-operation", Exit: ExitUsage, Message: fmt.Sprintf(
 			"unknown operation %q; closest: %s; find one with `addition search <words>`",
 			id, strings.Join(index.Nearest(id, 3), ", "))}
 	}
-	return describeEntry(s, entry), nil
+	return entry, nil
 }
 
 func describeEntry(s *Service, e opsearch.Entry) DescribeOutput {

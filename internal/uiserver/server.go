@@ -4,6 +4,7 @@ package uiserver
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -24,11 +25,13 @@ import (
 const (
 	// maxRequestBody bounds a request body; the largest a route takes is an uploaded client_secret.json.
 	maxRequestBody     = 64 << 10
-	requestReadTimeout = 10 * time.Second
 	cookiePrefix       = "addition_session_"
 	defaultIdleTimeout = 30 * time.Minute
 	defaultCodeTTL     = 5 * time.Minute
 )
+
+// requestReadTimeout bounds how long a client may take to send a request; a variable for tests.
+var requestReadTimeout = 10 * time.Second
 
 // Config is one UI server. The server never decides who is human: whoever launches it holds its secret and
 // hands out login links.
@@ -69,6 +72,7 @@ func (c Config) withDefaults() Config {
 	c.Service.Terminal = nil
 	c.Service.OpenBrowser = nil
 	c.Service.OpenPage = nil
+	c.Service.Caller = uiCaller
 	return c
 }
 
@@ -90,6 +94,12 @@ type Server struct {
 	// streams counts the open event streams, each holding a vault watcher, so stopping can wait for them.
 	streams     atomic.Int64
 	streamsDone sync.WaitGroup
+	// calls counts the "Try it" calls in flight; stopping ends when the server does, and ends them.
+	calls     sync.WaitGroup
+	stopping  context.Context
+	stopCalls context.CancelFunc
+	// digestKey signs preview digests, so only this launch's preview can issue one.
+	digestKey []byte
 	// lastCallLogRow reads the newest call-log row's id; tests make it fail.
 	lastCallLogRow func(context.Context) (int64, error)
 }
@@ -110,6 +120,9 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 		instanceID: instanceID(secret),
 	}
 	s.authorizations = newAuthorizations(s.now)
+	s.stopping, s.stopCalls = context.WithCancel(context.Background())
+	s.digestKey = make([]byte, sha256.Size)
+	_, _ = rand.Read(s.digestKey) // never fails
 	s.lastCallLogRow = s.svc.LastCallLogRow
 	// Reads never upgrade the vault, so the server does it once now; one that fails shows on the pages.
 	_ = s.svc.PrepareVault(context.Background())
@@ -127,8 +140,11 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	return s, nil
 }
 
-// Close releases what the server's service keeps open between requests.
-func (s *Server) Close() { s.svc.Close() }
+// Close ends the calls in flight and releases what the server's service keeps open between requests.
+func (s *Server) Close() {
+	s.stopCalls()
+	s.svc.Close()
+}
 
 // hostname is the canonical name in a Host header or allow-list entry: lower case, without port, brackets or
 // trailing dot, and an IP in its compressed form.

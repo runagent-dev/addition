@@ -66,6 +66,7 @@ code {
 
 main {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -202,6 +203,7 @@ a {
 
 .topbar .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-right: auto;
 }
@@ -513,4 +515,95 @@ button:disabled {
   .facts dd {
     margin-bottom: 4px;
   }
+}
+
+textarea {
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  color: inherit;
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+fieldset.form {
+  border: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.response pre,
+.confirm pre,
+.guide-text pre {
+  margin: 0;
+  padding: 8px;
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.response h4 {
+  font-size: 0.9rem;
+  margin: 12px 0 4px;
+}
+
+.confirm,
+.response {
+  margin-top: 12px;
+}
+
+.topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.topics [aria-current="page"] {
+  border-color: var(--accent);
+}
+
+.guide-text {
+  overflow-wrap: anywhere;
+}
+
+.guide-text pre {
+  margin: 0 0 12px;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  margin-bottom: 12px;
+}
+
+.table-scroll table {
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.table-scroll th,
+.table-scroll td {
+  border: 1px solid var(--line);
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  min-width: 8rem;
 }
