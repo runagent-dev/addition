@@ -29,7 +29,7 @@ type ListenOptions struct {
 	TLSCert    string
 	TLSKey     string
 	PlainHTTP  bool
-	// MaxConns and MaxConnsPerIP cap open connections, in all and from one address; zero takes the default.
+	// MaxConns and MaxConnsPerIP cap open connections, in all and from one address (an IPv6 /64); zero takes the default.
 	MaxConns      int
 	MaxConnsPerIP int
 	// WriteTimeout bounds a request from its headers to its answer's last byte; zero takes a minute.
@@ -178,6 +178,7 @@ func (l *limitListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		ip = addressGroup(ip)
 		l.mu.Lock()
 		if l.open >= l.max || l.byIP[ip] >= l.perIP {
 			l.mu.Unlock()

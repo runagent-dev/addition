@@ -160,6 +160,21 @@ func (g thinClientGuard) ExecContext(ctx context.Context, query string, args ...
 	return res, err
 }
 
+// historyTables keep what a vault once held or did, tokens included, after the accounts are gone.
+var historyTables = []string{"sync_ops", "sync_conflicts", "credential_history", "client_history",
+	"home_refresh_tokens", "upgrade_parked", "call_log"}
+
+// HasHistory reports a vault that has held an account or recorded a call.
+func (o ops) HasHistory(ctx context.Context) (bool, error) {
+	for _, table := range historyTables {
+		var used bool
+		if err := o.q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+table+`)`).Scan(&used); err != nil || used {
+			return used, err
+		}
+	}
+	return false, nil
+}
+
 // LocalState is what a data dir holds of its own, read without the master key.
 type LocalState struct {
 	Initialized  bool
@@ -169,6 +184,8 @@ type LocalState struct {
 	RemoteMarked bool
 	// Broker says `addition serve` has run on it.
 	Broker bool
+	// History says it once held an account or recorded a call.
+	History bool
 }
 
 // Empty reports a data dir with no account, OAuth client, sync group or broker, which may become a thin client's.
@@ -233,6 +250,16 @@ func inspect(ctx context.Context, db *sql.DB) (LocalState, error) {
 		return state, err
 	}
 	broker, err := count("broker_state", `SELECT count(*) FROM broker_state WHERE key = 'identity'`)
+	if err != nil {
+		return state, err
+	}
 	state.Initialized, state.RemoteMarked, state.Synced, state.Broker = vaultID > 0, marked > 0, synced > 0, broker > 0
-	return state, err
+	for _, table := range historyTables {
+		rows, err := count(table, `SELECT EXISTS (SELECT 1 FROM `+table+`)`)
+		if err != nil {
+			return state, err
+		}
+		state.History = state.History || rows > 0
+	}
+	return state, nil
 }

@@ -82,13 +82,11 @@ func (a *accountSession) accountFor(ctx context.Context, provider *catalog.Provi
 
 // granted lists the accounts a grant covers, as they are now.
 func (a *accountSession) granted(ctx context.Context, g *Grant) ([]vault.Account, error) {
-	accts, err := a.store.ListAccounts(ctx, "")
+	accts, err := a.store.AccountsByRecord(ctx, g.Accounts)
 	if err != nil {
 		return nil, vaultError(err)
 	}
-	return slices.DeleteFunc(accts, func(acct vault.Account) bool {
-		return !slices.Contains(g.Accounts, acct.RecordID) || !a.catalog.Connectable(acct.Provider)
-	}), nil
+	return slices.DeleteFunc(accts, func(acct vault.Account) bool { return !a.catalog.Connectable(acct.Provider) }), nil
 }
 
 // grantedCallAccount is callAccount among the granted accounts of app alone.
@@ -199,7 +197,15 @@ func (l *callLog) withholdSecrets(ctx context.Context, f *Forward, failure *Erro
 	if f.File != nil {
 		parts = append(parts, f.File.Body, []byte(f.File.ContentType))
 	}
-	clean := !slices.ContainsFunc(parts, secrets.appearsIn)
+	clean := true
+	for _, part := range parts {
+		found, err := secrets.appearsIn(ctx, part)
+		if err != nil {
+			f.stdout.data, f.File = nil, nil
+			return interrupted() // not checked to the end, so nothing is passed on
+		}
+		clean = clean && !found
+	}
 	if clean && !l.unsure {
 		return failure
 	}

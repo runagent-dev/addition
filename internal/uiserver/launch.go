@@ -55,6 +55,7 @@ type instanceInfo struct {
 	Port       int      `json:"port"`
 	AllowHosts []string `json:"allow_hosts"`
 	HTTPSProxy bool     `json:"https_proxy"`
+	OnlyHost   bool     `json:"only_host"`
 }
 
 // Instance is a running UI server: this process's own, or the one another launch already started.
@@ -150,6 +151,7 @@ func (i *Instance) findRunning(ctx context.Context) bool {
 	}
 	running := i.cfg
 	running.Host, running.Port, running.AllowHosts, running.HTTPSProxy = info.Host, info.Port, info.AllowHosts, info.HTTPSProxy
+	running.OnlyHost = info.OnlyHost
 	i.ignored = differentSettings(i.cfg, running)
 	i.baseURL, i.secret, i.cfg = info.URL, secret, running
 	return true
@@ -256,7 +258,8 @@ func (i *Instance) start(ctx context.Context, cfg Config) error {
 	i.baseURL = "http://" + i.listener.Addr().String()
 	port := i.listener.Addr().(*net.TCPAddr).Port
 	info, _ := json.Marshal(instanceInfo{PID: os.Getpid(), URL: i.baseURL, Instance: i.server.instanceID, Secret: hex.EncodeToString(i.secret),
-		Host: hostname(cfg.Host), Port: port, AllowHosts: normalizedHosts(cfg.AllowHosts), HTTPSProxy: cfg.HTTPSProxy})
+		Host: hostname(cfg.Host), Port: port, AllowHosts: normalizedHosts(cfg.AllowHosts), HTTPSProxy: cfg.HTTPSProxy,
+		OnlyHost: cfg.OnlyHost})
 	if err := writePrivateFile(filepath.Join(i.home, infoFile), info); err != nil {
 		return unavailable("cannot record the running UI in the data dir")
 	}

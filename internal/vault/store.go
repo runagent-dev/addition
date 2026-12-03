@@ -320,9 +320,23 @@ func (o ops) GetAccount(ctx context.Context, provider, alias string) (Account, e
 
 // ListAccounts returns accounts ordered by provider then alias; an empty provider lists all.
 func (o ops) ListAccounts(ctx context.Context, provider string) ([]Account, error) {
-	rows, err := o.q.QueryContext(ctx,
-		`SELECT `+accountColumns+` FROM accounts WHERE ? = '' OR provider = ? ORDER BY provider, alias`,
-		provider, provider)
+	return o.accounts(ctx, `? = '' OR provider = ?`, provider, provider)
+}
+
+// AccountsByRecord returns the accounts with those record ids, ordered the same; no other account is read.
+func (o ops) AccountsByRecord(ctx context.Context, records []string) ([]Account, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(records))
+	for i, record := range records {
+		args[i] = record
+	}
+	return o.accounts(ctx, `record_id IN (?`+strings.Repeat(`, ?`, len(records)-1)+`)`, args...)
+}
+
+func (o ops) accounts(ctx context.Context, where string, args ...any) ([]Account, error) {
+	rows, err := o.q.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE `+where+` ORDER BY provider, alias`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +49,9 @@ var clientNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$
 
 // clientRecord is a broker client as the vault seals it.
 type clientRecord struct {
-	ID       string   `json:"id"`
+	ID string `json:"id"`
+	// Serial tells one grant from a later one to the same key.
+	Serial   string   `json:"serial"`
 	Name     string   `json:"name"`
 	Key      []byte   `json:"key"`
 	Accounts []string `json:"accounts"`
@@ -61,6 +64,12 @@ type clientRecord struct {
 	CreatedAt  time.Time `json:"created_at"`
 	// ExpiresAt is zero for a client that lasts until removed.
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func newSerial() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // never fails
+	return hex.EncodeToString(b[:])
 }
 
 func (c clientRecord) expired(now time.Time) bool {
@@ -153,6 +162,14 @@ func (s *Service) PrepareBroker(ctx context.Context, publicURL string) error {
 	}
 	defer st.Close()
 	return txError(st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		// Checked under the write lock: a `remote login` may have finished since the command started.
+		keys, err := tx.BrokerKeys(ctx, vault.BrokerState)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(keys, stateRemote) {
+			return errLoggedIn
+		}
 		_, found, err := tx.BrokerValue(ctx, vault.BrokerState, stateIdentity)
 		if err != nil {
 			return err
@@ -389,7 +406,7 @@ func (in *inviteSession) issue(ctx context.Context, o BrokerInviteOptions) (*Bro
 	}
 	remote := brokerchan.Remote{URL: in.url, Broker: in.keys.Identity(), Key: key}
 	record := clientRecord{
-		ID: remote.ClientID(), Name: o.Name, Key: key.Public().(ed25519.PublicKey), Accounts: in.grant,
+		ID: remote.ClientID(), Serial: newSerial(), Name: o.Name, Key: key.Public().(ed25519.PublicKey), Accounts: in.grant,
 		Unattended: true, SingleUse: !o.Reusable, CreatedAt: in.s.now().UTC(), ExpiresAt: in.s.now().Add(o.Expires).UTC(),
 	}
 	record.Name = defaultName(record.Name, record.ID)
@@ -560,11 +577,15 @@ func accountNames(ctx context.Context, st *vault.Store) (map[string]string, erro
 	if err != nil {
 		return nil, vaultError(err)
 	}
+	return namesByRecord(accts), nil
+}
+
+func namesByRecord(accts []vault.Account) map[string]string {
 	names := map[string]string{}
 	for _, a := range accts {
 		names[a.RecordID] = a.Provider + ":" + a.Alias
 	}
-	return names, nil
+	return names
 }
 
 // grantedNames are the accounts of a grant that still exist.

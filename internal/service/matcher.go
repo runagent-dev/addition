@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -420,60 +421,92 @@ func (a *automaton) scan(f *findings, s stream, at int) {
 // maxEscape is longer than any escape: a JSON surrogate pair takes 12 bytes.
 const maxEscape = 12
 
+// scanSlice is how many bytes appearsIn reads between looks at whether it was cancelled.
+const scanSlice = 64 << 10
+
 // appearsIn reports a text that spells a secret, as redact finds them, decoding it byte by byte so that
-// nothing the size of the text is ever allocated.
-func (m *secretMatcher) appearsIn(text []byte) bool {
+// nothing the size of the text is ever allocated. It fails only when ctx ends first.
+func (m *secretMatcher) appearsIn(ctx context.Context, text []byte) (bool, error) {
 	if m == nil {
-		return false
-	}
-	depth := 0
-	if bytes.IndexByte(text, '%') >= 0 || bytes.IndexByte(text, '\\') >= 0 {
-		depth = decodeDepth
+		return false, nil
 	}
 	found := false
-	root := newLayer(m.exact, depth, &found)
-	for _, c := range text {
+	root := newLayer(m.exact, decodeDepth, &found)
+	for i, c := range text {
+		if i%scanSlice == 0 && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		if root.write(c); found {
-			return true
+			return true, nil
 		}
 	}
 	root.close()
-	return found
+	return found, nil
 }
 
-// layer scans one reading of a text and feeds each further decoding of it.
+// layer scans one reading of a text and feeds each further decoding of it that may differ from it.
 type layer struct {
 	a       *automaton
 	state   int32
 	found   *bool
-	further []*unescaper
+	further []unescaper
 }
 
-func newLayer(a *automaton, depth int, found *bool) *layer {
-	l := &layer{a: a, found: found}
+func newLayer(a *automaton, depth int, found *bool) layer {
+	l := layer{a: a, found: found}
 	if depth > 0 {
 		for _, escapes := range []int{percentEscapes, jsonEscapes, percentEscapes | jsonEscapes} {
-			l.further = append(l.further, &unescaper{escapes: escapes, out: newLayer(a, depth-1, found)})
+			u := unescaper{escapes: escapes, out: newLayer(a, depth-1, found)}
+			// A decoding with further ones must also start for the escapes only they read.
+			u.wakes = escapes
+			if depth > 1 {
+				u.wakes = percentEscapes | jsonEscapes
+			}
+			l.further = append(l.further, u)
 		}
 	}
 	return l
 }
 
-func (l *layer) write(c byte) {
+func (l *layer) scan(c byte) {
 	l.state = l.a.step(l.state, l.a.fold[c])
 	if l.a.nodes[l.state].match > 0 {
 		*l.found = true
 	}
-	for _, u := range l.further {
+}
+
+// write scans c and passes it on. A decoding runs only from an escape marker until it reads like this layer
+// again; until then its state is this layer's.
+func (l *layer) write(c byte) {
+	before := l.state
+	l.scan(c)
+	for i := range l.further {
+		u := &l.further[i]
+		if !u.active {
+			if !(c == '%' && u.wakes&percentEscapes != 0 || c == '\\' && u.wakes&jsonEscapes != 0) {
+				continue
+			}
+			u.out.state = before
+		}
 		u.write(c)
+		u.active = u.n > 0 || u.out.state != l.state || u.out.decoding()
 	}
 }
 
-// close passes on, as written, an escape the end of the text cut.
+// decoding reports a further decoding that still differs from this layer.
+func (l *layer) decoding() bool {
+	return slices.ContainsFunc(l.further, func(u unescaper) bool { return u.active })
+}
+
+// close scans an escape the end of the text cut, as written; like redact, no further decoding reads it.
 func (l *layer) close() {
-	for _, u := range l.further {
+	for i := range l.further {
+		u := &l.further[i]
+		if !u.active {
+			continue
+		}
 		for _, c := range u.held[:u.n] {
-			u.out.write(c)
+			u.out.scan(c)
 		}
 		u.out.close()
 	}
@@ -481,10 +514,11 @@ func (l *layer) close() {
 
 // unescaper is decode over a stream: it holds only the escape it is in the middle of.
 type unescaper struct {
-	escapes int
-	out     *layer
-	held    [maxEscape]byte
-	n       int
+	escapes, wakes int
+	active         bool
+	out            layer
+	held           [maxEscape]byte
+	n              int
 }
 
 func (u *unescaper) write(c byte) {

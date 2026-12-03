@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -314,6 +315,7 @@ func (b *brokerHarness) pair(c *thinClient, o pairOptions) pairing {
 	client := c.deps
 	client.prompter = &scriptedPrompter{interactive: true, answers: []string{typed, o.clientTyped}}
 	var confirmOnce sync.Once
+	var polls atomic.Int32
 	client.sleep = func(ctx context.Context, _ time.Duration) error {
 		confirmOnce.Do(func() {
 			if o.beforeConfirm != nil {
@@ -323,6 +325,9 @@ func (b *brokerHarness) pair(c *thinClient, o pairOptions) pairing {
 		requestOnce.Do(func() { close(requested) })
 		select {
 		case <-inviteDone:
+			if polls.Add(1) > 1 {
+				b.clock.Advance(time.Minute) // still waiting after the broker was done: the invite lapses
+			}
 		case <-ctx.Done():
 		}
 		return ctx.Err()

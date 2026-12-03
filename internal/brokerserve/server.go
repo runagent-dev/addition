@@ -25,8 +25,8 @@ import (
 
 const (
 	// operationTimeout bounds one operation, its retries included; writeTimeout how long its answer may take to leave.
-	operationTimeout = 5 * time.Minute
-	writeTimeout     = time.Minute
+	operationTimeout = brokerchan.OperationTimeout
+	writeTimeout     = brokerchan.TransferTimeout
 	// ListenWriteTimeout is the listener's own bound on a whole request.
 	ListenWriteTimeout = operationTimeout + 2*writeTimeout
 	authFailureCost    = 5
@@ -119,7 +119,7 @@ func New(cfg Config) *Server {
 		operations: newPlaces(limits.InFlight, limits.PerClient), pairing: newPlaces(limits.Pairing, limits.PairingPerAddress),
 		address: netserve.NewRate(limits.PerSecond, limits.Burst, maxRateKeys),
 		clients: netserve.NewRate(limits.ClientPerSecond, limits.ClientBurst, maxRateKeys),
-		hosts:   map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true},
+		hosts:   map[string]bool{"localhost": true, "127.0.0.1": true}, // never [::1], the web UI's name
 	}
 	for _, h := range cfg.AllowHosts {
 		s.hosts[netserve.HostName(h)] = true
@@ -213,7 +213,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Set(brokerchan.HeaderSignature, base64.StdEncoding.EncodeToString(x.signature))
 	}
 	if !x.read && r.ContentLength != 0 {
-		h.Set("Connection", "close") // refused before its body was read: never drain it
+		// Refused before its body was read: close, and let net/http drain none of it.
+		h.Set("Connection", "close")
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(x.answer)

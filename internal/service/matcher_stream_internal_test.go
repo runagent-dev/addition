@@ -1,10 +1,55 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"math/rand/v2"
 	"strings"
 	"testing"
 )
+
+func appears(t *testing.T, m *secretMatcher, text string) bool {
+	t.Helper()
+	found, err := m.appearsIn(context.Background(), []byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+func TestAppearsInStopsDecodingWhereRedactDoes(t *testing.T) {
+	matcher := newSecretMatcher([]string{"abcdefgh%"})
+	const text = "%2561bcdefgh%"
+	if matcher.redact(text) != text {
+		t.Fatalf("redact found a secret in %q", text)
+	}
+	if appears(t, matcher, text) {
+		t.Errorf("appearsIn decoded the cut escape of %q further than redact", text)
+	}
+}
+
+func TestAppearsInStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	text := []byte(strings.Repeat("%41", 1<<20))
+
+	if _, err := newSecretMatcher([]string{"a-secret-not-there"}).appearsIn(ctx, text); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestDecodersRestOncePastAnEscape(t *testing.T) {
+	m := newSecretMatcher([]string{"a-secret-not-there"})
+	found := false
+	root := newLayer(m.exact, decodeDepth, &found)
+	for _, c := range []byte(`one %41 escape 
+ then plain text`) {
+		root.write(c)
+	}
+	if root.decoding() {
+		t.Error("decoders kept running over plain text")
+	}
+}
 
 func TestAppearsInFindsWhatRedactFinds(t *testing.T) {
 	const secret = "ya29.tok/en+0001 é😀"
@@ -17,7 +62,7 @@ func TestAppearsInFindsWhatRedactFinds(t *testing.T) {
 		if matcher.redact(text) == text {
 			t.Fatalf("the case %q is not one redact finds", text)
 		}
-		if !matcher.appearsIn([]byte(text)) {
+		if !appears(t, matcher, text) {
 			t.Errorf("appearsIn missed %q", text)
 		}
 	}
@@ -38,11 +83,38 @@ func TestAppearsInFindsWhatRedactFinds(t *testing.T) {
 		if want {
 			found++
 		}
-		if got := matcher.appearsIn([]byte(text)); got != want {
+		if got := appears(t, matcher, text); got != want {
+			t.Fatalf("appearsIn(%q) = %v, redact found %v", text, got, want)
+		}
+	}
+	mixedEscapesAgree(t, random)
+	if found < 1000 {
+		t.Errorf("only %d random texts held the secret", found)
+	}
+}
+
+// mixedEscapesAgree compares the two matchers where escapes chain, are cut, and are part of a secret.
+func mixedEscapesAgree(t *testing.T, random *rand.Rand) {
+	t.Helper()
+	matcher := newSecretMatcher([]string{"abcab%", `ab\ncab`, "cabcab", "bc%41", `a\u00`})
+	pieces := []string{"a", "b", "c", "ab", "ca", "%", "%2", "%25", "%61", "%5C", "%5c", "%75", "u", "n", "0", "00", "61", `\`, `\u`, `\u00`,
+		`\u0025`, `\u005c`, `\u0061`, `\n`, "4", "1", "d83d", " ", " plain filler "}
+	found := 0
+	for range 200000 {
+		var b strings.Builder
+		for range 1 + random.IntN(16) {
+			b.WriteString(pieces[random.IntN(len(pieces))])
+		}
+		text := b.String()
+		want := matcher.redact(text) != text
+		if want {
+			found++
+		}
+		if got := appears(t, matcher, text); got != want {
 			t.Fatalf("appearsIn(%q) = %v, redact found %v", text, got, want)
 		}
 	}
 	if found < 1000 {
-		t.Errorf("only %d random texts held the secret", found)
+		t.Errorf("only %d mixed texts held a secret", found)
 	}
 }

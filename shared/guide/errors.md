@@ -59,7 +59,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `response-too-large` | 2 | Over 16 MiB through a broker: ask for less |
 | `broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` | 5 | Retry reads; before repeating a write, ask the user to check the broker's log |
 | `login-changed` | 2 | Another login replaced this one during `remote logout`; the newer one is kept |
-| `vault-not-empty`, `broker-not-configured`, `serve-running`, `unknown-client`, `client-exists`, `too-many-clients`, `invite-expired` | 2 | The user's broker setup: do what the message says |
+| `vault-not-empty`, `broker-not-configured`, `serve-running`, `ui-running`, `unknown-client`, `client-exists`, `too-many-clients`, `invite-expired` | 2 | The user's broker setup: do what the message says |
 | `broker-mismatch`, `invite-used`, `pairing-denied` | 6 | Pairing refused: the user makes a new invite on the broker |
 | `keychain-unavailable`, `no-master-key`, `wrong-master-key`, `invalid-master-key`, `key-file-unsupported` | 2 | Key problems: `addition guide troubleshooting` |
 | `insecure-key-file`, `insecure-home`, `relative-path`, `schema-too-new`, `invalid-account` | 2 | Fix permissions; absolute `ADDITION_HOME`; upgrade; `<app>:<alias>` |

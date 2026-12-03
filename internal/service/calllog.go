@@ -28,6 +28,12 @@ const MaxLoggedBody = 1 << 20
 
 const maxAgentName = 64
 
+// The most the log keeps of where a call came from.
+const (
+	maxCwd    = 4096
+	maxParent = 256
+)
+
 // redactLookahead is how far past the cap a body is still read, so a secret straddling the cap is seen whole.
 const redactLookahead = 64 << 10
 
@@ -316,7 +322,8 @@ func (l *callLog) sealed(event string, d CallDetails, secrets *secretMatcher) (v
 	}
 	d.Client = client
 	row.Host, row.ClaimedAgent = secrets.redact(row.Host), claimedAgent(l.caller.ClaimedAgent, secrets)
-	d.Path, d.Cwd, d.ParentProcess, d.Error = secrets.redact(d.Path), secrets.redact(d.Cwd), secrets.redact(d.ParentProcess), secrets.redact(d.Error)
+	d.Path, d.Error = secrets.redact(d.Path), secrets.redact(d.Error)
+	d.Cwd, d.ParentProcess = scrubShort(d.Cwd, maxCwd, secrets), scrubShort(d.ParentProcess, maxParent, secrets)
 	details, err := json.Marshal(d)
 	row.Details, row.Summary = details, summarize(d)
 	return row, err
@@ -469,6 +476,12 @@ func scrubCut(data []byte, complete bool, limit int, secrets *secretMatcher) ([]
 		data, truncated = []byte(trimmed), true
 	}
 	return data, truncated
+}
+
+// scrubShort is s scrubbed first and cut after, so a secret across the cut leaves no start of itself.
+func scrubShort(s string, limit int, secrets *secretMatcher) string {
+	kept, _ := scrubCut([]byte(s), true, limit, secrets)
+	return string(kept)
 }
 
 // trimPartialRune drops a rune the cap cut in half, so a truncated text body stays valid UTF-8.

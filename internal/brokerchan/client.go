@@ -30,8 +30,13 @@ var (
 	ErrResponse = errors.New("the answer did not come from the paired broker unchanged")
 )
 
-// requestTimeout outlasts the broker's own limit on one operation.
-const requestTimeout = 6 * time.Minute
+// The broker's deadlines: for one operation, and for a request body in or an answer out.
+const (
+	OperationTimeout = 5 * time.Minute
+	TransferTimeout  = time.Minute
+	// requestTimeout outlasts them all together, so a client does not give up on a call still running.
+	requestTimeout = OperationTimeout + 5*TransferTimeout
+)
 
 type ClientOptions struct {
 	// HTTPClient sends the requests; nil sends https through HTTPS_PROXY/NO_PROXY, loopback http through none.

@@ -416,6 +416,43 @@ func TestAClientIsRateLimited(t *testing.T) {
 	r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusTooManyRequests)
 }
 
+func TestASpentIdentityIsToldNothing(t *testing.T) {
+	for _, spender := range []string{"accounts.list", "status"} {
+		t.Run(spender, func(t *testing.T) {
+			r := newRig(t)
+			remote := r.client(func(o *service.BrokerInviteOptions) { o.Reusable = false })
+
+			r.wantStatus(r.post(r.seal(remote, spender)), http.StatusOK)
+
+			r.wantStatus(r.post(r.seal(remote, "status")), http.StatusUnauthorized)
+			r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusUnauthorized)
+		})
+	}
+}
+
+func TestARefusedBodyIsNeverDrained(t *testing.T) {
+	r := newRig(t)
+	address := strings.TrimPrefix(r.server.URL, "http://")
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	request := "POST " + brokerchan.RPCPath + " HTTP/1.1\r\nHost: " + address + "\r\nContent-Length: 1000\r\n\r\n"
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	answer, err := io.ReadAll(conn)
+
+	if err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 401") {
+		t.Errorf("the connection was held open for the unsent body: %q %v", answer, err)
+	}
+}
+
 func TestASingleUseIdentityWorksOnce(t *testing.T) {
 	r := newRig(t)
 	remote := r.client(func(o *service.BrokerInviteOptions) { o.Reusable = false })

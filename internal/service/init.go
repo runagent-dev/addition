@@ -21,10 +21,12 @@ func (s *Service) Init(ctx context.Context, opts vault.InitOptions) (vault.InitR
 	return res, nil
 }
 
-var vaultErrorCodes = []struct {
+type vaultErrorCode struct {
 	err  error
 	code string
-}{
+}
+
+var vaultErrorCodes = []vaultErrorCode{
 	{vault.ErrKeychainUnavailable, "keychain-unavailable"},
 	{vault.ErrNoMasterKey, "no-master-key"},
 	{vault.ErrWrongMasterKey, "wrong-master-key"},

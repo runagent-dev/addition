@@ -27,6 +27,15 @@ import (
 // serveLock keeps one `addition serve` per data dir.
 const serveLock = "serve.lock"
 
+// brokerUIHost is the web UI's name and the one name clients may not use: browsers send a cookie to every port
+// of its host, so a shared name would hand the UI session to the device listener or a proxy beside it.
+const brokerUIHost = "::1"
+
+func isBrokerUIHost(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr == netip.IPv6Loopback()
+}
+
 type serveOptions struct {
 	listen         string
 	publicURL      string
@@ -47,8 +56,9 @@ func newServeCmd(s *service.Service, d deps) *cobra.Command {
 			"--public-url is how clients reach it: https://… (behind `tailscale serve` or your TLS), or http on\n" +
 			"loopback. It listens on 127.0.0.1:8788 by default. Off loopback it needs --tls-cert/--tls-key, or\n" +
 			"--plain-http behind a TLS proxy or on an encrypted network.\n\n" +
-			"The web UI (activity, accounts, settings) runs beside it on this machine's loopback only; its single-use\n" +
-			"link goes to this terminal. Needs a person at a terminal. Ctrl-C stops it.",
+			"The web UI (activity, accounts, settings) runs beside it on http://[::1] only, a name clients may not use,\n" +
+			"so its session cookie never reaches the device listener; stop any `addition ui` first. Its single-use link\n" +
+			"goes to this terminal. Needs a person at a terminal. Ctrl-C stops it.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runServe(cmd.Context(), s, d, o, cmd.ErrOrStderr()) },
 	}
@@ -93,6 +103,9 @@ func (o *serveOptions) normalize() error {
 	}
 	if err := o.network.Normalize(); err != nil {
 		return usageError(strings.NewReplacer("--host", "--listen", "--port", "--listen's port").Replace(err.Error()))
+	}
+	if isBrokerUIHost(o.network.Host) || slices.ContainsFunc(o.network.AllowHosts, isBrokerUIHost) {
+		return usageError("[::1] is where the web UI answers, so clients cannot use it; use 127.0.0.1 or another name")
 	}
 	return nil
 }
@@ -182,13 +195,17 @@ func runServe(ctx context.Context, s *service.Service, d deps, o serveOptions, s
 
 // startBrokerUI runs the web UI on loopback beside the broker and returns what to tell the person about it.
 func startBrokerUI(ctx context.Context, d deps, port int) (string, func(), error) {
-	inst, err := uiserver.Launch(ctx, uiserver.Config{Service: d.serviceDeps(), Port: port})
+	if !hasIPv6Loopback(ctx) {
+		return "The web UI is off: it needs the IPv6 loopback [::1], which this machine does not have.\n", func() {}, nil
+	}
+	inst, err := uiserver.Launch(ctx, uiserver.Config{Service: d.serviceDeps(), Host: brokerUIHost, OnlyHost: true, Port: port})
 	if err != nil {
 		return "", nil, err
 	}
 	if !inst.Owned() {
 		inst.Close()
-		return "An `addition ui` already runs for this vault; run `addition ui` for a link to it.\n", func() {}, nil
+		return "", nil, &Error{Code: "ui-running", Exit: ExitUsage, Message: "stop the `addition ui` running for this vault, then " +
+			"start serve again: serve runs the UI itself, on a name the device listener cannot share"}
 	}
 	login, err := inst.NewLogin()
 	if err != nil {
@@ -206,6 +223,16 @@ func startBrokerUI(ctx context.Context, d deps, port int) (string, func(), error
 		cancel()
 		<-done
 	}, nil
+}
+
+func hasIPv6Loopback(ctx context.Context) bool {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", net.JoinHostPort(brokerUIHost, "0"))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
 }
 
 func newServeInviteCmd(s *service.Service) *cobra.Command {

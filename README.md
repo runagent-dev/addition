@@ -185,6 +185,9 @@ addition call gmail -a work GET /gmail/v1/users/me/profile # runs on the broker 
 addition remote logout                                     # or on the broker: addition serve clients remove <name>
 ```
 
+`serve` also prints a link to the web UI, which listens on `http://[::1]` only so that no client ever sees its
+session; stop a running `addition ui` before starting it.
+
 For CI, `addition serve invite --unattended --allow github:ci` prints a secret to set as `ADDITION_REMOTE`. It is
 good for one operation within 15 minutes unless you add `--reusable --expires 720h`.
 

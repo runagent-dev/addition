@@ -80,9 +80,9 @@ func (s *Service) SearchGranted(ctx context.Context, g *Grant, o SearchOptions) 
 	return searchIndex(index, o)
 }
 
-// grantedOperationIndex indexes catalog data alone; the grant only chooses which apps.
+// grantedOperationIndex indexes catalog data alone; the grant only chooses which apps, and nothing syncs.
 func (s *Service) grantedOperationIndex(ctx context.Context, g *Grant) (*opsearch.Index, error) {
-	a, err := s.openAccountSession(ctx)
+	a, err := s.openReadingSession(ctx)
 	if err != nil {
 		return nil, err
 	}

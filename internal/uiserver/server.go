@@ -43,6 +43,8 @@ type Config struct {
 	Port int
 	// AllowHosts are the names, besides loopback and Host, that browsers may use to reach the server.
 	AllowHosts []string
+	// OnlyHost answers to Host's name alone, so the session cookie is set for no other.
+	OnlyHost bool
 	// HTTPSProxy says an HTTPS proxy on an AllowHosts name, such as tailscale serve, fronts the server: pages come
 	// from https origins and cookies are Secure. Forwarded headers are never trusted either way.
 	HTTPSProxy  bool
@@ -131,6 +133,9 @@ func NewServer(cfg Config, secret []byte) (*Server, error) {
 	for _, h := range cfg.AllowHosts {
 		s.hosts[hostname(h)] = true
 		s.proxyNames[hostname(h)] = true
+	}
+	if cfg.OnlyHost {
+		s.hosts, s.proxyNames = map[string]bool{hostname(cfg.Host): true}, map[string]bool{}
 	}
 	assets := cfg.Assets
 	if assets == nil {

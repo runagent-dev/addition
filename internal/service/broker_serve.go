@@ -19,9 +19,9 @@ var (
 	ErrBrokerInviteUsed = errors.New("invite used")
 )
 
+var errBrokerStorage = errors.New("the broker's own storage failed")
+
 const (
-	maxCwd    = 4096
-	maxParent = 256
 	// nonceRetention is how long an accepted nonce is kept: past it the date window refuses the request itself.
 	nonceRetention = 2 * brokerchan.Window
 )
@@ -86,7 +86,7 @@ func (b *Broker) Pair(ctx context.Context, body []byte) (reply, signature []byte
 		case taken:
 			return ErrBrokerDenied
 		}
-		client := clientRecord{ID: id, Name: defaultName(invite.Name, id), Key: request.Key, Accounts: invite.Accounts,
+		client := clientRecord{ID: id, Serial: newSerial(), Name: defaultName(invite.Name, id), Key: request.Key, Accounts: invite.Accounts,
 			Pending: true, Invite: invite.ID, CreatedAt: b.s.now().UTC(), ExpiresAt: invite.Expires}
 		if err := writeRecord(ctx, tx, vault.BrokerClient, id, client); err != nil {
 			return err
@@ -146,9 +146,12 @@ func (b *Broker) Execute(ctx context.Context, access *BrokerAccess, body []byte)
 	defer one.s.Close()
 	response := one.run(ctx, client, request)
 	one.addSyncNotice(ctx, request.Op, &response)
+	if f := response.Error; f != nil && storageFailure(f.Code) {
+		return nil, nil, errBrokerStorage
+	}
 	// A client removed or expired while its operation ran gets nothing of it.
 	if request.Op != brokerchan.OpLogout {
-		switch err := b.live(client.ID)(context.WithoutCancel(ctx), b.store); {
+		switch err := b.live(client)(context.WithoutCancel(ctx), b.store); {
 		case errors.Is(err, errClientGone):
 			return nil, nil, ErrBrokerDenied
 		case err != nil:
@@ -156,6 +159,12 @@ func (b *Broker) Execute(ctx context.Context, access *BrokerAccess, body []byte)
 		}
 	}
 	return b.keys.SealResponse(nil, access.Header.Hash(), request.ReplyKey, response)
+}
+
+// storageFailure reports an error code that says the broker's own vault failed, not the request.
+func storageFailure(code string) bool {
+	return code == "vault" || code == "vault-busy" || code == "internal" ||
+		slices.ContainsFunc(vaultErrorCodes, func(c vaultErrorCode) bool { return c.code == code })
 }
 
 // forRequest is b with a service of its own, so one request's sync outcome is never another's.
@@ -188,7 +197,7 @@ func (b *Broker) addSyncNotice(ctx context.Context, op string, response *brokerc
 }
 
 // spend records the nonce, checks the client again and uses up a single-use identity, in one transaction.
-// status and logout cost nothing and are all an unconfirmed client may do.
+// logout costs nothing; it and status are all an unconfirmed client may do.
 func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string) (clientRecord, error) {
 	var client clientRecord
 	err := b.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
@@ -207,13 +216,12 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 		case !found || client.expired(b.s.now()):
 			return ErrBrokerDenied
 		}
-		if op == brokerchan.OpStatus || op == brokerchan.OpLogout {
+		switch {
+		case op == brokerchan.OpLogout || client.Pending && op == brokerchan.OpStatus:
 			return nil
-		}
-		if client.Pending || client.SingleUse && client.Used {
+		case client.Pending || client.SingleUse && client.Used:
 			return ErrBrokerDenied
-		}
-		if !client.SingleUse {
+		case !client.SingleUse:
 			return nil
 		}
 		client.Used = true
@@ -224,14 +232,14 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 
 var errClientGone = remoteDenied()
 
-// live fails once the client was removed or its time is over.
-func (b *Broker) live(id string) func(context.Context, BrokerReader) error {
+// live fails once the grant was removed or its time is over.
+func (b *Broker) live(granted clientRecord) func(context.Context, BrokerReader) error {
 	return func(ctx context.Context, r BrokerReader) error {
-		client, found, err := readRecord[clientRecord](ctx, r, vault.BrokerClient, id)
+		client, found, err := readRecord[clientRecord](ctx, r, vault.BrokerClient, granted.ID)
 		if err != nil {
 			return vaultError(err)
 		}
-		if !found || client.expired(b.s.now()) {
+		if !found || client.Serial != granted.Serial || client.expired(b.s.now()) {
 			return errClientGone
 		}
 		return nil
@@ -239,7 +247,7 @@ func (b *Broker) live(id string) func(context.Context, BrokerReader) error {
 }
 
 func (b *Broker) grant(client clientRecord) *Grant {
-	return &Grant{Client: LoggedClient{ID: client.ID, Name: client.Name}, Accounts: client.Accounts, Live: b.live(client.ID)}
+	return &Grant{Client: LoggedClient{ID: client.ID, Name: client.Name}, Accounts: client.Accounts, Live: b.live(client)}
 }
 
 // The longest arguments a client may send: all are far past any real one, and a refused call is logged.
@@ -254,15 +262,32 @@ var errLongArgument = &Error{Code: "bad-request", Exit: ExitUsage, Message: "an 
 
 type bounded interface{ tooLong() bool }
 
-type callArgs struct{ brokerchan.CallArgs }
+// argumentList refuses an over-long list by its spelling, before any of it is decoded.
+type argumentList []string
+
+func (l *argumentList) UnmarshalJSON(data []byte) error {
+	// JSON spells one byte with at most six.
+	if len(data) > 6*maxArgumentList+2 {
+		return errLongArgument
+	}
+	return json.Unmarshal(data, (*[]string)(l))
+}
+
+type callArgs struct {
+	brokerchan.CallArgs
+	Query   argumentList `json:"query,omitempty"`
+	Headers argumentList `json:"headers,omitempty"`
+}
 
 func (a *callArgs) tooLong() bool {
 	list := 0
-	for _, v := range slices.Concat(a.Query, a.Headers) {
-		if len(v) > maxArgumentText {
-			return true
+	for _, values := range []argumentList{a.Query, a.Headers} {
+		for _, v := range values {
+			if len(v) > maxArgumentText {
+				return true
+			}
+			list += len(v) + 1
 		}
-		list += len(v) + 1
 	}
 	return list > maxArgumentList || len(a.Path) > maxArgumentText ||
 		max(len(a.App), len(a.Account), len(a.Method)) > maxArgumentName
@@ -272,7 +297,10 @@ type refArgs struct{ brokerchan.RefArgs }
 
 func (a *refArgs) tooLong() bool { return len(a.Ref) > maxArgumentName }
 
-type checkArgs struct{ brokerchan.CheckArgs }
+type checkArgs struct {
+	brokerchan.CheckArgs
+	Refs argumentList `json:"refs,omitempty"`
+}
 
 // tooLong also keeps `accounts check` to the one account the command takes.
 func (a *checkArgs) tooLong() bool {
@@ -342,6 +370,9 @@ func decodeArgs(raw json.RawMessage, args bounded) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(args); err != nil {
+		if errors.Is(err, errLongArgument) {
+			return errLongArgument
+		}
 		return usageError("the request's arguments are not understood; is the client newer than the broker?")
 	}
 	if args.tooLong() {
@@ -351,14 +382,14 @@ func decodeArgs(raw json.RawMessage, args bounded) error {
 }
 
 func (b *Broker) status(ctx context.Context, client clientRecord) (brokerchan.Status, error) {
-	names, err := accountNames(ctx, b.store)
-	if err != nil {
-		return brokerchan.Status{}, err
-	}
 	if client.Pending {
 		return brokerchan.Status{State: brokerchan.StatePending, Accounts: []string{}}, nil
 	}
-	return brokerchan.Status{State: brokerchan.StateActive, Accounts: grantedNames(client.Accounts, names)}, nil
+	accts, err := b.store.AccountsByRecord(ctx, client.Accounts)
+	if err != nil {
+		return brokerchan.Status{}, vaultError(err)
+	}
+	return brokerchan.Status{State: brokerchan.StateActive, Accounts: grantedNames(client.Accounts, namesByRecord(accts))}, nil
 }
 
 // call is `addition call` for a client: the same engine and call log, its output held for sealing.
@@ -386,10 +417,9 @@ func (b *Broker) call(ctx context.Context, grant *Grant, request brokerchan.Requ
 	return response
 }
 
-// reportedCaller is what the client says about who ran it, bounded; the log scrubs it like any caller.
+// reportedCaller is what the client says about who ran it; the log scrubs and bounds it like any caller.
 func reportedCaller(c brokerchan.Caller) *Caller {
-	cut := func(s string, limit int) string { return s[:min(len(s), limit)] }
-	return &Caller{ClaimedAgent: cut(c.Agent, maxCwd), Cwd: cut(c.Cwd, maxCwd), ParentProcess: cut(c.Parent, maxParent), ParentPID: c.PID}
+	return &Caller{ClaimedAgent: c.Agent, Cwd: c.Cwd, ParentProcess: c.Parent, ParentPID: c.PID}
 }
 
 // passedOn are the errors whose text is the same on the broker as it would be on the client's own machine and
@@ -402,7 +432,7 @@ var passedOn = map[string]bool{
 	"refresh-owned-elsewhere": true, "no-refresh-token": true, "not-connected": true, "no-oauth-client": true,
 	"revocation-in-progress": true, "refresh-rejected": true, "network": true, "upstream-error": true,
 	"unsupported-encoding": true, "binary-response": true, "credential-echo": true, "response-too-large": true,
-	"interrupted": true, "log-unavailable": true, "log-tampered": true, "vault-busy": true, "unknown-operation": true,
+	"interrupted": true, "log-unavailable": true, "log-tampered": true, "unknown-operation": true,
 	"remote-denied": true, "not-allowed": true,
 }
 
