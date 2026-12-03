@@ -182,6 +182,7 @@ surface. Every answer passes the credential scrubber like any other route.
   `truncated` with `shown_bytes`. An unknown id is a `404`.
 - `GET /api/v1/log/verify`: `{"ok":true,"rows":n}`, or `{"ok":false,"problem":"…"}` for a tampered log.
 - Live tail: the event stream sends `call-log` after a commit that added call-log rows, beside the usual `change`.
+  Loading older calls turns live tail off, since a refresh replaces the list with the newest page.
 - Bodies are rendered as text only; nothing logged is ever parsed as markup.
 - The server's reads open the vault read-only (no migration, pruning, classification or file removal); it applies
   those once when it starts. Reads leave out calls past the retention that are not pruned yet.

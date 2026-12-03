@@ -218,24 +218,27 @@ func (s *Service) CallLogPage(ctx context.Context, f LogFilter) (LogPage, error)
 	q.Events = []string{vault.CallStarted, vault.CallRefused, vault.CallFinished, vault.CallFailed}
 	var page LogPage
 	err = l.store.ReadCallLog(ctx, func(v vault.CallLogView) error {
-		calls, err := l.listCalls(ctx, v, q, matches, limit+1)
+		var late []listedCall
+		var err error
+		if f.Before > 0 && f.Seen > 0 {
+			if late, err = l.closedAfterTheirStartWasPurged(ctx, v, f, matches); err != nil {
+				return err
+			}
+		}
+		// Late calls take places on this page; at least one older call keeps the cursor moving.
+		room := max(limit-len(late), 1)
+		calls, err := l.listCalls(ctx, v, q, matches, room+1)
 		if err != nil {
 			return err
 		}
-		if len(calls) > limit {
-			calls = calls[:limit]
-			page.Next = calls[limit-1].rowID
+		if len(calls) > room {
+			calls = calls[:room]
+			page.Next = calls[room-1].rowID
 		}
 		if page.Newest, err = v.LastCallID(ctx); err != nil {
 			return err
 		}
-		if f.Before > 0 && f.Seen > 0 {
-			late, err := l.closedAfterTheirStartWasPurged(ctx, v, f, matches)
-			if err != nil {
-				return err
-			}
-			calls = append(late, calls...)
-		}
+		calls = append(late, calls...)
 		page.Calls = make([]CallSummary, len(calls))
 		for i, call := range calls {
 			if err := openDetails(ctx, v, &call, s.hooks); err != nil {

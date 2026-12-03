@@ -90,6 +90,52 @@ func TestPagingKeepsACallWhoseStartWasPurgedBetweenPages(t *testing.T) {
 	}
 }
 
+func TestALateClosedCallTakesItsPlaceOnTheNextPageNotAnExtraOne(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t, longSession)
+	l.log(loggedCall{id: "slow", account: l.account})
+	l.clock.Advance(time.Hour)
+	for _, id := range []string{"a0", "a1", "b", "c"} {
+		l.log(loggedCall{id: id, account: l.account, closing: vault.CallFinished, status: 200})
+	}
+	first := l.list("?limit=2")
+	if got := callIDs(first); got != "c,b" || first.Next == nil {
+		t.Fatalf("first page = %s, next %v", got, first.Next)
+	}
+
+	l.clock.Advance(48 * time.Hour)
+	st := l.store()
+	if _, err := st.PurgeCalls(context.Background(), time.Date(2026, 11, 20, 9, 30, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	l.appendClosing(st, "slow")
+	_ = st.Close()
+
+	second := l.list("?limit=2&cursor=" + *first.Next)
+	if got := callIDs(second); got != "slow,a1" || second.Next == nil {
+		t.Fatalf("second page = %s (next %v), want slow,a1 and more", got, second.Next)
+	}
+	if got := callIDs(l.list("?limit=2&cursor=" + *second.Next)); got != "a0" {
+		t.Errorf("third page = %s, want a0", got)
+	}
+}
+
+func TestTheCursorSurvivesAStoredCredentialThatSpellsIt(t *testing.T) {
+	t.Parallel()
+	l := newLogFixture(t)
+	l.seedFilters()
+	cursor := *l.list("?limit=2").Next
+	st := l.store()
+	if err := st.PutOAuthClient(context.Background(), vault.OAuthClient{Provider: "github", ClientID: "gh", ClientSecret: cursor}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	if next := l.list("?limit=2").Next; next == nil || *next != cursor {
+		t.Errorf("next = %v, want %q as the server wrote it", next, cursor)
+	}
+}
+
 // appendClosing finishes a call as its process would, long after its start.
 func (l *logFixture) appendClosing(st *vault.Store, id string) {
 	l.t.Helper()

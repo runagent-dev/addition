@@ -154,7 +154,8 @@ func TestACutTextLosesItsIncompleteEscape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tail := range []string{`%`, `%4`, `\`, `\u`, `\u00e`, `\ud83d`, `\ud83d\u`, `\ud83d\ude0`} {
+	for _, tail := range []string{`%`, `%4`, `\`, `\u`, `\u00e`, `\ud83d`, `\ud83d\u`, `\ud83d\ude0`,
+		`%252`, `%5Cu00`, `\u00254`, `\\u00`} {
 		if got := trim("plain text " + tail); got != "plain text " {
 			t.Errorf("a text cut at %q kept it: %q", tail, got)
 		}

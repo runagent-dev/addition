@@ -376,7 +376,7 @@ func (a *automaton) search(f *findings, s stream, at, depth int) {
 			continue
 		}
 		out, split := decode(s, escapes)
-		if split >= 0 && s.from == nil {
+		if split >= 0 {
 			f.escape = min(f.escape, out.start(split))
 		}
 		same := func(o stream) bool { return bytes.Equal(o.text, out.text) }

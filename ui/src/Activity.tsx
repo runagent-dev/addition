@@ -72,6 +72,9 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
 
   const more = async () => {
     if (!next || loadingMore) return;
+    // A live refresh replaces the list with the newest page, so reading older calls pauses it.
+    tailing.current = false;
+    setTail(false);
     const seq = latest.current;
     setLoadingMore(true);
     try {
@@ -260,6 +263,7 @@ function CallView({ id, callsLogged, onBack }: { id: string; callsLogged: number
         if (!current) return;
         closed = answer.outcome !== "incomplete";
         setCall(answer);
+        setError(undefined);
       } catch (e) {
         if (current) setError(message(e));
       } finally {

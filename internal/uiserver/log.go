@@ -54,7 +54,12 @@ func (s *Server) listCalls(w http.ResponseWriter, r *http.Request, _ string) {
 		next := strconv.FormatInt(page.Next, 10) + "." + strconv.FormatInt(page.Newest, 10)
 		answer.Next = &next
 	}
-	s.respondRedacted(w, r, answer, err)
+	// The cursor is the server's own digits, which a stored credential spelling them must not blank.
+	s.respondScrubbed(w, r, answer, err, func(tree any, _ func(string) string) {
+		if body, ok := tree.(map[string]any); ok && answer.Next != nil {
+			body["next"] = *answer.Next
+		}
+	}, nil)
 }
 
 // Answers to a bad query never repeat what it held: a name or value could carry a token into the page.

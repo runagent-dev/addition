@@ -454,3 +454,29 @@ test("a call listed again on a further page replaces the row already shown", asy
   expect(shownRows()).toEqual(["json", "slow", "old"]);
   expect(container.textContent).toContain("start purged");
 });
+
+test("loading older calls pauses live tail, so they stay on screen", async () => {
+  pages.set("", { calls: [call("json")], next: "17" });
+  pages.set("cursor=17", { calls: [call("older")], next: null });
+  await open();
+  await click(button("Load more"));
+  const asked = logRequests().length;
+  await logged(2);
+  expect((field("Live tail") as HTMLInputElement).checked).toBe(false);
+  expect(logRequests().length).toBe(asked);
+  expect(shownRows()).toEqual(["json", "older"]);
+});
+
+test("a call view drops its error once a later refresh succeeds", async () => {
+  pages.set("", { calls: [call("late", { outcome: "incomplete", status: 0 })], next: null });
+  await open();
+  await openCall("late");
+  expect(container.textContent).toContain("no such route");
+
+  const started = (details.json as { events: object[] }).events[0];
+  details.late = { call_id: "late", outcome: "incomplete", events: [started] };
+  await logged();
+  expect(container.textContent).not.toContain("no such route");
+  expect(container.textContent).toContain("Only the start was logged");
+  delete details.late;
+});
