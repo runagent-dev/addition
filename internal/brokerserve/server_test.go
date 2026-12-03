@@ -1,6 +1,7 @@
 package brokerserve_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -8,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -464,4 +466,48 @@ func TestAStorageFailureIsNotARefusal(t *testing.T) {
 	}
 
 	r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusInternalServerError)
+}
+
+// held sends a request's headers and waits for the listener to ask for the body, which it never sends.
+func (r *rig) held(s *brokerchan.Sealed) net.Conn {
+	r.t.Helper()
+	address := strings.TrimPrefix(r.server.URL, "http://")
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = conn.Close() })
+	request := "POST " + brokerchan.RPCPath + " HTTP/1.1\r\nHost: " + address + "\r\nExpect: 100-continue\r\n" +
+		"Content-Length: " + strconv.Itoa(len(s.Body)) + "\r\n"
+	for name, values := range headers(s) {
+		request += name + ": " + values[0] + "\r\n"
+	}
+	if _, err := io.WriteString(conn, request+"\r\n"); err != nil {
+		r.t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || !strings.Contains(line, "100 Continue") {
+		r.t.Fatalf("the request was not taken in: %q %v", line, err)
+	}
+	return conn
+}
+
+func TestRequestsInFlightAreBounded(t *testing.T) {
+	for name, limits := range map[string]brokerserve.Limits{
+		"per client": {PerClient: 1},
+		"in all":     {InFlight: 1},
+		"by bytes":   {InFlightBytes: 300},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, limits)
+			remote := r.client()
+			first := r.seal(remote, "accounts.list")
+			if name == "by bytes" && (len(first.Body) > 300 || 2*len(first.Body) <= 300) {
+				t.Fatalf("the test's byte limit does not fit a %d-byte body", len(first.Body))
+			}
+			r.held(first)
+
+			r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusTooManyRequests)
+		})
+	}
 }

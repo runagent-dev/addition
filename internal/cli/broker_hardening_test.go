@@ -170,3 +170,9 @@ func TestAnExpiredIdentityFreesItsName(t *testing.T) {
 		t.Errorf("clients = %v", rows)
 	}
 }
+
+func TestOneServePerVault(t *testing.T) {
+	b := newBrokerHarness(t)
+
+	b.wantError(b.admin(nil, "serve", "--listen", "127.0.0.1:0"), ExitUsage, "serve-running")
+}
