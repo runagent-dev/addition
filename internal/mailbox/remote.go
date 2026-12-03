@@ -137,6 +137,12 @@ func (r *Remote) Location() string { return r.base.String() }
 func groupPath(group string) string { return "/v1/groups/" + group }
 
 func (r *Remote) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	return r.PutChecked(ctx, group, blob, nil)
+}
+
+// PutChecked is Put asking check right before every attempt is sent, retries included: a failing check sends
+// nothing more.
+func (r *Remote) PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error) {
 	if len(blob) > MaxBlob {
 		return "", ErrTooLarge
 	}
@@ -144,7 +150,7 @@ func (r *Remote) Put(ctx context.Context, group string, blob []byte) (string, er
 		return "", ErrBadName
 	}
 	name := Name(blob)
-	status, _, err := r.do(ctx, http.MethodPut, groupPath(group)+"/blobs/"+name, "", blob, 4<<10)
+	status, _, err := r.doChecked(ctx, http.MethodPut, groupPath(group)+"/blobs/"+name, "", blob, 4<<10, check)
 	if err != nil {
 		return "", err
 	}
@@ -283,10 +289,20 @@ func retryable(status int) bool {
 // do sends one request, signed afresh for every attempt. Every request is idempotent: a blob is named by
 // its content, so a retry after a lost answer stores nothing twice.
 func (r *Remote) do(ctx context.Context, method, path, query string, body []byte, limit int64) (int, []byte, error) {
+	return r.doChecked(ctx, method, path, query, body, limit, nil)
+}
+
+// doChecked is do asking check, when set, right before every attempt is sent.
+func (r *Remote) doChecked(ctx context.Context, method, path, query string, body []byte, limit int64, check func(context.Context) error) (int, []byte, error) {
 	var lastErr error
 	for attempt := range remoteAttempts {
 		if attempt > 0 {
 			if err := pause(ctx, time.Duration(100<<attempt)*time.Millisecond); err != nil {
+				return 0, nil, err
+			}
+		}
+		if check != nil {
+			if err := check(ctx); err != nil {
 				return 0, nil, err
 			}
 		}
@@ -301,6 +317,19 @@ func (r *Remote) do(ctx context.Context, method, path, query string, body []byte
 			}
 			lastErr = transportError(err)
 			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// Its headers say it all, and asking again at once only spends more of the rate.
+			_ = resp.Body.Close()
+			return 0, nil, busyFrom(resp.Header, r.now())
+		}
+		if resp.StatusCode >= 400 {
+			_ = resp.Body.Close() // an error is judged on its status alone
+			if retryable(resp.StatusCode) {
+				lastErr = statusError(resp.StatusCode)
+				continue
+			}
+			return resp.StatusCode, nil, nil
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		_ = resp.Body.Close()

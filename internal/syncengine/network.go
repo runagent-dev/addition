@@ -34,7 +34,11 @@ func (e *Engine) credentials(ctx context.Context) (mailbox.Credentials, error) {
 		return mailbox.Credentials{}, err
 	}
 	creds := mailbox.Credentials{Device: id.device.ID, DeviceKey: id.keys.Ed25519, Recovery: e.recoverySigner, Invite: e.inviteToken}
-	if creds.Invite == nil {
+	if creds.Invite == nil && e.pinned != nil { // only the join the mailbox was opened for, never a later one
+		if e.pinned.Joining != nil {
+			creds.Invite = e.pinned.Joining.Token
+		}
+	} else if creds.Invite == nil {
 		if cfg, found, err := loadRawConfig(ctx, e.store); err == nil && found && cfg.Joining != nil {
 			creds.Invite = cfg.Joining.Token
 		}

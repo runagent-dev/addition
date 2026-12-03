@@ -65,9 +65,16 @@ type adversary struct {
 	// failGet fails the Get of these names; gets counts every Get.
 	failGet map[string]bool
 	gets    int
+	// onGet runs before each Get with its count so far; an error fails it.
+	onGet func(n int) error
+	// requests counts every List, Get and Put.
+	requests int
 }
 
 func (a *adversary) List(ctx context.Context, group, cursor string) ([]string, string, error) {
+	a.mu.Lock()
+	a.requests++
+	a.mu.Unlock()
 	names, next, err := a.Mailbox.List(ctx, group, cursor)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -86,7 +93,14 @@ func (a *adversary) Get(ctx context.Context, group, name string) ([]byte, error)
 	hidden := a.hidden[name] || a.hideAll
 	failing := a.failGets || a.failGet[name]
 	a.gets++
+	a.requests++
+	n, onGet := a.gets, a.onGet
 	a.mu.Unlock()
+	if onGet != nil {
+		if err := onGet(n); err != nil {
+			return nil, err
+		}
+	}
 	if failing {
 		return nil, errors.New("the mailbox stopped answering")
 	}
@@ -99,6 +113,7 @@ func (a *adversary) Get(ctx context.Context, group, name string) ([]byte, error)
 func (a *adversary) Put(ctx context.Context, group string, blob []byte) (string, error) {
 	a.mu.Lock()
 	fail, onPut := a.failPuts, a.onPut
+	a.requests++
 	a.mu.Unlock()
 	if fail {
 		return "", errors.New("the mailbox refused the write")

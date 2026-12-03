@@ -46,6 +46,8 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `sync-not-configured`, `sync-configured`, `no-mailbox`, `no-chain`, `invalid-invite`, `invalid-recovery-key`, `not-pending`, `not-accepted`, `unknown-device`, `unknown-record`, `already-home`, `membership-moved`, `mailbox-in-data-dir`, `invalid-mailbox`, `no-mailbox-credentials`, `no-move`, `move-in-progress`, `move-published` | 2 | `addition sync status` |
 | `mailbox-timeout`, `sync` | 5, 1 | Retry `addition sync` |
 | `revoke-failed`, `revocation-in-progress`, `rotate-in-progress` | 5, 2, 2 | The user's `sync rotate` is not done; retry |
+| `sync-watch-running` | 2 | One `addition sync watch` runs per vault already; `addition sync status` shows its `watcher` |
+| `device-removed` | 6 | `sync watch` stopped: this device was removed from its sync group; give the user `addition sync join` |
 | `human-only`, `no-terminal`, `pairing-changed`, `not-primary`, `membership-halted`, `not-a-member`, `wrong-recovery-key`, `words-mismatch`, `mailbox-denied` | 6 | Only a person at a terminal may run this: give the user the command |
 | `wrong-passphrase`, `bad-bundle`, `weak-passphrase`, `passphrase-mismatch`, `no-passphrase`, `bundle-too-large` | 2 | `addition guide vault` |
 | `import-conflict` | 2 | `--skip-existing` or `--replace` (`addition guide vault`) |

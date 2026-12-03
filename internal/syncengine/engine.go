@@ -72,6 +72,12 @@ type Engine struct {
 	inviteToken    []byte
 	// afterMovedPublished runs once a move's moved change is out, before this device switches groups.
 	afterMovedPublished func() error
+	// pinned is the one reading of the config this engine may act on; nil reads it afresh each time.
+	pinned  *Config
+	pin     *Pin
+	pinHead headMark
+	// afterStatusChain runs in Status once the chain is read, before the identity is.
+	afterStatusChain func()
 }
 
 type Options struct {
@@ -83,7 +89,46 @@ type Options struct {
 	IdentityRoot func(provider string) string
 	Now          func() time.Time
 	Random       io.Reader
+	// Pinned is the config the caller opened Mailbox for: once the stored config differs (a move, a rejoin),
+	// the engine fails with ErrConfigChanged before any request, and checks it again under the writer lock
+	// before every upload.
+	Pinned *Pin
 }
+
+// Pin is one reading of what a step acts on: the config, and whether the group's head is a move.
+type Pin struct {
+	Config Config
+	Moved  bool
+}
+
+// PinNow reads the config and membership head as they stand.
+func PinNow(ctx context.Context, store *vault.Store) (Pin, error) {
+	cfg, found, err := getRawConfig(ctx, store)
+	if err == nil && !found {
+		err = ErrNotConfigured
+	}
+	if err != nil {
+		return Pin{}, err
+	}
+	moved, _, err := headMoved(ctx, store, cfg.Group)
+	return Pin{Config: cfg, Moved: moved}, err
+}
+
+// headMoved is whether the stored membership head of group is a move, and that head.
+func headMoved(ctx context.Context, s valueStore, group string) (bool, string, error) {
+	c, err := loadChain(ctx, s)
+	if err != nil || c.head == "" {
+		return false, c.head, err
+	}
+	res, err := membership.Resolve(group, c.changes, c.head)
+	if err != nil {
+		return false, c.head, nil // no line to judge yet: not a move
+	}
+	return res.Head().Moved != nil, c.head, nil
+}
+
+// ErrConfigChanged is a pinned engine whose device moved to another group or mailbox meanwhile.
+var ErrConfigChanged = errors.New("this device's sync group or mailbox changed while the step ran; it runs again on the new one")
 
 func New(o Options) *Engine {
 	if o.Now == nil {
@@ -92,11 +137,122 @@ func New(o Options) *Engine {
 	if o.Random == nil {
 		o.Random = rand.Reader
 	}
-	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
+	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random, pin: o.Pinned}
+	if o.Pinned != nil {
+		e.pinned = &o.Pinned.Config
+		e.store = o.Store.Guarded(func(ctx context.Context, tx *vault.Tx) error { return e.checkPinned(ctx, tx) }) // every write of the step, checked under the writer lock
+	}
 	if a, ok := o.Mailbox.(mailbox.Authenticated); ok {
 		a.UseCredentials(e.credentials)
 	}
+	if o.Pinned != nil && o.Mailbox != nil {
+		e.box = pinnedBox{Mailbox: o.Mailbox, e: e}
+	}
 	return e
+}
+
+// Pinned is the pin this engine acts on, or nil.
+func (e *Engine) Pinned() *Pin { return e.pin }
+
+// sameConfig is whether two readings of the config name the same group, mailbox and join.
+func sameConfig(a, b Config) bool {
+	return a.Group == b.Group && a.Location == b.Location && a.Recovering == b.Recovering && (a.Joining == nil) == (b.Joining == nil)
+}
+
+// checkPinned fails when the stored config is no longer the pinned one, or the group's head became a move
+// (recorded by any process, this step included): the step then neither sends nor applies anything more.
+func (e *Engine) checkPinned(ctx context.Context, s valueStore) error {
+	stored, found, err := getRawConfig(ctx, s)
+	if err != nil {
+		return err
+	}
+	if !found || !sameConfig(stored, *e.pinned) {
+		return ErrConfigChanged
+	}
+	moved, err := e.pinnedHeadMoved(ctx, s)
+	if err != nil {
+		return err
+	}
+	if moved != e.pin.Moved {
+		return ErrConfigChanged
+	}
+	return nil
+}
+
+// pinnedHeadMoved is headMoved for the pinned group, resolved again only when the stored head changed.
+func (e *Engine) pinnedHeadMoved(ctx context.Context, s valueStore) (bool, error) {
+	head, _, err := s.SyncValue(ctx, keyHead)
+	if err != nil {
+		return false, err
+	}
+	_, locked := s.(*vault.Tx)
+	if locked && e.pinHead.known && e.pinHead.head == head {
+		return e.pinHead.moved, nil
+	}
+	moved, head, err := headMoved(ctx, s, e.pinned.Group)
+	if err == nil && locked { // only a read under the writer lock sees the head and the chain together
+		e.pinHead = headMark{known: true, head: head, moved: moved}
+	}
+	return moved, err
+}
+
+type headMark struct {
+	known bool
+	head  string
+	moved bool
+}
+
+// pinnedBox lets a request through only while the config is still the one the mailbox was opened for; an
+// upload checks it under the writer lock.
+type pinnedBox struct {
+	mailbox.Mailbox
+	e *Engine
+}
+
+func (p pinnedBox) List(ctx context.Context, group, cursor string) ([]string, string, error) {
+	if err := p.e.checkPinned(ctx, p.e.store); err != nil {
+		return nil, "", err
+	}
+	return p.Mailbox.List(ctx, group, cursor)
+}
+
+func (p pinnedBox) Get(ctx context.Context, group, name string) ([]byte, error) {
+	if err := p.e.checkPinned(ctx, p.e.store); err != nil {
+		return nil, err
+	}
+	return p.Mailbox.Get(ctx, group, name)
+}
+
+// ListedFresh is the mailbox's own answer; one that cannot go on from a cut-short listing always starts fresh.
+func (p pinnedBox) ListedFresh() bool {
+	if fresh, ok := p.Mailbox.(mailbox.FreshLister); ok {
+		return fresh.ListedFresh()
+	}
+	return true
+}
+
+func (p pinnedBox) ListFresh(ctx context.Context, group string) ([]string, error) {
+	if err := p.e.checkPinned(ctx, p.e.store); err != nil {
+		return nil, err
+	}
+	if fresh, ok := p.Mailbox.(mailbox.FreshLister); ok {
+		return fresh.ListFresh(ctx, group)
+	}
+	names, _, err := p.Mailbox.List(ctx, group, "")
+	return names, err
+}
+
+func (p pinnedBox) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	check := func(ctx context.Context) error {
+		return p.e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return p.e.checkPinned(ctx, tx) })
+	}
+	if checked, ok := p.Mailbox.(mailbox.CheckedPutter); ok { // asked again right before the write request
+		return checked.PutChecked(ctx, group, blob, check)
+	}
+	if err := check(ctx); err != nil {
+		return "", err
+	}
+	return p.Mailbox.Put(ctx, group, blob)
 }
 
 // Config is the device-local sync setup: the group and where this device reaches its mailbox.
@@ -147,6 +303,9 @@ const (
 	keyLeftBehind   = "left-behind"
 	keyJoinPending  = "join-pending"
 	keyPastRemovals = "past-removals"
+	// keyFetched and keyFetchedIndex keep the blobs a rate-limited watch step fetched, by name, and their list.
+	keyFetched      = "fetched/"
+	keyFetchedIndex = "fetched-index/"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
@@ -186,6 +345,11 @@ func putJSON(ctx context.Context, s valueStore, key string, v any) error {
 }
 
 func (e *Engine) config(ctx context.Context) (Config, error) {
+	if e.pinned != nil {
+		if err := e.checkPinned(ctx, e.store); err != nil {
+			return Config{}, err
+		}
+	}
 	c, found, err := loadRawConfig(ctx, e.store)
 	if c.Recovering && !e.recovering {
 		found = false
@@ -267,39 +431,26 @@ func (e *Engine) groupKeys(res membership.Resolution, id identity) map[int64]syn
 
 // readChanges reads every membership change in the mailbox.
 func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Change, []string, error) {
-	names, _, err := e.box.List(ctx, group, "")
-	if errors.Is(err, mailbox.ErrNotFound) {
-		return nil, nil, ErrNoChain
-	}
-	if err != nil {
-		return nil, nil, err
-	}
 	var out []membership.Change
-	incomplete := 0
-	for _, name := range names {
-		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
-			if err != nil {
-				return nil, nil, err
-			}
-			continue
+	stored := e.storedResolution(ctx, group)
+	names, err := e.readListed(ctx, group, func(name string, data []byte) error {
+		if err := e.markIfSettled(ctx, stored, name, data); err != nil {
+			return err
 		}
-		data, ok, err := e.fetch(ctx, group, name, &incomplete)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !ok || blobKind(data) != blobChange {
-			continue
+		if blobKind(data) != blobChange {
+			return nil
 		}
 		var b changeBlob
 		if decodeStrict(data, &b) != nil {
-			continue
+			return nil
 		}
 		if c, err := membership.Parse(b.Change); err == nil {
 			out = append(out, c)
 		}
-	}
-	if incomplete > 0 {
-		return nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return out, names, nil
 }
@@ -318,6 +469,10 @@ func (e *Engine) fetch(ctx context.Context, group, name string, incomplete *int)
 		return nil, false, ctx.Err()
 	case errors.Is(err, mailbox.ErrCorrupt):
 		return nil, false, nil
+	case errors.Is(err, ErrConfigChanged):
+		return nil, false, err
+	case e.pin != nil && (isRateLimit(err) || errors.Is(err, mailbox.ErrDenied)):
+		return nil, false, err // a watch step waits as asked, or tries its own credentials
 	}
 	*incomplete++
 	return nil, false, nil
@@ -350,8 +505,10 @@ func (e *Engine) storeHead(ctx context.Context, tx *vault.Tx, group string, inco
 	if err != nil {
 		return res, c.head, err
 	}
-	if err := saveChain(ctx, tx, res.Valid(), res.Head().Head); err != nil {
-		return res, c.head, err
+	if valid := res.Valid(); res.Head().Head != c.head || !sameChanges(valid, c.changes) { // unchanged: nothing written
+		if err := saveChain(ctx, tx, valid, res.Head().Head); err != nil {
+			return res, c.head, err
+		}
 	}
 	if e.afterHead != nil {
 		if err := e.afterHead(); err != nil {
@@ -411,4 +568,185 @@ func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membe
 		return err
 	})
 	return made, err
+}
+
+// isRateLimit is a mailbox's 429; a store that kept answering 503 is not one, and stays an incomplete read.
+func isRateLimit(err error) bool {
+	var busy *mailbox.BusyError
+	return errors.As(err, &busy)
+}
+
+// fetchKept is fetch for a watch step that a rate limit may cut short: a blob it fetched before is read from
+// this device's keeping, and one it fetches now is kept, so the next step resumes where this one stopped,
+// whatever order the mailbox lists in. A foreground read fetches as always.
+func (e *Engine) fetchKept(ctx context.Context, group, name string, incomplete *int, listing map[string]bool) ([]byte, bool, error) {
+	if e.pin == nil {
+		return e.fetch(ctx, group, name, incomplete)
+	}
+	if kept, found, err := e.store.SyncValue(ctx, keyFetched+name); err != nil || found {
+		return []byte(kept), found, err
+	}
+	data, ok, err := e.fetch(ctx, group, name, incomplete)
+	if err != nil || !ok {
+		return data, ok, err
+	}
+	return data, true, e.keep(ctx, group, name, data, listing)
+}
+
+// keptBlob is one entry of a group's kept-blob index, oldest first.
+type keptBlob struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+// keep stores a fetched blob and its index entry in one transaction. Past the caps it drops the oldest kept
+// blobs the current listing does not name (they are fetched again when needed), so a backlog larger than the
+// caps still arrives; only past the hard byte cap does it drop what the listing names too.
+func (e *Engine) keep(ctx context.Context, group, name string, data []byte, listing map[string]bool) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var index []keptBlob
+		if _, err := getJSON(ctx, tx, keyFetchedIndex+group, &index); err != nil {
+			return err
+		}
+		if err := tx.SetSyncValue(ctx, keyFetched+name, string(data)); err != nil {
+			return err
+		}
+		index = append(index, keptBlob{Name: name, Size: int64(len(data))})
+		var total int64
+		for _, k := range index {
+			total += k.Size
+		}
+		drop := func(i int) error {
+			if err := tx.DeleteSyncValue(ctx, keyFetched+index[i].Name); err != nil {
+				return err
+			}
+			total -= index[i].Size
+			index = slices.Delete(index, i, i+1)
+			return nil
+		}
+		for i := 0; i < len(index) && (len(index) > maxKeptBlobs || total > maxKeptBytes); {
+			if listing[index[i].Name] {
+				i++
+				continue
+			}
+			if err := drop(i); err != nil {
+				return err
+			}
+		}
+		for total > maxKeptHardBytes && len(index) > 1 {
+			if err := drop(0); err != nil {
+				return err
+			}
+		}
+		return putJSON(ctx, tx, keyFetchedIndex+group, index)
+	})
+}
+
+// sweepKept drops kept blobs no index names, such as one a crash left between its two writes.
+func (e *Engine) sweepKept(ctx context.Context) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		indexes, err := tx.SyncKeys(ctx, keyFetchedIndex)
+		if err != nil {
+			return err
+		}
+		indexed := map[string]bool{}
+		for _, key := range indexes {
+			var index []keptBlob
+			if _, err := getJSON(ctx, tx, key, &index); err != nil {
+				return err
+			}
+			for _, k := range index {
+				indexed[keyFetched+k.Name] = true
+			}
+		}
+		kept, err := tx.SyncKeys(ctx, keyFetched)
+		if err != nil {
+			return err
+		}
+		for _, key := range kept {
+			if !indexed[key] {
+				if err := tx.DeleteSyncValue(ctx, key); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// storedResolution is the chain this device keeps for group, if it resolves.
+func (e *Engine) storedResolution(ctx context.Context, group string) *membership.Resolution {
+	c, err := loadChain(ctx, e.store)
+	if err != nil {
+		return nil
+	}
+	res, err := membership.Resolve(group, c.changes, c.head)
+	if err != nil {
+		return nil
+	}
+	return &res
+}
+
+// markIfSettled marks a join request or acceptance seen once its device is past it on the stored head
+// (confirmed or removed), so every later read stops fetching it; pairing still finds a live one.
+func (e *Engine) markIfSettled(ctx context.Context, res *membership.Resolution, name string, data []byte) error {
+	if res == nil {
+		return nil
+	}
+	head := res.Head()
+	settled := false
+	switch blobKind(data) {
+	case blobJoin:
+		var b joinBlob
+		if decodeStrict(data, &b) == nil {
+			_, removed := head.Removal(b.Request.Device)
+			settled = head.Confirmed(b.Request.Device) || removed // approve reads it again while the device is pending
+		}
+	case blobAccept:
+		var b acceptBlob
+		if decodeStrict(data, &b) == nil {
+			_, removed := head.Removal(b.Accept.Device)
+			settled = head.Confirmed(b.Accept.Device) || removed
+		}
+	}
+	if !settled {
+		return nil
+	}
+	return e.store.MarkBlobSeen(ctx, name)
+}
+
+// forgetFetched drops what a watch step kept for group once a whole read went through.
+func (e *Engine) forgetFetched(ctx context.Context, group string) error {
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var index []keptBlob
+		found, err := getJSON(ctx, tx, keyFetchedIndex+group, &index)
+		if err != nil || !found {
+			return err
+		}
+		for _, k := range index {
+			if err := tx.DeleteSyncValue(ctx, keyFetched+k.Name); err != nil {
+				return err
+			}
+		}
+		return tx.DeleteSyncValue(ctx, keyFetchedIndex+group)
+	})
+}
+
+// The most a watch keeps of what rate-limited reads fetched; past it the oldest are dropped, to be fetched again.
+var (
+	maxKeptBlobs           = 4096
+	maxKeptBytes     int64 = 64 << 20
+	maxKeptHardBytes int64 = 256 << 20
+)
+
+func sameChanges(a, b []membership.Change) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Hash() != b[i].Hash() {
+			return false
+		}
+	}
+	return true
 }

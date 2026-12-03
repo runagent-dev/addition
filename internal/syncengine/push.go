@@ -167,13 +167,13 @@ func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error)
 		if err := e.putPatiently(ctx, cfg.Group, entry.Blob); err != nil {
 			return sent, err
 		}
+		sent++ // acknowledged: it counts whatever becomes of recording it
 		if err := e.store.MarkUploaded(ctx, cfg.Group, me, entry.Seq); err != nil {
 			return sent, err
 		}
 		if err := e.store.MarkBlobSeen(ctx, entry.Name); err != nil { // its own op: never fetched back
 			return sent, err
 		}
-		sent++
 	}
 	return sent, nil
 }
@@ -188,6 +188,12 @@ func (e *Engine) putPatiently(ctx context.Context, group string, blob []byte) er
 		_, err := e.box.Put(ctx, group, blob)
 		if !errors.Is(err, mailbox.ErrBusy) || attempt == 3 {
 			return err
+		}
+		if asked, _ := mailbox.RetryAfter(err); asked > wait {
+			wait = asked
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait && isRateLimit(err) && e.pin != nil {
+			return &mailbox.BusyError{RetryAfter: wait} // the caller waits it out, past this deadline
 		}
 		t := time.NewTimer(wait)
 		select {

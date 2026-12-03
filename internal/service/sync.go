@@ -165,6 +165,28 @@ func (s *Service) openSync(ctx context.Context) (*syncSession, error) {
 	return &syncSession{catalog: c, store: st, engine: eng, config: cfg}, nil
 }
 
+// openLocalSync is openSync with an engine that has no mailbox, for reading what the vault already knows.
+func (s *Service) openLocalSync(ctx context.Context) (*syncSession, error) {
+	c, err := s.loadCatalog()
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.openVault(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg, found, err := syncengine.LoadConfig(ctx, st)
+	if err == nil && !found {
+		err = syncengine.ErrNotConfigured
+	}
+	if err != nil {
+		_ = st.Close()
+		return nil, syncError(err)
+	}
+	eng := syncengine.New(syncengine.Options{Store: st, Rotates: rotationPolicy(c), IdentityRoot: identityRootOf(c), Now: s.now, Random: rand.Reader})
+	return &syncSession{catalog: c, store: st, engine: eng, config: cfg}, nil
+}
+
 func (s *Service) syncTimeout() time.Duration {
 	if s.d.SyncTimeout > 0 {
 		return s.d.SyncTimeout
@@ -992,10 +1014,13 @@ type SyncStatusResult struct {
 	Rotation  RotationSummary `json:"rotation"`
 	Conflicts int             `json:"conflicts"`
 	Warnings  []string        `json:"warnings"`
+	// Watcher is the `addition sync watch` keeping this vault current, if one runs.
+	Watcher WatcherStatus `json:"watcher"`
 }
 
+// SyncStatus reads this device's sync state from its vault alone: it never opens the mailbox.
 func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
-	ss, err := s.openSync(ctx)
+	ss, err := s.openLocalSync(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1032,6 +1057,7 @@ func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
 	}
 	out.Conflicts = len(conflicts)
 	out.Warnings = statusWarnings(st, out)
+	out.Watcher = watcherStatus(ss.store.Home())
 	return out, nil
 }
 
@@ -1047,7 +1073,7 @@ func statusWarnings(st syncengine.Status, out *SyncStatusResult) []string {
 		w = append(w, "this device was removed from the group; ask the primary for an invite and run `addition sync join`")
 	}
 	if st.Role == syncengine.RoleMoved && st.Moved != nil {
-		w = append(w, "the group moved to "+mailboxText(st.Moved.Mailbox)+"; ask the primary for an invite and run `addition sync join` (changes made here since wait for that)")
+		w = append(w, "the group moved to "+locationText(st.Moved.Mailbox)+"; ask the primary for an invite and run `addition sync join` (changes made here since wait for that)")
 	}
 	if st.MovePending != "" {
 		w = append(w, "a move to "+mailboxText(st.MovePending)+" is unfinished; run `addition sync move --resume`, or `--abandon` to undo it")

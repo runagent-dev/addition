@@ -72,6 +72,10 @@ type Deps struct {
 	SyncPoll         time.Duration
 	// SyncCommandTimeout bounds an explicit sync command's mailbox work; zero means a minute.
 	SyncCommandTimeout time.Duration
+	// WatchJitter spreads `sync watch`'s waits; nil varies each by up to a tenth. Tests make it exact.
+	WatchJitter func(time.Duration) time.Duration
+	// BeforeWatchStatus runs in `sync watch` between reading the config and the membership; tests only.
+	BeforeWatchStatus func()
 	// OpenMailbox opens the mailbox at a location; nil opens a folder. Tests swap it for a stalled one.
 	OpenMailbox func(ctx context.Context, location string) (mailbox.Mailbox, error)
 	// ResolveMailbox checks a mailbox folder exists and returns its path with symlinks resolved; nil uses the

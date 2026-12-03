@@ -916,6 +916,104 @@ token and a SigV4 vector, made independently of the Go code.
   rotating account whose home was another device shows `refresh-owned-elsewhere` naming the old id until `sync home`
   moves it.
 
+### 5.11 What S1e pins
+
+S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runlock`).
+
+- **What it is:** a foreground process the user runs, under their own supervisor if they want (systemd, launchd,
+  tmux); nothing is installed. It is not human-only, but it never prompts and never takes a human-only step: no
+  join, approve, remove, takeover, move or rotation. It needs a configured group (`sync-not-configured` otherwise).
+  `--interval` is from 10 seconds to 24 hours (default 5 minutes); anything else, 0 included, is `usage`.
+- **One per vault:** an exclusive OS lock on `sync-watch.lock` in the data dir as the vault opened it (symlinks
+  resolved then, so retargeting a link later moves nothing), dropped by the OS if the process dies; a second watch
+  fails with `sync-watch-running` (exit 2). The lock file is opened without following a symlink at its name and
+  must be a regular file with no other name (no hard link); anything else at that name (a FIFO, a device) is refused
+  before it is opened, and it is opened without blocking. The
+  holder writes its pid into the lock file (on Windows the locked byte
+  lies past it), then `sync-watch.json` (replaced by a rename) with the pid, start and last activity, no secret.
+  `sync status` reads the vault alone, never the mailbox, and reports `watcher: {running, pid, started_at,
+  last_activity}`: running only while a shared-lock probe (dropped at once; the watch tries its lock three times, so a
+  probe never keeps it out) finds the lock held and the record's pid is the one in the lock.
+- **When it works:** it polls `PRAGMA data_version` every second; a commit by any process (an agent command, `addition
+  ui`, its own pulls) schedules a push 2 seconds after the vault goes quiet, at most 10 seconds after the first write,
+  and the push runs only when this device has unpushed ops. It pulls at start and every `--interval`, each wait
+  spread by up to a tenth either way, reports the pull, then pushes what is queued.
+- **One config per step:** a step reads the config once and opens that mailbox and an engine pinned to it
+  (`syncengine.Options.Pinned`): every mailbox request first checks the stored config is still that one, and every
+  upload checks it again under the writer lock, so a move or rejoin landing mid-step ends the step
+  (`ErrConfigChanged`, no backoff) and the next round works on the new config. Nothing of a new group, and no invite
+  token, goes to the old mailbox. The pin also holds whether the group's head was a move: every write the step
+  makes (uploads, chain stores, cleanup, the last pull's time) runs through a store that checks config and head
+  under the writer lock first (`vault.Store.Guarded`), judging the head as read in that same transaction (never an
+  earlier unlocked read), so once any process records a move, or switches this vault to another group, the old
+  group's step neither sends nor applies anything more. Every upload attempt asks again right before it is sent
+  (`mailbox.CheckedPutter`): each retry of a `mailbox serve` request, each bucket attempt after its existence
+  check, and a folder write after its existence check, even one that outlived its caller. A step on a group whose
+  head was a move reads and writes nothing for an upload, and a membership head that did not change is not
+  written again, so a moved device holding changes stays idle instead of waking itself.
+- **Failures:** a failed step waits 5 s, doubling to at most 10 minutes, spread the same way, and longer when the
+  mailbox asked: a 429's `Retry-After` (seconds or an HTTP date, capped at 15 minutes) reaches the engine as
+  `mailbox.BusyError`, read from the headers alone (an error's body is never read, so a stalled one cannot hide it);
+  a watch's pull meeting one stops fetching and returns the wait, applying nothing (a partial read could hold a
+  removed device's ops without the removal listed after them), but keeps every blob it fetched, sealed in sync
+  state by name, so the next step reads them from there and fetches only new ones, whatever order the mailbox lists
+  in, and a backlog larger than the burst catches up over several steps; the kept blobs are dropped once a whole
+  read went through. A blob and its index entry are kept in one transaction, at most 4096 blobs and 64 MiB (the
+  oldest dropped first, to be fetched again), and a kept blob no index names is swept at the next read. A push's
+  read of the membership uses the same keeping; a join request or acceptance whose device is confirmed or removed
+  is marked seen, so no read fetches it again. A bucket listing a 429 cut short on a later page resumes from that
+  page's token in the next step; such a resumed listing only fills the keeping: before anything is applied the
+  group is listed again from the first page (`mailbox.FreshLister`) and whatever that adds is read too, so a
+  change that landed before the carried position is judged with the ops it governs. A carried listing holds at
+  most 100,000 names and 64 cut-short pages in a row, else the next starts over, and a carried token the bucket
+  refuses (400) is dropped and the listing starts over. Past the keeping caps only blobs the current listing does
+  not name are dropped, so a backlog larger than the caps still arrives; a hard cap of 256 MiB bounds even those. A 429 anywhere in a read wins over a failed fetch before it. A foreground command keeps S1d's
+  answer, `mailbox-incomplete`, for a rate-limited fetch, and a bucket that kept answering 503 is not a rate limit
+  either, and an upload a store kept answering 503 that runs out of time is `mailbox-timeout`, as in S1d: only a
+  real 429 hands a wait back, and only to a watch step: a foreground upload a 429 holds past its deadline stays
+  `mailbox-timeout`. An upload the mailbox acknowledged counts even when recording it afterwards fails. A config
+  change met while fetching is that, not an incomplete read; a watch's read refused (401/403) is
+  `mailbox-denied`, so it can try its own credentials; and an upload whose
+  wait outlasts its step hands the wait back instead of sitting out its deadline. `mailbox serve` sends
+  `Retry-After: 1`. A bucket put's existence check, and a fallback delete's, still wait out a 429 a few times for
+  direct callers. A success
+  resets the backoff. Acknowledged uploads and a finished pull are reported even when the rest of the step failed.
+- **Connections:** the watch keeps one HTTP client per mailbox location (idle connections close after 90 s, and all
+  of them when the location changes) and one gate per folder location: while a file-system call it started is still
+  stuck, the next one fails at once as `mailbox-timeout` instead of piling up beside it (the gate opens before the
+  call's answer is handed back).
+- **Bucket credentials:** the watch uses the sealed copy, which explicit commands keep current (a renewed session
+  token reaches it), and its own environment when there is no sealed copy, or once more when the bucket refused the
+  sealed copy; it never stores credentials.
+- **Locks and deadlines:** each step is the engine's push or pull, which holds the vault writer lock only inside its
+  own short transactions and never across a mailbox request, bounded like an explicit sync command (a minute); agent
+  commands keep their own 2-second sync deadline beside it.
+- **Stopping:** SIGINT or SIGTERM abandons the step in flight (every write it made is its own transaction; a sealed
+  op not yet acknowledged is sent, byte for byte, by the next push), prints `stopped` and exits 0. Events are written
+  from their own goroutine: a round waits at most a second for stdout, a queue of 64 then drops events (a `dropped`
+  line counts them once stdout moves), so a stdout nobody reads never keeps the watch, or its lock, from stopping.
+- **Events,** one JSON line each on stdout, with `event` and `at`, naming devices and groups and never an account,
+  provider or secret: `started` (group, device, mailbox, `pull_interval_s`), `pulled` and `pushed` (the `sync`
+  report), `error` (`error: {code, message}` as the envelope, `retry_in_ms`), `takeover` (new primary, count),
+  `halted` (membership halted; accounts keep syncing), `misbehaving` (devices proven to equivocate), `rotation`
+  (steps left when the list grew; `sync rotate` is the person's), `moved` (only the new mailbox's kind and host, or
+  that it is a folder: the change is another device's text; it keeps watching the old group and follows once the
+  person rejoins: a `joined` event names the new group; `started`, `joined` and `moved` show a location the same
+  way, a folder by its last path element), `waiting` (a join this device has not finished), `removed`
+  (with the way back), `dropped`, `stopped`. Each membership event is told once per group; the takeover count's
+  baseline (the hash of the newest takeover on the line, `sync status`'s `takeover`, so a different winner under the
+  same number counts) is read from the vault before the first pull; `takeover` names the device that took over
+  (`sync status`'s `takeover_primary`), even when it handed the role on since.
+- **Error events** carry the stable code and the fixed text that goes with it, never the error's own text, which
+  can hold a path or an operating system's words. A pull whose push failed pushes again once the backoff allows.
+- **Status** reads the config, the chain and the device's identity in one read transaction, and the watch reads
+  its config and that status in one too. `sync status` reads `sync-watch.json` only as a regular file of its own
+  of at most 64 KiB, never following a link or waiting on a FIFO.
+- **Removal** (by a remove or a takeover, and ahead of a later move): read from the vault after every step (an
+  empty push included) and at
+  start, on a context of its own, even when the mailbox could not be opened or timed out: `removed`, then the error envelope `device-removed` on stderr,
+  exit 6.
+
 ## 6. S2 — the broker
 
 For machines that should hold no credentials at all: CI, throwaway servers, shared boxes.
@@ -1008,7 +1106,7 @@ earlier ones.
 | S1b | Folder mailbox and pairing | mailbox interface, folder backend, membership chain with the primary (pending/accept/confirm, handover, takeover with its new epoch), epochs and the key chain, op headers and sealing, cutoffs and rebuilding state, the §5.4 list and exposure rule (takeovers remove devices), home devices and `sync home` for rotating accounts, equivocation, `sync conflicts` / `sync pick` for alias and client collisions, push after every local write, push-and-pull before account reads, invite/join/approve, `sync remove`, recovery key and recovery join, `sync`, `sync status`, `sync devices`; rotating refresh tokens kept out of every op |
 | S1c | Removal walk-through | the guided rotation steps of §5.4 per provider (`sync rotate`, §5.9), provider rotation pages, Slack classified, the old home revoking per-token tokens. First release with sync (decision 9) |
 | S1d | Network mailboxes | `addition mailbox serve` (setup code, signatures, invite tokens), S3-compatible backend, `sync move` with rejoining |
-| S1e | Background sync | `sync watch` |
+| S1e | Background sync | `sync watch` (§5.11) |
 | S2a | Broker | `addition serve`, `serve invite` (and `--unattended` for CI), `serve clients` (list, remove), the sealed channel, `remote login/logout`, forwarded `call` and tools, grants |
 | S2b | Connect through a broker | paste-back OAuth and token connections via the broker |
 | H1 | Hosted mailbox | the service, accounts, limits; no client change beyond sign-in and a URL |

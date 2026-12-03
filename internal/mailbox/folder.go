@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"sync/atomic"
 )
 
 // Folder is a mailbox in a directory the user's own tool shares between machines. Each group is a
@@ -20,6 +21,22 @@ import (
 type Folder struct {
 	root string
 	fs   folderFS
+	// gate, when set, keeps a stuck file system call from being joined by another.
+	gate *Gate
+}
+
+// Gate is shared by the folders a long-running caller opens on one location, one after another: while a
+// call it let through is still stuck in the file system, the next one fails at once with
+// context.DeadlineExceeded instead of starting another that would hang beside it.
+type Gate struct{ busy atomic.Bool }
+
+// OpenGatedFolder is OpenFolderContext with every file system call, opening included, passing gate.
+func OpenGatedFolder(ctx context.Context, path string, gate *Gate) (*Folder, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, ErrNoFolder
+	}
+	return openGatedFolder(ctx, abs, osFS{root: abs, syncDir: fsyncDir}, gate)
 }
 
 // folderFS is the file system a folder mailbox runs on, by paths relative to the folder; a call may stall,
@@ -62,13 +79,47 @@ func ResolveFolder(ctx context.Context, path string) (string, error) {
 }
 
 func openFolder(ctx context.Context, abs string, fsys folderFS) (*Folder, error) {
-	if _, err := within(ctx, func() (struct{}, error) { return struct{}{}, fsys.statRoot() }); err != nil {
-		if ctx.Err() != nil {
+	return openGatedFolder(ctx, abs, fsys, nil)
+}
+
+func openGatedFolder(ctx context.Context, abs string, fsys folderFS, gate *Gate) (*Folder, error) {
+	if _, err := gated(ctx, gate, func() (struct{}, error) { return struct{}{}, fsys.statRoot() }); err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		return nil, ErrNoFolder
 	}
-	return &Folder{root: abs, fs: fsys}, nil
+	return &Folder{root: abs, fs: fsys, gate: gate}, nil
+}
+
+// gated is within, letting a call through gate only when no earlier one is still running.
+func gated[T any](ctx context.Context, gate *Gate, call func() (T, error)) (T, error) {
+	if gate == nil {
+		return within(ctx, call)
+	}
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if !gate.busy.CompareAndSwap(false, true) {
+		return zero, context.DeadlineExceeded
+	}
+	type result struct {
+		v   T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := call()
+		gate.busy.Store(false) // before the answer, so the caller's next call finds the gate open
+		done <- result{v, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case r := <-done:
+		return r.v, r.err
+	}
 }
 
 func (f *Folder) Root() string { return f.root }
@@ -106,6 +157,12 @@ func within[T any](ctx context.Context, call func() (T, error)) (T, error) {
 // Put writes blob to a temporary file, syncs it, and renames it into place, so a reader or a folder tool
 // never sees a partial blob. A rename over an existing name writes the same bytes.
 func (f *Folder) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	return f.PutChecked(ctx, group, blob, nil)
+}
+
+// PutChecked is Put asking check right before the write, after the existence check, in the same call: a
+// write that outlived its caller's deadline still asks, and writes nothing once the check fails.
+func (f *Folder) PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error) {
 	if len(blob) > MaxBlob {
 		return "", ErrTooLarge
 	}
@@ -114,12 +171,17 @@ func (f *Folder) Put(ctx context.Context, group string, blob []byte) (string, er
 		return "", err
 	}
 	name := Name(blob)
-	return within(ctx, func() (string, error) {
+	return gated(ctx, f.gate, func() (string, error) {
 		if existing, err := f.fs.readFile(path.Join(dir, name)); err == nil && Name(existing) == name {
 			if err := f.fs.sync(dir); err != nil { // a retry after a failed directory sync: ack only once it holds
 				return "", fmt.Errorf("mailbox: %w", err)
 			}
 			return name, nil
+		}
+		if check != nil {
+			if err := check(ctx); err != nil {
+				return "", err
+			}
 		}
 		if err := f.fs.write(dir, name, blob); err != nil {
 			return "", fmt.Errorf("mailbox: %w", err)
@@ -134,7 +196,7 @@ func (f *Folder) List(ctx context.Context, group, _ string) ([]string, string, e
 	if err != nil {
 		return nil, "", err
 	}
-	entries, err := within(ctx, func() ([]os.DirEntry, error) { return f.fs.readDir(dir) })
+	entries, err := gated(ctx, f.gate, func() ([]os.DirEntry, error) { return f.fs.readDir(dir) })
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, "", nil
 	}
@@ -162,7 +224,7 @@ func (f *Folder) Get(ctx context.Context, group, name string) ([]byte, error) {
 	if !ValidName(name) {
 		return nil, ErrBadName
 	}
-	data, err := within(ctx, func() ([]byte, error) { return f.fs.readFile(path.Join(dir, name)) })
+	data, err := gated(ctx, f.gate, func() ([]byte, error) { return f.fs.readFile(path.Join(dir, name)) })
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -307,7 +369,7 @@ func (f *Folder) DeleteGroup(ctx context.Context, group string) error {
 	if err != nil {
 		return err
 	}
-	_, err = within(ctx, func() (struct{}, error) {
+	_, err = gated(ctx, f.gate, func() (struct{}, error) {
 		r, err := os.OpenRoot(f.root)
 		if err != nil {
 			return struct{}{}, err

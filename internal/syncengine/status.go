@@ -39,18 +39,22 @@ type DeviceStatus struct {
 
 // Status is the device's view of its group. It names devices, never an account.
 type Status struct {
-	Group      string         `json:"group"`
-	Device     string         `json:"device"`
-	Role       string         `json:"role"`
-	Mailbox    string         `json:"mailbox"`
-	Membership int64          `json:"membership_version"`
-	Epoch      int64          `json:"epoch"`
-	Takeovers  int64          `json:"takeovers"`
-	Halted     bool           `json:"halted"`
-	Unpushed   int            `json:"unpushed"`
-	LastPull   *time.Time     `json:"last_pull,omitempty"`
-	NewestSeen *time.Time     `json:"newest_change_seen,omitempty"`
-	Devices    []DeviceStatus `json:"devices"`
+	Group      string `json:"group"`
+	Device     string `json:"device"`
+	Role       string `json:"role"`
+	Mailbox    string `json:"mailbox"`
+	Membership int64  `json:"membership_version"`
+	Epoch      int64  `json:"epoch"`
+	Takeovers  int64  `json:"takeovers"`
+	// Takeover is the hash of the newest takeover on the line, so a different winner with the same number shows.
+	Takeover string `json:"takeover,omitempty"`
+	// TakeoverPrimary is the device that newest takeover made primary.
+	TakeoverPrimary string         `json:"takeover_primary,omitempty"`
+	Halted          bool           `json:"halted"`
+	Unpushed        int            `json:"unpushed"`
+	LastPull        *time.Time     `json:"last_pull,omitempty"`
+	NewestSeen      *time.Time     `json:"newest_change_seen,omitempty"`
+	Devices         []DeviceStatus `json:"devices"`
 	// Removed lists every device ever removed, so nobody re-invites one by mistake.
 	Removed []string `json:"removed"`
 	// Misbehaving are devices proven to have signed two different ops at one seq: remove them.
@@ -166,7 +170,20 @@ func (e *Engine) Readable(ctx context.Context, r Removal) (Readable, error) {
 	return out, nil
 }
 
+// Status reads the device's view in one read transaction, so a move or rejoin committing meanwhile never
+// pairs one identity with another's chain.
 func (e *Engine) Status(ctx context.Context) (Status, error) {
+	view, done, err := e.store.ReadView(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	defer done()
+	v := *e
+	v.store = view
+	return v.status(ctx)
+}
+
+func (e *Engine) status(ctx context.Context) (Status, error) {
 	cfg, err := e.config(ctx)
 	if err != nil {
 		return Status{}, err
@@ -174,6 +191,9 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	res, err := e.resolution(ctx, cfg)
 	if err != nil {
 		return Status{}, err
+	}
+	if e.afterStatusChain != nil {
+		e.afterStatusChain()
 	}
 	id, err := e.identity(ctx)
 	if err != nil {
@@ -183,6 +203,11 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st := Status{Group: cfg.Group, Device: id.device.ID, Mailbox: cfg.Location, Membership: head.Seq, Epoch: head.Epoch,
 		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removalsOf(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
+	for _, c := range res.Line {
+		if c.Kind == membership.Takeover {
+			st.Takeover, st.TakeoverPrimary = c.Hash(), c.Primary
+		}
+	}
 	st.Moved = head.Moved
 	var left []leftBehind
 	if _, err := getJSON(ctx, e.store, keyLeftBehind, &left); err != nil {

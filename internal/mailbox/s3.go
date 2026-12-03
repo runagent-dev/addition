@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -155,6 +156,9 @@ type S3 struct {
 	now    func() time.Time
 	// unconditional is set once the store refused If-None-Match (Backblaze B2 does): a HEAD alone guards puts.
 	unconditional atomic.Bool
+	resume        *S3ListResume
+	// resumed is whether the last List went on from a carried-over listing.
+	resumed atomic.Bool
 }
 
 // ErrOldVersionsRemain is a group deleted from a versioned bucket that would not let this device list or
@@ -165,6 +169,8 @@ type S3Options struct {
 	// Client sends the requests; nil uses one that honours HTTPS_PROXY and NO_PROXY like provider calls.
 	Client *http.Client
 	Now    func() time.Time
+	// Resume, when set, carries a listing a rate limit cut short over to the next List of that group.
+	Resume *S3ListResume
 }
 
 // ErrNoS3Credentials is a bucket mailbox opened without this device's credentials.
@@ -187,7 +193,7 @@ func OpenS3(raw string, creds S3Credentials, o S3Options) (*S3, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &S3{loc: loc, creds: creds, client: client, now: o.Now}, nil
+	return &S3{loc: loc, creds: creds, client: client, now: o.Now, resume: o.Resume}, nil
 }
 
 func (s *S3) key(group, name string) string {
@@ -219,6 +225,12 @@ func (s *S3) target(key, query string) *url.URL {
 }
 
 func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	return s.PutChecked(ctx, group, blob, nil)
+}
+
+// PutChecked is Put asking check right before each write request, after the existence check: a failing
+// check writes nothing.
+func (s *S3) PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error) {
 	if len(blob) > MaxBlob {
 		return "", ErrTooLarge
 	}
@@ -242,6 +254,11 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
+			if errors.Is(err, ErrBusy) {
+				if err := waitOutBusy(ctx, err); err != nil {
+					return "", err
+				}
+			}
 			lastErr = err
 			continue
 		}
@@ -252,6 +269,11 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 			lastErr = s3Error(status)
 			continue
 		}
+		if check != nil {
+			if err := check(ctx); err != nil {
+				return "", err
+			}
+		}
 		var conditional http.Header
 		if !s.unconditional.Load() {
 			conditional = http.Header{"If-None-Match": {"*"}}
@@ -261,6 +283,9 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 		case err != nil:
 			if ctx.Err() != nil {
 				return "", ctx.Err()
+			}
+			if errors.Is(err, ErrBusy) {
+				return "", err
 			}
 			lastErr = err
 		case status == http.StatusOK:
@@ -298,14 +323,34 @@ type s3Listing struct {
 	NextContinuationToken string `xml:"NextContinuationToken"`
 }
 
-// List returns every blob of the group: a bucket lists by name, not by arrival, so it has no cursor.
+// List returns every blob of the group: a bucket lists by name, not by arrival, so it has no cursor. With a
+// Resume, a listing a 429 cut short goes on from the refused page; such a listing only fills a cache (see
+// FreshLister).
 func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error) {
+	names, err := s.list(ctx, group, true)
+	return names, "", err
+}
+
+// ListFresh lists every name from the first page, leaving any carried-over listing as it is.
+func (s *S3) ListFresh(ctx context.Context, group string) ([]string, error) {
+	return s.list(ctx, group, false)
+}
+
+// ListedFresh reports whether the last List started from the first page.
+func (s *S3) ListedFresh() bool { return !s.resumed.Load() }
+
+func (s *S3) list(ctx context.Context, group string, resume bool) ([]string, error) {
 	if !ValidName(group) {
-		return nil, "", ErrBadName
+		return nil, ErrBadName
 	}
 	prefix := s.key(group, "") + "/"
+	var token string
 	var names []string
-	token := ""
+	if resume {
+		token, names = s.resume.take(group)
+		s.resumed.Store(token != "")
+	}
+	carried := token != ""
 	for range maxListPages {
 		q := map[string]string{"list-type": "2", "prefix": prefix, "encoding-type": "url"}
 		if token != "" {
@@ -313,34 +358,47 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 		}
 		status, data, err := s.do(ctx, http.MethodGet, s.target("", awsQuery(q)), nil, 16<<20, nil)
 		if err != nil {
-			return nil, "", err
+			if resume && errors.Is(err, ErrBusy) && token != "" {
+				s.resume.keep(group, token, names)
+			}
+			return nil, err
 		}
+		if carried && status == http.StatusBadRequest { // the bucket no longer takes the carried token: start over
+			s.resume.keep("", "", nil)
+			s.resumed.Store(false)
+			token, names, carried = "", nil, false
+			continue
+		}
+		carried = false
 		if status != http.StatusOK {
-			return nil, "", s3Error(status)
+			return nil, s3Error(status)
 		}
 		var page s3Listing
 		if err := xml.Unmarshal(data, &page); err != nil {
-			return nil, "", errors.New("mailbox: a malformed bucket listing")
+			return nil, errors.New("mailbox: a malformed bucket listing")
 		}
 		for _, c := range page.Contents {
 			key, err := url.QueryUnescape(c.Key)
 			if err != nil {
-				return nil, "", errors.New("mailbox: a malformed bucket listing")
+				return nil, errors.New("mailbox: a malformed bucket listing")
 			}
 			if name := strings.TrimPrefix(key, prefix); ValidName(name) {
 				names = append(names, name)
 			}
 		}
 		if !page.IsTruncated {
+			if resume {
+				s.resume.keep("", "", nil)
+			}
 			slices.Sort(names)
-			return slices.Compact(names), "", nil
+			return slices.Compact(names), nil
 		}
 		if page.NextContinuationToken == "" {
-			return nil, "", errors.New("mailbox: the bucket cut its listing short without saying where it goes on")
+			return nil, errors.New("mailbox: the bucket cut its listing short without saying where it goes on")
 		}
 		token = page.NextContinuationToken
 	}
-	return nil, "", errors.New("mailbox: the bucket listing did not end")
+	return nil, errors.New("mailbox: the bucket listing did not end")
 }
 
 func (s *S3) Get(ctx context.Context, group, name string) ([]byte, error) {
@@ -489,6 +547,11 @@ func (s *S3) deleteObject(ctx context.Context, target *url.URL) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if errors.Is(err, ErrBusy) {
+				if err := waitOutBusy(ctx, err); err != nil {
+					return err
+				}
+			}
 			lastErr = err
 			continue
 		case status == http.StatusNotFound:
@@ -502,6 +565,9 @@ func (s *S3) deleteObject(ctx context.Context, target *url.URL) error {
 		case err != nil:
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, ErrBusy) {
+				return err
 			}
 			lastErr = err
 		case status == http.StatusNoContent || status == http.StatusOK || status == http.StatusNotFound:
@@ -547,6 +613,9 @@ func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, lim
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
 			}
+			if errors.Is(err, ErrBusy) {
+				return 0, nil, err
+			}
 			lastErr = err
 			continue
 		}
@@ -574,6 +643,14 @@ func (s *S3) once(ctx context.Context, method string, u *url.URL, body []byte, l
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return 0, nil, transportError(err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_ = resp.Body.Close() // its headers say it all; a body that stalls must not hold the answer
+		return 0, nil, busyFrom(resp.Header, s.now())
+	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close() // an error is judged on its status alone, and its body can echo the request
+		return resp.StatusCode, nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	_ = resp.Body.Close()
@@ -667,3 +744,53 @@ func awsQuery(q map[string]string) string {
 	sort.Strings(pairs)
 	return strings.Join(pairs, "&")
 }
+
+// S3ListResume keeps a listing a rate limit cut short, for a caller that lists one group again and again:
+// the next listing goes on from the page that was refused instead of starting over.
+type S3ListResume struct {
+	mu    sync.Mutex
+	group string
+	token string
+	names []string
+	// pages counts the cut-short listings carried over in a row.
+	pages int
+}
+
+func (r *S3ListResume) take(group string) (string, []string) {
+	if r == nil {
+		return "", nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.group != group {
+		return "", nil
+	}
+	return r.token, slices.Clone(r.names)
+}
+
+func (r *S3ListResume) keep(group, token string, names []string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if group == "" || token == "" {
+		r.group, r.token, r.names, r.pages = "", "", nil, 0
+		return
+	}
+	pages := 1
+	if r.group == group && r.token != "" {
+		pages = r.pages + 1
+	}
+	if len(names) > maxResumeNames || pages > maxResumePages { // too much to carry: the next listing starts over
+		r.group, r.token, r.names, r.pages = "", "", nil, 0
+		return
+	}
+	r.group, r.token, r.names, r.pages = group, token, slices.Clone(names), pages
+}
+
+// The most a cut-short listing carries over to the next: past it, the next listing starts over.
+var (
+	maxResumeNames = 100000
+	maxResumePages = 64
+)

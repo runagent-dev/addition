@@ -1,6 +1,9 @@
 package vault
 
-import "context"
+import (
+	"context"
+	"database/sql"
+)
 
 // Tx is a write transaction holding the database lock; it offers the same operations as Store.
 type Tx struct {
@@ -25,6 +28,11 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	handle := &Tx{ops: ops{q: tx, key: s.key, vaultID: s.vaultID, now: s.now, journal: newJournal()}}
+	if s.guard != nil {
+		if err := s.guard(ctx, handle); err != nil {
+			return err
+		}
+	}
 	if err := fn(handle); err != nil {
 		return err
 	}
@@ -35,4 +43,46 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Guarded is s with guard run under the writer lock before every write made through it, its single
+// statements included (each then runs in a transaction of its own); a guard's error refuses the write.
+// Reads are unchanged. Closing either closes both.
+func (s *Store) Guarded(guard func(context.Context, *Tx) error) *Store {
+	g := *s
+	g.guard = guard
+	g.ops.q = guardedWrites{querier: s.db, store: &g}
+	return &g
+}
+
+// guardedWrites runs each statement that writes inside its store's guarded writer transaction.
+type guardedWrites struct {
+	querier
+	store *Store
+}
+
+func (w guardedWrites) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	var res sql.Result
+	err := w.store.WithImmediateTx(ctx, func(tx *Tx) error {
+		var err error
+		res, err = tx.q.ExecContext(ctx, query, args...)
+		return err
+	})
+	return res, err
+}
+
+// ReadView is s seen through one read transaction: every read through it sees the same moment, so values
+// another process commits meanwhile never mix with older ones. It must not write. done ends it.
+func (s *Store) ReadView(ctx context.Context) (view *Store, done func(), err error) {
+	if s.inView {
+		return s, func() {}, nil // already one moment: a nested view is the same one
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	v := *s
+	v.ops.q = tx
+	v.inView = true
+	return &v, func() { _ = tx.Rollback() }, nil
 }

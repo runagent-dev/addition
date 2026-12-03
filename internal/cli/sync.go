@@ -38,7 +38,7 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newSyncInitCmd(s), newSyncInviteCmd(s), newSyncJoinCmd(s), newSyncApproveCmd(s), newSyncRemoveCmd(s),
-		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s), newSyncRotateCmd(s), newSyncMoveCmd(s))
+		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s), newSyncRotateCmd(s), newSyncMoveCmd(s), newSyncWatchCmd(s))
 	return cmd
 }
 
@@ -302,6 +302,26 @@ func newSyncHomeCmd(s *service.Service) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&f.NoBrowser, "no-browser", false, "print the authorize URL and finish later with `addition connect --complete`")
+	return cmd
+}
+
+func newSyncWatchCmd(s *service.Service) *cobra.Command {
+	var o service.WatchOptions
+	cmd := &cobra.Command{
+		Use:   "watch [--interval <duration>]",
+		Short: "Keep this device current in the foreground: push after local writes, pull on an interval",
+		Long: "Runs until stopped (Ctrl-C or SIGTERM, exit 0), under your own supervisor if you like (systemd,\n" +
+			"launchd, tmux). Pushes a few seconds after a local write (the UI's too), pulls every --interval, and\n" +
+			"backs off while the mailbox fails. Each step is one JSON line on stdout: started, pushed, pulled, error,\n" +
+			"takeover, moved, joined, waiting, halted, misbehaving, rotation, removed, dropped, stopped. It never prompts\n" +
+			"and never changes membership: a removed device stops it (exit 6, device-removed). One watch runs per vault.",
+		Args: noArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			o.Events = cmd.OutOrStdout()
+			return s.SyncWatch(cmd.Context(), o)
+		},
+	}
+	cmd.Flags().DurationVar(&o.Interval, "interval", service.DefaultWatchInterval, "how often to pull (from 10s to 24h)")
 	return cmd
 }
 

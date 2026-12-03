@@ -133,8 +133,41 @@ sealed in each device's vault and never sync; when `AWS_ACCESS_KEY_ID`/`AWS_SECR
 `--s3-credentials <file>` given to a command wins over both for that command. Keep the mailbox off your only machine: after a loss it may be the
 last copy.
 
-Commands push and pull on their own; `addition sync` does it now. Removing a device cannot take back what it already
-read, so `sync rotate` walks you through each credential: it revokes by API where the provider allows (the whole
+Commands push and pull on their own; `addition sync` does it now, and `addition sync watch` keeps a machine current
+in the foreground (a push a few seconds after any local write, a pull every `--interval`, default 5 minutes, JSON
+lines on stdout; one per vault, stopped with Ctrl-C). Run it under your own supervisor if you want it always on, for
+example a systemd user unit:
+
+```ini
+# ~/.config/systemd/user/addition-sync.service, then: systemctl --user enable --now addition-sync
+[Service]
+ExecStart=%h/.local/bin/addition sync watch
+# The data dir must be the one your shell uses: `addition doctor` prints it as "home". It is ADDITION_HOME
+# when set, else $XDG_DATA_HOME/addition (by default ~/.local/share/addition). Name it if yours differs.
+Environment=ADDITION_HOME=%h/.local/share/addition
+Restart=on-failure
+RestartPreventExitStatus=6
+[Install]
+WantedBy=default.target
+```
+
+The unit needs the vault's master key the way you set it up at `addition init`: a key in the OS keychain works only
+while your login keyring is unlocked for the user session (a headless server usually has none); `--key-file`'s
+`master.key` in the data dir works as is; `ADDITION_MASTER_KEY` belongs in an `EnvironmentFile=` readable only by
+you, never inline in the unit, which `systemctl show` prints to anyone.
+
+With a bucket mailbox the watch uses the credentials sealed in the vault. Only commands that open the mailbox
+renew that copy, from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` when they are set, or from
+`--s3-credentials <file>` where a command takes it (`sync init`, `sync join`, `sync move`): `addition sync` and the
+other sync commands that reach the mailbox (`invite`, `approve`, `remove`, `primary`, `devices`, `rotate`), and the
+account commands that sync around themselves (`call`, tools, `accounts`, `connect`). `sync status`, `sync conflicts`
+and `doctor` read only the vault and renew nothing. The watch reads its own environment only when there is no
+sealed copy, or once when the bucket refuses the sealed copy, and never stores what it read there.
+
+It exits 6 (`device-removed`) when the device was removed from its group, which is why the unit does not restart on
+6; on macOS a launchd agent running `addition sync watch` works too. Nothing is installed for you.
+
+Removing a device cannot take back what it already read, so `sync rotate` walks you through each credential: it revokes by API where the provider allows (the whole
 Google grant, with every app under it), opens the provider's page where only you can act (GitHub's authorized apps,
 token pages, OAuth client consoles), and reconnects; run it again to resume. An account whose refresh token rotates
 (Slack) refreshes only on one home device, which `addition sync home <app>:<alias>` moves. Like export, setting up
