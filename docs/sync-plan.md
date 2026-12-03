@@ -1064,6 +1064,171 @@ addition gmail search-messages -a work …     # runs on the broker
 - `addition remote logout` and `addition serve clients remove` end a client's access at once. Nothing is cached
   client-side to rotate.
 
+### 6.1 What S2a pins
+
+S2a adds `internal/brokerchan` (formats and the client transport), `internal/brokerserve` (the device listener),
+`internal/netserve` (listening rules and rate limits shared with `mailbox serve`) and the broker and remote parts of
+`internal/service`. `shared/test-fixtures/broker_channel.yaml` pins every byte format below with a vector made
+independently of the Go code. Only the standard library and the primitives of §5.8 are used.
+
+**Commands.**
+
+```bash
+addition serve --public-url <url> [--listen 127.0.0.1:8788] [--allow-host <name>] \
+  [--tls-cert <file> --tls-key <file> | --plain-http] [--client-ip-header <name>] [--ui-port <n>]
+addition serve invite --allow <app:alias>... [--name <n>]
+addition serve invite --unattended --allow <app:alias>... [--name <n>] [--expires 15m] [--reusable]
+addition serve clients                       # same as `serve clients list`
+addition serve clients remove <name|id>
+addition remote login [--key-file]
+addition remote logout [--local]
+```
+
+- `serve`, `serve invite`, `serve clients remove` and `remote login` are human-only (stdin a terminal, exit 6
+  `human-only`). `serve clients list` and `remote logout` are not: listing reads, and logging out only gives access up.
+- `--public-url` is `https://host[:port]`, or `http://` on loopback, with no path, query or user. It may be omitted
+  only when `--listen` is on loopback (then it is `http://<listen address>`). Its host is added to the allowed `Host`
+  names. `--listen` takes `ip:port` and follows `mailbox serve`'s rules: off loopback it needs TLS or `--plain-http`.
+- `serve` runs one per data dir (`serve.lock`), records the public URL for `serve invite`, starts the UI on
+  `127.0.0.1` and prints its single-use link and the listening address to the terminal. Nothing goes to stdout. The
+  UI is never on the device listener, which answers only the three routes below.
+
+**Keys.** The broker has one Ed25519 and one X25519 key, made at the first `serve`; each client login has one
+Ed25519 key. Private halves are sealed in the vault. Responses are sealed to a fresh X25519 key per request, so a
+client needs no long-lived one.
+
+- Broker fingerprint: `hex(sha256("addition-broker-identity/v1" NUL ed25519 || x25519))`.
+- Client id: the first 32 hex characters of `sha256("addition-broker-client/v1" NUL ed25519)`.
+- Signatures are `syncrypto.Sign` (Ed25519 over domain, NUL, message). Every signed encoding is Go's compact JSON of
+  a fixed struct.
+
+**Invite code** (interactive): unpadded base32 in groups of four of `0xB1 || fingerprint (32) || secret (16) ||
+expiry (8, big-endian unix seconds) || public URL`. One use, 15 minutes. From the secret: the invite id
+`hex(HKDF-SHA256(secret, "addition-broker-invite-id/v1", 16))` and a MAC key
+`HKDF-SHA256(secret, "addition-broker-invite-mac/v1", 32)`. The broker keeps the id and the MAC key, not the secret.
+
+**Routes.**
+
+| Route | Auth | |
+|---|---|---|
+| `GET /broker/v1/identity` | none | `{"v":1,"ed25519":…,"x25519":…}`; the client checks it against the code's fingerprint (`broker-mismatch`) |
+| `POST /broker/v1/pair` | invite MAC | the pairing request, at most 4 KiB |
+| `POST /broker/v1/rpc` | client signature | every operation, sealed |
+
+One sealed route replaces §6's "the same `/api/v1`": a path per operation would tell a proxy what is asked.
+
+**Pairing.** The request is `{"v":1,"broker":<fingerprint>,"invite":<id>,"key":<ed25519>,"mac":…,"sig":…}`; both
+`mac` (HMAC-SHA256, over domain `addition-broker-pair/v1`, NUL, message) and `sig` (the client's key, same domain)
+cover the JSON of `{v,broker,invite,key}`. The reply `{"v":1,"state":"pending","client":<id>}` carries
+`Addition-Signature` over domain `addition-broker-pair-reply/v1` of `hex(sha256(request)) NUL reply`. The first
+request with a valid MAC takes the invite; the same bytes again get the same answer, and any other is 409
+`invite-used`. Both screens show six words of `syncrypto.Words("addition-broker-words/v1", broker ed25519, broker
+x25519, client ed25519, invite id)`. The client asks its person to confirm them too (so a substituted code is caught
+there), and the client record stays `pending`, allowed only `status` and `logout`, until the person running
+`serve invite` types `yes` on the broker. A competing requester needs the secret to be heard at all, and if it gets
+in first the words differ and the invite is spent. `serve invite` waits in the foreground; leaving it, a `no`, or
+the expiry deletes the invite and the pending client.
+
+**Channel.** A request is `POST /broker/v1/rpc` with headers `Addition-Client`, `Addition-Date` (unix ms),
+`Addition-Nonce` (16 random bytes, hex), `Addition-Body-Hash` and `Addition-Signature`; the body is the sealed bytes.
+
+- Header: the JSON of `{v,broker,client,date,nonce,body}`; `body` is the hex SHA-256 of the sealed bytes.
+- Sealed: `syncrypto.Seal` to the broker's X25519 key, context `addition-broker-request/v1 NUL header with body ""`.
+- Signature: the client's key, domain `addition-broker-request/v1`, over the header. The request hash is
+  `syncrypto.Hash` of the same domain and message.
+- Plaintext: `{"v":1,"reply_key":…,"op":…,"args":{…},"caller":{"agent","cwd","parent","pid"}}`.
+- Response: HTTP 200; the body is `syncrypto.Seal` to `reply_key`, context `addition-broker-response/v1 NUL request
+  hash`; `Addition-Signature` is the broker's, domain `addition-broker-response/v1`, over
+  `request hash NUL hex(sha256(body))`. Plaintext: `{"v":1,"stdout":…,"notices":…,"error":{"code","message","exit"},
+  "file":{"status","content_type","body"}}`; absent fields are empty.
+- The broker takes a request in this order: `Host`; the address's rate; the headers (known client, signature, date
+  within 2 minutes of its clock, nonce unseen) before any body is read; a place in flight; the body, which must
+  match the signed hash; the seal; then, in one transaction, the nonce is stored, the client is checked again and a
+  limited client's use is spent. Only then does anything run.
+- Seen nonces are kept in the vault until twice the window has passed. Pruning them raises a stored floor to the
+  newest date pruned, and no request dated at or before the floor is taken, so neither a restart nor a clock set
+  back reopens a nonce.
+- A refusal before the seal opens is unsigned: 401 `unauthorized` (unknown, removed, expired or used-up client, bad
+  signature, stale or repeated request), 409 `invite-used`, 413 `too-large`, 421, 429 `busy`. A client treats these
+  as advice only and never deletes its keys on one without being asked to log out.
+- The client uses a fresh connection per request, follows no redirect, never retries, and reaches https through
+  `HTTPS_PROXY`/`NO_PROXY` like provider calls (loopback http through none). A proxy sees the client id, a time, a
+  nonce and sizes; no account, operation or content.
+
+**Operations.** `status`, `logout`, `call`, `accounts.list`, `accounts.show`, `accounts.check`, `search`,
+`describe`. Anything else is refused: the call log, activity, settings, account management, OAuth clients, sync and
+tokens have no operation. Curated tool commands do not exist yet (cli-plan M5), so none is forwarded; `addition
+tools` and `providers` list the local catalog on either side.
+
+**Grants** hold account record ids, chosen by `--allow` at the broker's terminal (at least one). They are resolved
+against the accounts as they are at each request:
+
+- Only granted accounts are ever looked up. An alias outside the grant, an account that does not exist, and an app
+  with nothing granted give the same `not-granted` (exit 6) text.
+- Without `-a`: the app's default if it is granted, else the only granted account, else `account-required` naming
+  granted aliases only.
+- `accounts list` and `check` cover granted accounts only; `search` and `describe` cover only the operations of
+  apps with a granted account (catalog data, never vault data).
+- A call to one of the provider's own OAuth endpoints is refused (`path-not-allowed`): it could mint a token.
+- The proxy engine is the one `addition call` uses. Besides the echo guard on the token sent, a response holding any
+  other credential the vault knows is withheld (`credential-echo`). A token an API itself creates in a response
+  passes, as it would locally.
+- Access ends at once: removal or logout is checked again in the transaction that writes `started`, before a 429
+  or 401 retry, and before the response is sealed.
+- Errors keep their code and exit status. A message that could name a path or another of the broker's records is
+  replaced by a fixed one.
+
+**Call log.** The broker writes the log, and its `started` row is committed before anything goes to the provider. The
+sealed details gain `client: {id, name}`; `cwd`, `parent_process`, `parent_pid` and the claimed agent are what the
+client reports, capped and scrubbed. `addition log` shows `client`. A row whose details are withheld keeps the
+client. The thin client writes no log.
+
+**`--unattended`** relaxes exactly one thing: no second screen. A person at the broker's terminal creates the
+client's key there, the grant is active at once, and the identity is printed to that terminal alone as
+`addn-remote1.<base64url JSON {url, ed25519, x25519, key}>` for `ADDITION_REMOTE`. No words are compared and the
+runner needs no `remote login`. By default it is good for **one** operation (`logout` is free) within **15 minutes**.
+`--reusable` and `--expires` (1 minute to 90 days) widen that, explicitly, for a CI secret. The grant is the
+`--allow` list, never "all". The identity holds a private key: anyone with it has the grant until it expires, is
+used up, or is removed.
+
+**The thin client.** `remote login` needs a vault that holds no account, OAuth client or sync group (`vault-not-empty`;
+it creates the vault if there is none, as `sync join` does). It stores the broker's URL and keys and its own key
+sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
+
+| Commands | Behaviour |
+|---|---|
+| `call`, `search`, `describe`, `accounts` (`list`, `show`, `check`, also `auth check`) | run on the broker |
+| `version`, `help`, `guide`, `providers`, `tools`, `init`, `mailbox serve`, `remote logout` | local: they touch no account |
+| everything else (`connect`, `client`, `accounts default`/`remove`, `vault`, `sync`, `log`, `ui`, `doctor`, `serve`, `remote login`) | refused, `remote-logged-in` (exit 2) |
+
+- A forwarded command never falls back to a local account: a remote login that cannot be read is an error.
+- `ADDITION_REMOTE` (set but empty is `invalid-remote`) names the broker without any vault and creates none. If the
+  data dir meanwhile holds accounts, a client, a sync group or a stored remote login, the commands above fail with
+  `remote-ambiguous` rather than choose.
+- A marked vault refuses to store an account or OAuth client, so a `connect` or UI left running cannot add one.
+- Output and exit codes match the local commands: stdout is the bytes the broker's command produced, notices and the
+  error envelope go to stderr. `-o` is checked before anything is sent and written by the client.
+- `remote logout` ends the client at the broker, then forgets its keys. A broker that answers 401 already does not
+  know it: the keys are forgotten and `broker_confirmed` is false. A broker that cannot be reached is an error that
+  keeps them; `--local` forgets them anyway, leaving the broker to `serve clients remove`.
+
+**Vault** (migration 009): `broker_state`, `broker_clients`, `broker_invites` (each value sealed with AAD naming
+table and key) and `broker_nonces`; the plain `meta` row `remote_login` marks a thin client. All device-local: never
+in an export or an op. Audit rows: `broker-invite`, `broker-pair`, `broker-client-removed`, `remote-login`,
+`remote-logout`, with the client id and nothing else.
+
+**Limits.** Call request body 8 MiB (`body-too-large`), sealed request 12 MiB, upstream response body 16 MiB
+(`response-too-large`, exit 2). 8 operations in flight, 4 per client, 64 MiB of request bodies in flight; a token
+bucket per address (20 a second, burst 120, a refused credential costs 5) and per client (10 a second, burst 60);
+256 connections, 32 per address; headers 10 s, a request body 1 minute, an operation 5 minutes. 64 accounts a grant,
+16 live invites, 128 clients. `--client-ip-header` as for `mailbox serve`. One log line per request on stderr: time,
+route, status and a shortened client id, never an operation, account or body.
+
+**New errors:** `remote-denied` (3), `not-granted` (6), `remote-logged-in`, `remote-ambiguous`, `invalid-remote`,
+`not-logged-in`, `vault-not-empty`, `broker-not-configured`, `unknown-client`, `client-exists`, `too-many-clients`,
+`invite-expired`, `serve-running`, `response-too-large` (2), `broker-mismatch`, `invite-used`, `pairing-denied` (6),
+`broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` (5).
+
 ## 7. Moving between local and hosted
 
 Every mode uses the same vault and protocol, so a move is "enroll, sync, remove" or "move the blobs":

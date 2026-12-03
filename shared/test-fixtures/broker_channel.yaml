@@ -1,0 +1,41 @@
+# Broker pairing and channel vectors (docs/sync-plan.md §6.1), computed independently of the Go code.
+# Seeds and secrets here are test values only.
+broker:
+  ed25519_seed: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+  x25519_seed: "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+  ed25519: "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+  x25519: "ZLEBsdC+WocEvQePmJUAH8A+jp+VIvGI3RKNmEbUhGY="
+  fingerprint: "536cff3adfe6dc83e333fc7c8f766a49ec566409a8ec3abbf1ef5edbf4600124"
+client:
+  seed: "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0"
+  key: "AgvUJ0RrcjQk2A0srTUro982SdDvj6rgyn6yVEOUGyk="
+  id: "020303dc55b09666c4258b875a94f6cd"
+invite:
+  secret: "000102030405060708090a0b0c0d0e0f"
+  id: "0ae962a2fe436bb8d4a2b4de61f0ef65"
+  mac_key: "58c0a527b849c6e45909dee9a329d4008ca982c20a9d8b7064b6fa811cfd3498"
+  url: "https://home.example.ts.net:8443"
+  expires: 1800000000
+  code: "WFJW-Z7Z2-37TN-ZA7D-GP6H-ZD3W-NJE6-YVTE-BGUO-YOV3-6HXV-5W7U-MAAS-IAAB-AIBQ-IBIG-A4EA-SCQL-BQGQ-4DYA-AAAA-A22J-2IAG-Q5DU-OBZT-ULZP-NBXW-2ZJO-MV4G-C3LQ-NRSS-45DT-FZXG-K5B2-HA2D-IMY"
+pair:
+  request: "{\"v\":1,\"broker\":\"536cff3adfe6dc83e333fc7c8f766a49ec566409a8ec3abbf1ef5edbf4600124\",\"invite\":\"0ae962a2fe436bb8d4a2b4de61f0ef65\",\"key\":\"AgvUJ0RrcjQk2A0srTUro982SdDvj6rgyn6yVEOUGyk=\",\"mac\":\"XSSBpwhyRLoymqL7vfbJsq+IliyNylynh+nD7sDET1k=\",\"sig\":\"n8Bnl/dhTVDTMEy3u09LnxnWCdbGW/d+Z34weK+y0i/RWcvfS9T+muZEt2ReEMWLsVD82qBbvseGoHkPasj/Bw==\"}"
+  reply: "{\"v\":1,\"state\":\"pending\",\"client\":\"020303dc55b09666c4258b875a94f6cd\"}"
+  reply_signature: "snWOZv2E3n3vY64IbvAlfb9Xc05k26D9PzbeRwelye0QYLEmbQBUJ77i/y3Vg2PuBg7tYtLmAkBTwP2y0HiiAQ=="
+  words: [drum, yogurt, heron, needle, guitar, bagel]
+request:
+  date: 1799999000123
+  nonce: "000102030405060708090a0b0c0d0e0f"
+  reply_seed: "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+  ephemeral_seed: "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80"
+  plaintext: "{\"v\":1,\"reply_key\":\"WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns=\",\"op\":\"call\",\"args\":{\"app\":\"gmail\",\"account\":\"work\",\"method\":\"GET\",\"path\":\"/gmail/v1/users/me/profile\"},\"caller\":{\"agent\":\"claude-code\",\"cwd\":\"/srv/job\",\"parent\":\"bash\",\"pid\":4242}}"
+  sealed: "JE/juWPomd0pW6/84kjTUw86mnR5ugYwAmgOv+etrUlq69nl842w57rHmpQg4SgfXk12OpkXWfTsKzet4cYy3mHmhwWXqVitY9umDttlXsL2ncZxSfTrkX5A8Iq3dAyIycivc8sSrxqtrNlbO0+eQ/xAJOkV8oXqDYWwpcsrcR+ED9+nIlUD+bj0jS+/2TNhdnSCDStFjrjB9nFJkfvQxebLPhmPdObhbWZhzklEqu0ZWTXRLnX+CzIG0yfw/uBo3IS7SU5Tlzn87Kyh1hvTGSd/vCgF8drJF3EA/uK61G/wruI4wcGImBuSjOvCGx0aMANWqE9DC8zfiy6Mda4LPtl+ThB1XXO20HCcs6UaPc7Y8knMMSTcViKQuCnz5dDvCk1kaAed"
+  header: "{\"v\":1,\"broker\":\"536cff3adfe6dc83e333fc7c8f766a49ec566409a8ec3abbf1ef5edbf4600124\",\"client\":\"020303dc55b09666c4258b875a94f6cd\",\"date\":1799999000123,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"body\":\"3e09927f96370971749c9b65c23c227dd0e87c568fe816975864fbd93515e83d\"}"
+  signature: "S0ZiPVMt/TtSUxIe/ZKBQGrCJYyiyWzM53n841+8304auaJ3XKdfY+i8P8kmfb1zFN+e1FbTx4qFcnz3yv4tDQ=="
+  hash: "cc36ee03b53ffd87ded9884230f03b503081e3babbb3acd68d0c4e7ab8b85846"
+response:
+  ephemeral_seed: "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"
+  plaintext: "{\"v\":1,\"stdout\":\"eyJlbWFpbEFkZHJlc3MiOiJtZUB3b3JrLmV4YW1wbGUifQ==\"}"
+  sealed: "rUOL+uMfbAk9YdQzklXqeYCSyfrdB7l4J/Swrp3ufByMK8qJrHVjZ6ZKFSsxMscYLYhDjYaeXPjxQm8zhfekSPFEuNVxMksym79REMsTgVbPkzqZBlNk7iZ4+PJn2NUvidcq0amL6EDogFpKGylpkDGZ+w=="
+  signature: "zYyZL7iR4k21Emj5vXlqbewEpN50mg3e3/UYmjiDTsGPhuDHxkGSVdoATgGNTjlXNWWZ+lKtPQWU8q8/S+hBAA=="
+unattended:
+  value: "addn-remote1.eyJ1cmwiOiJodHRwczovL2hvbWUuZXhhbXBsZS50cy5uZXQ6ODQ0MyIsImVkMjU1MTkiOiJlYlZXTG8vbVZQbEFlTEVTNkttTHA1QWZoVHJtbGI3WDRPT1JDNjBFbG1RPSIsIngyNTUxOSI6IlpMRUJzZEMrV29jRXZRZVBtSlVBSDhBK2pwK1ZJdkdJM1JLTm1FYlVoR1k9Iiwia2V5IjoiZ1lLRGhJV0doNGlKaW91TWpZNlBrSkdTazVTVmxwZVltWnFibkoyZW42QT0ifQ"
