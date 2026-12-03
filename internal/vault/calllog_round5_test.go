@@ -65,15 +65,43 @@ func TestAPurgeStoppedByTamperReportsWhatEarlierBatchesRemoved(t *testing.T) {
 	}
 }
 
-func TestAPurgeDoesNotWidenABatchPastItsLimit(t *testing.T) {
+func TestAPurgeGetsPastACallLongerThanABatch(t *testing.T) {
+	t.Cleanup(vault.SetCallPurgeBatch(2))
+	s, f := newStore(t)
+	f.now = oldNow
+	appendCall(t, s, "long", vault.CallStarted, `{}`)
+	for i := range 3 {
+		appendCall(t, s, fmt.Sprintf("c%d", i), vault.CallFinished, `{}`)
+	}
+	appendCall(t, s, "long", vault.CallFinished, `{}`)
+	f.now = testNow
+	appendCall(t, s, "fresh", vault.CallFinished, `{}`)
+
+	removed, err := s.PurgeCalls(context.Background(), cutoff)
+	if err != nil || removed != 5 {
+		t.Fatalf("PurgeCalls = %d, %v; want all 5 old rows, in batches of at most 2", removed, err)
+	}
+	purges, _ := callEvents(t, s, vault.CallQuery{Events: []string{vault.CallPurged}})
+	for _, p := range purges {
+		if p.PurgedRows > 2 {
+			t.Errorf("one batch removed %d rows, past its limit of 2", p.PurgedRows)
+		}
+	}
+	if _, err := s.VerifyCallLog(context.Background()); err != nil {
+		t.Errorf("verify after the purge: %v", err)
+	}
+}
+
+func TestAPurgeKeepsALongCallWhoseEndIsStillRetained(t *testing.T) {
 	t.Cleanup(vault.SetCallPurgeBatch(1))
 	s, f := newStore(t)
 	f.now = oldNow
-	appendCall(t, s, "c", vault.CallStarted, `{}`)
+	appendCall(t, s, "long", vault.CallStarted, `{}`)
 	appendCall(t, s, "c", vault.CallFinished, `{}`)
 	f.now = testNow
+	appendCall(t, s, "long", vault.CallFinished, `{}`)
 	if removed, err := s.PurgeCalls(context.Background(), cutoff); err != nil || removed != 0 {
-		t.Errorf("PurgeCalls = %d, %v; want the round to stop rather than widen a 1-row batch to the whole call", removed, err)
+		t.Errorf("PurgeCalls = %d, %v; want nothing: the call's end is newer than the cut-off", removed, err)
 	}
 }
 
