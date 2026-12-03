@@ -10,7 +10,7 @@ import (
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newConnectCmd(s *service.Service, d deps) *cobra.Command {
+func newConnectCmd(s *service.Service, d deps, target *remoteTarget) *cobra.Command {
 	var f service.ConnectOptions
 	var complete, tokenEnv string
 	var tokenStdin bool
@@ -42,12 +42,18 @@ func newConnectCmd(s *service.Service, d deps) *cobra.Command {
 			"  addition connect --complete '<that URL>'\n" +
 			"      finishes the connection. Each authorization works once, for 10 minutes.\n\n" +
 			"Reconnecting an alias asks for the union of the scopes already granted and the app's own,\n" +
-			"and stores what the provider actually granted.",
+			"and stores what the provider actually granted.\n\n" +
+			"On a machine that uses a broker, connect runs there, if the client's grant includes it: reconnect a\n" +
+			"granted account, or add <client>--<alias> when allowed. OAuth then takes --no-browser and --complete.\n" +
+			"Aliases containing -- are kept for those and cannot be created otherwise.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if complete != "" {
 				if len(args) > 0 || f.Alias != "" || f.NoBrowser || f.Method != "" || tokenStdin || tokenEnv != "" {
 					return usageError("--complete takes only the redirect URL")
+				}
+				if target.broker != nil {
+					return target.broker.CompleteConnect(cmd.Context(), complete, cmd.OutOrStdout(), cmd.ErrOrStderr())
 				}
 				result, err := s.CompleteConnect(cmd.Context(), complete)
 				return printConnected(cmd, result, err)
@@ -61,6 +67,9 @@ func newConnectCmd(s *service.Service, d deps) *cobra.Command {
 			f.App, f.Notices = args[0], cmd.ErrOrStderr()
 			f.TokenFlagsConflict = tokenStdin && tokenEnv != ""
 			f.Token = tokenSource(d, tokenStdin, tokenEnv, cmd.InOrStdin())
+			if target.broker != nil {
+				return target.broker.Connect(cmd.Context(), f, cmd.OutOrStdout())
+			}
 			out, err := s.Connect(cmd.Context(), f)
 			if out.Pending != nil {
 				return writeJSON(cmd.OutOrStdout(), out.Pending)

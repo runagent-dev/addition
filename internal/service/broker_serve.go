@@ -90,6 +90,7 @@ func (b *Broker) Pair(ctx context.Context, body []byte) (reply, signature []byte
 			return err
 		}
 		client := clientRecord{ID: id, Serial: newSerial(), Name: defaultName(invite.Name, id), Key: request.Key, Accounts: invite.Accounts,
+			Connect: invite.Connect, ConnectNew: invite.ConnectNew,
 			Pending: true, Invite: invite.ID, CreatedAt: b.s.now().UTC(), ExpiresAt: invite.Expires}
 		if err := writeRecord(ctx, tx, vault.BrokerClient, id, client); err != nil {
 			return err
@@ -205,8 +206,12 @@ func (b *Broker) current(ctx context.Context, r BrokerReader, admitted clientRec
 	return client, err
 }
 
-// storageFailure reports an error code that says the broker's own vault failed, not the request.
+// storageFailure reports an error code that says the broker's own vault failed, not the request. A name the vault
+// would not take is the request's.
 func storageFailure(code string) bool {
+	if code == "invalid-account" {
+		return false
+	}
 	return code == "vault" || code == "vault-busy" || code == "internal" ||
 		slices.ContainsFunc(vaultErrorCodes, func(c vaultErrorCode) bool { return c.code == code })
 }
@@ -217,6 +222,7 @@ func (b *Broker) forRequest() *Broker { return &Broker{s: New(b.s.d), store: b.s
 // syncingOps are the operations whose local commands sync and warn about it.
 var syncingOps = map[string]bool{
 	brokerchan.OpCall: true, brokerchan.OpAccountsList: true, brokerchan.OpAccountsShow: true, brokerchan.OpAccountsCheck: true,
+	brokerchan.OpConnectStart: true, brokerchan.OpConnectComplete: true, brokerchan.OpConnectToken: true,
 }
 
 // syncNotices word a local command's warnings for a client, with nothing of the broker's own in them.
@@ -356,6 +362,12 @@ type describeArgs struct{ brokerchan.DescribeArgs }
 
 func (a *describeArgs) tooLong() bool { return len(a.Op) > maxArgumentName }
 
+type connectArgs struct{ brokerchan.ConnectArgs }
+
+func (a *connectArgs) tooLong() bool {
+	return max(len(a.App), len(a.Alias), len(a.Method)) > maxArgumentName || max(len(a.URL), len(a.Token)) > maxArgumentText
+}
+
 // run does one listed operation besides logout; there is no other.
 func (b *Broker) run(ctx context.Context, client clientRecord, request brokerchan.Request) brokerchan.Response {
 	grant := b.grant(client)
@@ -364,6 +376,8 @@ func (b *Broker) run(ctx context.Context, client clientRecord, request brokercha
 	switch request.Op {
 	case brokerchan.OpCall:
 		return b.call(ctx, grant, request)
+	case brokerchan.OpConnectStart, brokerchan.OpConnectComplete, brokerchan.OpConnectToken:
+		return b.connect(ctx, client, request)
 	case brokerchan.OpStatus:
 		value, err = b.status(ctx, client)
 	case brokerchan.OpAccountsList:
@@ -399,6 +413,47 @@ func (b *Broker) run(ctx context.Context, client clientRecord, request brokercha
 		return brokerchan.Response{Error: failureFor(err)}
 	}
 	return brokerchan.Response{Stdout: stdout.Bytes()}
+}
+
+// connect is `addition connect` for a client whose grant includes it.
+func (b *Broker) connect(ctx context.Context, client clientRecord, request brokerchan.Request) brokerchan.Response {
+	if !client.Connect {
+		return brokerchan.Response{Error: failureFor(connectRefused(client.Name))}
+	}
+	var args connectArgs
+	if err := decodeArgs(request.Args, &args); err != nil {
+		return brokerchan.Response{Error: failureFor(err)}
+	}
+	delegate := &delegatedConnect{b: b, client: client}
+	options := ConnectOptions{App: args.App, Alias: args.Alias, Method: args.Method, delegate: delegate}
+	switch request.Op {
+	case brokerchan.OpConnectStart:
+		options.NoBrowser = true
+		out, err := b.s.Connect(ctx, options)
+		return printed(out.Pending, err)
+	case brokerchan.OpConnectToken:
+		options.Token = func(context.Context) (string, error) { return args.Token, nil }
+		out, err := b.s.Connect(ctx, options)
+		return printed(out.Result, err)
+	}
+	result, err := b.s.completeConnect(ctx, args.URL, delegate)
+	return printed(result, err)
+}
+
+// printed is a command's answer: what it printed, if anything, and how it ended; a connect can do both.
+func printed[T any](value *T, err error) brokerchan.Response {
+	var response brokerchan.Response
+	if value != nil {
+		var stdout bytes.Buffer
+		if writeErr := writeJSON(&stdout, value); writeErr != nil {
+			return brokerchan.Response{Error: failureFor(writeErr)}
+		}
+		response.Stdout = stdout.Bytes()
+	}
+	if err != nil {
+		response.Error = failureFor(err)
+	}
+	return response
 }
 
 func decodeArgs(raw json.RawMessage, args bounded) error {
@@ -478,15 +533,21 @@ var passedOn = map[string]bool{
 	"bad-data": true, "bad-request": true, "bad-provider": true, "body-too-large": true, "host-not-allowed": true,
 	"path-not-allowed": true, "unknown-provider": true, "not-an-app": true, "not-identity-root": true, "not-granted": true,
 	"account-required": true, "account-changed": true, "alias-conflict": true, "needs-reauth": true, "client-changed": true,
-	"refresh-owned-elsewhere": true, "no-refresh-token": true, "not-connected": true, "no-oauth-client": true,
+	"refresh-owned-elsewhere": true, "no-refresh-token": true, "not-connected": true,
 	"revocation-in-progress": true, "refresh-rejected": true, "network": true, "upstream-error": true,
 	"unsupported-encoding": true, "binary-response": true, "credential-echo": true, "response-too-large": true,
 	"interrupted": true, "log-tampered": true, "unknown-operation": true,
 	"remote-denied": true, "not-allowed": true,
+	"method-not-supported": true, "invalid-account": true, "identity-not-allowed": true, "grant-full": true,
+	"redirect-mismatch": true, "bad-redirect": true, "state-mismatch": true, "unknown-state": true,
+	"authorization-expired": true, "authorization-in-progress": true, "authorization-error": true, "access-denied": true,
+	"token-exchange-rejected": true, "identity-rejected": true, "invalid-token": true, "token-prefix-mismatch": true,
+	"bad-token": true, "empty-token": true, "identity-mismatch": true, "stale-authorization": true, "scopes-not-granted": true,
 }
 
 // reworded are errors whose local text names a command the client cannot run.
 var reworded = map[string]string{
+	"no-oauth-client": "the broker has no OAuth client for this app; add one on the broker with `addition client add`",
 	"log-unavailable": "the broker could not record the call in its log, so it was not sent; check the log on the broker",
 }
 

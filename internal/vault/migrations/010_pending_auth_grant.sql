@@ -1,0 +1,2 @@
+-- An authorization a broker client started names its grant, so only that grant completes it. The columns are added
+-- by the migration's Go step, so the migration stays idempotent.

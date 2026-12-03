@@ -225,6 +225,11 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 			}
 		case summaryMigration:
 			err = addColumnIfMissing(ctx, tx, "call_log", "summary", "TEXT NOT NULL DEFAULT '' CHECK (typeof(summary) = 'text')")
+		case grantMigration:
+			err = addColumnIfMissing(ctx, tx, "pending_auth", "broker_grant", "TEXT NOT NULL DEFAULT ''")
+			if err == nil {
+				err = addColumnIfMissing(ctx, tx, "pending_auth", "broker_binding", "TEXT NOT NULL DEFAULT ''")
+			}
 		case mailboxMigration:
 			err = addColumnIfMissing(ctx, tx, "credentials", "refresh_home", refreshHomeColumn)
 			if err == nil {
@@ -242,6 +247,9 @@ func migrate(ctx context.Context, db *sql.DB, unlockKey func(initRecords) (crypt
 }
 
 const mailboxMigration = 7
+
+// grantMigration ties a pending authorization to the broker grant that started it.
+const grantMigration = 10
 
 // summaryMigration adds each call-log row's sealed summary and the secrets version.
 const summaryMigration = 8

@@ -36,10 +36,21 @@ func (e InitEvent) auditEntry() (auditEntry, error) {
 	return auditEntry{event: "init", details: map[string]string{"key_source": string(e.KeySource)}}, nil
 }
 
-type ConnectEvent struct{ AccountID int64 }
+// ConnectEvent is a stored connect; Client is the broker client it was made for, empty for a local one.
+type ConnectEvent struct {
+	AccountID int64
+	Client    string
+}
 
 func (e ConnectEvent) auditEntry() (auditEntry, error) {
-	return accountEntry("connect", e.AccountID, nil)
+	var details map[string]string
+	if e.Client != "" {
+		if !brokerClientPattern.MatchString(e.Client) {
+			return auditEntry{}, fmt.Errorf("%w: malformed client id", ErrInvalidAuditEvent)
+		}
+		details = map[string]string{"client": e.Client}
+	}
+	return accountEntry("connect", e.AccountID, details)
 }
 
 type RefreshOutcome string

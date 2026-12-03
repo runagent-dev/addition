@@ -51,8 +51,9 @@ func newServeCmd(s *service.Service, d deps) *cobra.Command {
 		Short: "Run a broker: thin clients you pair call your accounts here and never hold a token (human only)",
 		Long: "Listens for the clients paired with `addition serve invite`. Their calls run on this machine, with its\n" +
 			"tokens, allow-lists and call log; a client reaches only call, search, describe and `accounts list/show/check`\n" +
-			"for the accounts in its grant. Every request and response is sealed and signed between the client's key\n" +
-			"and this broker's, on top of HTTPS, so a TLS proxy in front learns no account or content.\n\n" +
+			"for the accounts in its grant, and `connect` if its invite allowed it. Every request and response is sealed\n" +
+			"and signed between the client's key and this broker's, on top of HTTPS, so a TLS proxy in front learns no\n" +
+			"account or content.\n\n" +
 			"--public-url is how clients reach it: https://… (behind `tailscale serve` or your TLS), or http on\n" +
 			"loopback. It listens on 127.0.0.1:8788 by default. Off loopback it needs --tls-cert/--tls-key, or\n" +
 			"--plain-http behind a TLS proxy or on an encrypted network.\n\n" +
@@ -251,14 +252,17 @@ func (d deps) hasIPv6Loopback(ctx context.Context) bool {
 func newServeInviteCmd(s *service.Service) *cobra.Command {
 	var o service.BrokerInviteOptions
 	cmd := &cobra.Command{
-		Use:   "invite --allow <app>:<alias>... [--name <n>] [--unattended [--expires 15m] [--reusable]]",
+		Use:   "invite --allow <app>:<alias>... [--name <n>] [--connect [--connect-new]] [--unattended [--expires 15m] [--reusable]]",
 		Short: "Let one new client use chosen accounts (human only)",
 		Long: "Shows a one-time code, valid 15 minutes, and waits. On the client run `addition remote login` and type it;\n" +
 			"both screens then show the same words, and the client is let in only when you type yes here. --allow names\n" +
 			"each account it may use; an account removed and created again is not covered.\n\n" +
 			"--unattended is for a runner with no terminal, such as CI. No words are compared: running it here is the\n" +
 			"confirmation, and it prints the client's identity, a secret, to set as ADDITION_REMOTE. By default it is\n" +
-			"good for one operation within 15 minutes. --reusable and --expires (up to 2160h) widen that.",
+			"good for one operation within 15 minutes. --reusable and --expires (up to 2160h) widen that.\n\n" +
+			"--connect also lets the client reconnect the --allow accounts. --connect-new, which needs --connect and\n" +
+			"--name, lets it add accounts named <name>--<alias>, which join its grant. Neither is on by default.\n" +
+			"--unattended --connect needs --reusable.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cmd.Flags().Changed("expires") && o.Expires == 0 {
@@ -277,6 +281,8 @@ func newServeInviteCmd(s *service.Service) *cobra.Command {
 	flags.BoolVar(&o.Unattended, "unattended", false, "make a client identity now, for a runner with no terminal")
 	flags.DurationVar(&o.Expires, "expires", 0, "how long an unattended identity lasts (default 15m)")
 	flags.BoolVar(&o.Reusable, "reusable", false, "let an unattended identity be used more than once")
+	flags.BoolVar(&o.Connect, "connect", false, "let the client reconnect the accounts it is allowed")
+	flags.BoolVar(&o.ConnectNew, "connect-new", false, "let the client add accounts named <name>--<alias> (needs --connect and --name)")
 	return cmd
 }
 

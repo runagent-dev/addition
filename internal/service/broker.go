@@ -27,6 +27,8 @@ const (
 	maxUnattendedLifetime     = 90 * 24 * time.Hour
 
 	maxGrantAccounts = 64
+	// maxConnectName leaves an alias room after the name and the -- that follows it.
+	maxConnectName   = 24
 	maxLiveInvites   = 16
 	maxBrokerClients = 128
 	pairingPoll      = time.Second
@@ -55,6 +57,9 @@ type clientRecord struct {
 	Name     string   `json:"name"`
 	Key      []byte   `json:"key"`
 	Accounts []string `json:"accounts"`
+	// Connect lets the client reconnect those accounts, and ConnectNew add accounts named <name>--<alias>.
+	Connect    bool `json:"connect,omitempty"`
+	ConnectNew bool `json:"connect_new,omitempty"`
 	// Pending is a client the person at the broker has not confirmed; Invite is the one it came with.
 	Pending    bool      `json:"pending,omitempty"`
 	Invite     string    `json:"invite,omitempty"`
@@ -78,11 +83,13 @@ func (c clientRecord) expired(now time.Time) bool {
 
 // inviteRecord is a live invite; the secret itself is not kept.
 type inviteRecord struct {
-	ID       string    `json:"id"`
-	MACKey   []byte    `json:"mac_key"`
-	Expires  time.Time `json:"expires"`
-	Name     string    `json:"name"`
-	Accounts []string  `json:"accounts"`
+	ID         string    `json:"id"`
+	MACKey     []byte    `json:"mac_key"`
+	Expires    time.Time `json:"expires"`
+	Name       string    `json:"name"`
+	Accounts   []string  `json:"accounts"`
+	Connect    bool      `json:"connect,omitempty"`
+	ConnectNew bool      `json:"connect_new,omitempty"`
 	// Request is the hash of the one pairing request the invite took, and Client who sent it.
 	Request string `json:"request,omitempty"`
 	Client  string `json:"client,omitempty"`
@@ -207,6 +214,8 @@ type BrokerInviteOptions struct {
 	Unattended bool
 	Expires    time.Duration
 	Reusable   bool
+	Connect    bool
+	ConnectNew bool
 }
 
 // BrokerClient is a client as `serve clients` lists it.
@@ -217,6 +226,8 @@ type BrokerClient struct {
 	Unattended bool       `json:"unattended"`
 	SingleUse  bool       `json:"single_use"`
 	Accounts   []string   `json:"accounts"`
+	Connect    bool       `json:"connect"`
+	ConnectNew bool       `json:"connect_new"`
 	CreatedAt  time.Time  `json:"created_at"`
 	ExpiresAt  *time.Time `json:"expires_at"`
 }
@@ -235,6 +246,14 @@ func (o *BrokerInviteOptions) check() error {
 		return usageError(fmt.Sprintf("a grant holds at most %d accounts", maxGrantAccounts))
 	case o.Name != "" && (!clientNamePattern.MatchString(o.Name) || strings.Contains(o.Name, "--")):
 		return usageError("--name takes up to 32 lower-case letters, digits and single dashes")
+	case o.ConnectNew && !o.Connect:
+		return usageError("--connect-new needs --connect")
+	case o.ConnectNew && (o.Name == "" || len(o.Name) > maxConnectName):
+		return usageError(fmt.Sprintf("--connect-new needs --name of at most %d characters: the client's new accounts are named <name>--<alias>", maxConnectName))
+	case o.ConnectNew && vault.ValidateAccountName("gmail", vault.ClientNamespace(o.Name)+"a") != nil:
+		return usageError("--name looks like a credential, so no account could be named after it; choose another")
+	case o.Unattended && o.Connect && !o.Reusable:
+		return usageError("--unattended --connect needs --reusable: an OAuth connect takes two operations")
 	case !o.Unattended && (o.Expires != 0 || o.Reusable):
 		return usageError("--expires and --reusable apply only with --unattended")
 	}
@@ -260,6 +279,20 @@ type inviteSession struct {
 	grant   []string
 	display []string
 	name    string
+	// connect and connectNew are what the invite grants besides use.
+	connect, connectNew bool
+}
+
+// scope says what the grant lets the client do, for the person deciding.
+func (in *inviteSession) scope() string {
+	scope := strings.Join(in.display, ", ")
+	if in.connect {
+		scope += ", and to reconnect them"
+	}
+	if in.connectNew {
+		scope += " and add new accounts named " + vault.ClientNamespace(in.name) + "<alias>"
+	}
+	return scope
 }
 
 // BrokerInvite lets a new client in, for a person at the broker's terminal: an interactive invite waits here for
@@ -276,7 +309,7 @@ func (s *Service) BrokerInvite(ctx context.Context, o BrokerInviteOptions) (*Bro
 		return nil, err
 	}
 	defer closeTTY()
-	in := &inviteSession{s: s, tty: tty, name: o.Name}
+	in := &inviteSession{s: s, tty: tty, name: o.Name, connect: o.Connect, connectNew: o.ConnectNew}
 	if err := in.resolveGrant(ctx, o.Allow); err != nil {
 		return nil, err
 	}
@@ -327,6 +360,20 @@ func (in *inviteSession) loadBroker(ctx context.Context) error {
 	return nil
 }
 
+// namespaceTaken refuses a name some account's alias is already named after, so that a later client of a name
+// never takes over what an earlier one added.
+func namespaceTaken(ctx context.Context, tx *vault.Tx, name string) error {
+	accounts, err := tx.ListAccounts(ctx, "")
+	if err != nil {
+		return err
+	}
+	prefix := vault.ClientNamespace(name)
+	if slices.ContainsFunc(accounts, func(a vault.Account) bool { return strings.HasPrefix(a.Alias, prefix) }) {
+		return &Error{Code: "namespace-taken", Exit: ExitUsage, Message: "accounts named " + prefix + "... already exist; choose another --name"}
+	}
+	return nil
+}
+
 // admit refuses a name already taken and a broker holding too many clients or invites, dropping lapsed ones.
 func (in *inviteSession) admit(ctx context.Context, tx *vault.Tx) error {
 	if err := dropLapsed(ctx, tx, in.s.now()); err != nil {
@@ -349,6 +396,8 @@ func (in *inviteSession) admit(ctx context.Context, tx *vault.Tx) error {
 		return &Error{Code: "too-many-clients", Exit: ExitUsage, Message: "remove clients with `addition serve clients remove` first"}
 	case len(invites) >= maxLiveInvites:
 		return &Error{Code: "too-many-clients", Exit: ExitUsage, Message: "too many invites are waiting; let them expire first"}
+	case in.name != "":
+		return namespaceTaken(ctx, tx, in.name)
 	}
 	return nil
 }
@@ -407,6 +456,7 @@ func (in *inviteSession) issue(ctx context.Context, o BrokerInviteOptions) (*Bro
 	remote := brokerchan.Remote{URL: in.url, Broker: in.keys.Identity(), Key: key}
 	record := clientRecord{
 		ID: remote.ClientID(), Serial: newSerial(), Name: o.Name, Key: key.Public().(ed25519.PublicKey), Accounts: in.grant,
+		Connect: in.connect, ConnectNew: in.connectNew,
 		Unattended: true, SingleUse: !o.Reusable, CreatedAt: in.s.now().UTC(), ExpiresAt: in.s.now().Add(o.Expires).UTC(),
 	}
 	record.Name = defaultName(record.Name, record.ID)
@@ -428,7 +478,7 @@ func (in *inviteSession) issue(ctx context.Context, o BrokerInviteOptions) (*Bro
 	}
 	if _, err := fmt.Fprintf(in.tty, "Client identity for %s, shown once. It is a secret: it may use %s, for %s, until %s.\n"+
 		"Store it as the CI secret ADDITION_REMOTE:\n\n    ADDITION_REMOTE=%s\n\n",
-		record.Name, strings.Join(in.display, ", "), uses, record.ExpiresAt.Format(time.RFC3339), remote.Value()); err != nil {
+		record.Name, in.scope(), uses, record.ExpiresAt.Format(time.RFC3339), remote.Value()); err != nil {
 		_ = in.store.WithImmediateTx(context.WithoutCancel(ctx), func(tx *vault.Tx) error {
 			return tx.DeleteBrokerValue(context.WithoutCancel(ctx), vault.BrokerClient, record.ID)
 		})
@@ -456,7 +506,8 @@ func (in *inviteSession) pair(ctx context.Context) (*BrokerInviteResult, error) 
 	if _, err := rand.Read(invite.Secret); err != nil {
 		return nil, vaultError(err)
 	}
-	record := inviteRecord{ID: invite.ID(), MACKey: invite.MACKey(), Expires: invite.Expires, Name: in.name, Accounts: in.grant}
+	record := inviteRecord{ID: invite.ID(), MACKey: invite.MACKey(), Expires: invite.Expires, Name: in.name, Accounts: in.grant,
+		Connect: in.connect, ConnectNew: in.connectNew}
 	err := in.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		if err := in.admit(ctx, tx); err != nil {
 			return err
@@ -472,7 +523,7 @@ func (in *inviteSession) pair(ctx context.Context) (*BrokerInviteResult, error) 
 	defer in.abandon(context.WithoutCancel(ctx), record.ID)
 	if _, err := fmt.Fprintf(in.tty, "Invite code (one use, valid %s):\n\n    %s\n\n"+
 		"It lets one client use %s.\nOn that machine run `addition remote login` and type it there. Waiting here; "+
-		"`addition serve` must be running.\n", brokerchan.InviteLifetime, invite.Code(), strings.Join(in.display, ", ")); err != nil {
+		"`addition serve` must be running.\n", brokerchan.InviteLifetime, invite.Code(), in.scope()); err != nil {
 		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the invite code on the terminal"}
 	}
 	client, state, err := in.awaitClient(ctx, record.ID)
@@ -480,7 +531,7 @@ func (in *inviteSession) pair(ctx context.Context) (*BrokerInviteResult, error) 
 		return &BrokerInviteResult{State: state}, err
 	}
 	words := brokerchan.Words(in.keys.Identity(), client.Key, record.ID)
-	if _, err := fmt.Fprintf(in.tty, "\nA client asks to pair as %s, to use %s.\n", client.Name, strings.Join(in.display, ", ")); err != nil {
+	if _, err := fmt.Fprintf(in.tty, "\nA client asks to pair as %s, to use %s.\n", client.Name, in.scope()); err != nil {
 		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the request on the terminal"}
 	}
 	ok, err := in.s.confirmWordsBefore(ctx, invite.Expires, in.tty, words, "the new client")
@@ -598,7 +649,7 @@ func grantedNames(grant []string, names map[string]string) []string {
 
 func viewClient(c clientRecord, names map[string]string, now time.Time) BrokerClient {
 	view := BrokerClient{ID: c.ID, Name: c.Name, State: clientActive, Unattended: c.Unattended, SingleUse: c.SingleUse,
-		Accounts: grantedNames(c.Accounts, names), CreatedAt: c.CreatedAt}
+		Accounts: grantedNames(c.Accounts, names), Connect: c.Connect, ConnectNew: c.ConnectNew, CreatedAt: c.CreatedAt}
 	if !c.ExpiresAt.IsZero() {
 		view.ExpiresAt = &c.ExpiresAt
 	}
@@ -686,6 +737,9 @@ func removeClient(ctx context.Context, tx *vault.Tx, c clientRecord) error {
 		}
 	}
 	if err := tx.DeleteBrokerValue(ctx, vault.BrokerClient, c.ID); err != nil {
+		return err
+	}
+	if err := tx.DeletePendingAuthOf(ctx, c.Serial); err != nil {
 		return err
 	}
 	return tx.Audit(ctx, vault.BrokerEvent{Event: vault.AuditBrokerClientRemoved, Client: c.ID})

@@ -38,6 +38,8 @@ type ConnectOptions struct {
 	// Expect, when set, is the connection this must replace: the account keeps that record and connection
 	// until the commit, or nothing is stored (`account-changed`).
 	Expect *ExpectedConnection
+	// delegate is the broker client this connects for; it then sets Expect itself.
+	delegate *delegatedConnect
 }
 
 type revokeLocks interface {
@@ -80,10 +82,11 @@ func revocationInProgress(acct vault.Account) *Error {
 		acct.Provider, acct.Alias)}
 }
 
-// ExpectedConnection names one connection of an account.
+// ExpectedConnection names one connection of an account, or with Absent an alias that has no account.
 type ExpectedConnection struct {
 	Record     string
 	Connection string
+	Absent     bool
 }
 
 // check refuses when acct is no longer the expected connection.
@@ -94,7 +97,10 @@ func (e *ExpectedConnection) check(acct vault.Account, err error) error {
 	if err != nil && !errors.Is(err, vault.ErrNotFound) {
 		return err
 	}
-	if err != nil || acct.RecordID != e.Record || acct.ConnectionID != e.Connection {
+	if e.Absent && errors.Is(err, vault.ErrNotFound) {
+		return nil
+	}
+	if e.Absent || err != nil || acct.RecordID != e.Record || acct.ConnectionID != e.Connection {
 		return &Error{Code: "account-changed", Exit: ExitUsage, Message: "the account was reconnected or removed meanwhile, so nothing was changed"}
 	}
 	return nil
@@ -130,6 +136,7 @@ type connectTarget struct {
 	accountScopes []string
 	needRefresh   bool
 	expect        *ExpectedConnection
+	delegate      *delegatedConnect
 }
 
 // Connect connects an account of f.App: with a token, through the browser and a loopback listener, or with
@@ -152,7 +159,7 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, vaultError(err)
 	}
 	if method == catalog.MethodAPIKey {
-		result, err := s.connectWithToken(ctx, app, f)
+		result, err := s.connectWithToken(ctx, c, app, f)
 		return ConnectOutcome{Result: result}, err
 	}
 	provider, err := oauthApp(app, s.d.LoopbackProviders)
@@ -164,13 +171,15 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, err
 	}
 	defer st.Close()
-	s.pullBeforeConnect(ctx, c, st, provider.ID, f.Alias)
+	if err := s.settleTarget(ctx, c, st, provider.ID, &f); err != nil {
+		return ConnectOutcome{}, err
+	}
 	target, err := loadTarget(ctx, st, provider, f.Alias)
 	if err != nil {
 		return ConnectOutcome{}, err
 	}
 	target.scopes = unionScopes(target.accountScopes, provider.OAuth2.DefaultScopes)
-	target.needRefresh, target.expect = f.RequireRefreshToken, f.Expect
+	target.needRefresh, target.expect, target.delegate = f.RequireRefreshToken, f.Expect, f.delegate
 	if err := f.Expect.check(st.GetAccount(ctx, provider.ID, f.Alias)); err != nil {
 		return ConnectOutcome{}, err
 	}
@@ -183,6 +192,24 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 	}
 	result, err := s.connectViaLoopback(ctx, f.Notices, st, target)
 	return ConnectOutcome{Result: result}, err
+}
+
+// settleTarget brings the alias up to date and refuses what may not be connected before anything is built or
+// sent. For a broker client it also pins the connection the flow may replace.
+func (s *Service) settleTarget(ctx context.Context, c *catalog.Catalog, st *vault.Store, app string, f *ConnectOptions) error {
+	if f.delegate != nil {
+		// A refused target causes no sync either.
+		if _, err := f.delegate.target(ctx, st, app, f.Alias); err != nil {
+			return err
+		}
+	}
+	s.pullBeforeConnect(ctx, c, st, app, f.Alias)
+	if f.delegate == nil {
+		return refuseReserved(ctx, st, app, f.Alias)
+	}
+	expect, err := f.delegate.target(ctx, st, app, f.Alias)
+	f.Expect = expect
+	return err
 }
 
 // connectableApp resolves name to an app that signs in with OAuth and whose identity endpoint
@@ -292,7 +319,7 @@ func (s *Service) connectViaLoopback(ctx context.Context, notices io.Writer, st 
 	}
 	g, err := redeem(ctx, s, t, auth, code)
 	if err != nil {
-		return nil, oauthError(err)
+		return nil, redeemError(err)
 	}
 	result, err := commitConnect(ctx, s, st, t, auth, g, nil)
 	if err != nil {
@@ -349,12 +376,17 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 		return nil, err
 	}
 	expires := s.now().Add(pendingAuthTTL).UTC().Truncate(time.Second)
-	err = st.PutPendingAuth(ctx, vault.PendingAuth{
+	pending := vault.PendingAuth{
 		State: auth.State, Provider: t.provider.ID, Alias: t.alias, Scopes: t.scopes, AccountScopes: t.accountScopes,
 		RedirectURI: redirectURI, Verifier: auth.Verifier, ExpiresAt: expires, Purpose: purposeOf(t),
-	})
+	}
+	if t.delegate != nil {
+		err = t.delegate.keepPending(ctx, st, pending, t.expect)
+	} else if err = st.PutPendingAuth(ctx, pending); err != nil {
+		err = vaultError(err)
+	}
 	if err != nil {
-		return nil, vaultError(err)
+		return nil, err
 	}
 	return &PendingAuthorization{
 		AuthorizeURL: auth.URL(t.provider.OAuth2, t.client),
@@ -387,6 +419,10 @@ func loopbackRedirect(raw string) bool {
 // redirect against its pending authorization before claiming it, so a bad paste leaves it usable; the
 // claim then keeps a second completion from exchanging.
 func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectResult, error) {
+	return s.completeConnect(ctx, pasted, nil)
+}
+
+func (s *Service) completeConnect(ctx context.Context, pasted string, delegate *delegatedConnect) (*ConnectResult, error) {
 	cb, err := oauth.ParseCallback(pasted)
 	if err != nil {
 		return nil, oauthError(err)
@@ -403,6 +439,10 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 	pending, err := st.GetPendingAuth(ctx, cb.State)
 	if err != nil {
 		return nil, pendingError(err)
+	}
+	expect, err := delegate.started(pending)
+	if err != nil {
+		return nil, err
 	}
 	if cb.RedirectURI != oauth.NormalizeRedirectURI(pending.RedirectURI) {
 		return nil, &Error{Code: "redirect-mismatch", Exit: ExitUsage,
@@ -423,12 +463,16 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 		return nil, err
 	}
 	s.pullBeforeConnect(ctx, c, st, provider.ID, pending.Alias)
+	if err := delegate.stillTheTarget(ctx, st, pending, expect); err != nil {
+		return nil, err
+	}
 	t, err := loadTarget(ctx, st, provider, pending.Alias)
 	if err != nil {
 		return nil, err
 	}
 	t.scopes, t.accountScopes = pending.Scopes, pending.AccountScopes
 	t.needRefresh = pending.Purpose == vault.PurposeHome
+	t.expect, t.delegate = expect, delegate
 	if _, err := st.ClaimPendingAuth(ctx, pending.State); err != nil {
 		return nil, pendingError(err)
 	}
@@ -438,6 +482,10 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 		pending.Provider, pending.Alias)
 	g, err := redeem(ctx, s, t, auth, code)
 	if err != nil {
+		if typed, ok := errors.AsType[*Error](err); ok {
+			_ = st.DeletePendingAuth(cleanup, pending.State)
+			return nil, typed
+		}
 		var netErr *oauth.NetworkError
 		if errors.As(err, &netErr) && netErr.Op == oauth.OpExchange && !netErr.RequestSent {
 			_ = st.ReleasePendingAuth(cleanup, pending.State)
@@ -495,9 +543,16 @@ type grant struct {
 	identity oauth.Identity
 }
 
+// redeem exchanges the code and reads who consented. A broker client's grant is checked before each request.
 func redeem(ctx context.Context, s *Service, t connectTarget, auth oauth.Authorization, code string) (grant, error) {
+	if err := t.delegate.live(ctx); err != nil {
+		return grant{}, err
+	}
 	tokens, err := oauth.Exchange(ctx, s.d.HTTPClient, t.provider, t.client, auth, code)
 	if err != nil {
+		return grant{}, err
+	}
+	if err := t.delegate.live(ctx); err != nil {
 		return grant{}, err
 	}
 	identity, err := oauth.FetchIdentity(ctx, s.d.HTTPClient, t.provider, tokens.AccessToken)
@@ -523,6 +578,9 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 	result := ConnectResult{Provider: t.provider.ID, Alias: t.alias, Identity: secrets.redact(g.identity.Display),
 		Scopes: scrubEach(granted, secrets), Method: catalog.MethodOAuth2}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if _, err := t.delegate.permit(ctx, tx, t.expect); err != nil {
+			return err
+		}
 		if err := sameClient(ctx, tx, t); err != nil {
 			return err
 		}
@@ -553,7 +611,10 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 		if err := tx.PutCredential(ctx, acct.ID, cred); err != nil {
 			return err
 		}
-		if err := tx.Audit(ctx, vault.ConnectEvent{AccountID: acct.ID}); err != nil {
+		if err := tx.Audit(ctx, vault.ConnectEvent{AccountID: acct.ID, Client: t.delegate.clientID()}); err != nil {
+			return err
+		}
+		if err := t.delegate.adopt(ctx, tx, acct, t.expect); err != nil {
 			return err
 		}
 		if settle != nil {
@@ -577,6 +638,14 @@ func sameClient(ctx context.Context, tx *vault.Tx, t connectTarget) error {
 	return &Error{Code: "client-changed", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
 		"the %s OAuth client changed while connecting, so this grant was not stored; run `addition connect %s --as %s` again",
 		t.provider.IdentityRoot, t.provider.ID, t.alias)}
+}
+
+// redeemError is oauthError for a failure that may already be addition's own.
+func redeemError(err error) error {
+	if typed, ok := errors.AsType[*Error](err); ok {
+		return typed
+	}
+	return oauthError(err)
 }
 
 func commitError(err error) error {
@@ -618,6 +687,9 @@ func saveAccount(ctx context.Context, tx *vault.Tx, t connectTarget, auth oauth.
 		return savedAccount{}, err
 	}
 	if errors.Is(err, vault.ErrNotFound) {
+		if t.delegate == nil && vault.ReservedAlias(r.Alias) {
+			return savedAccount{}, reservedAlias()
+		}
 		acct, err := tx.CreateAccount(ctx, vault.Account{Provider: r.Provider, Alias: r.Alias, Identity: r.Identity, Subject: subject, Scopes: r.Scopes})
 		return savedAccount{account: acct, created: true}, err
 	}

@@ -1333,7 +1333,7 @@ existing accounts, so they keep such aliases rather than lose an account; sync o
 `app`, `alias` and `method` are at most 256 bytes, `url` and `token` at most 16 KiB.
 
 **What a client may connect.** (app, alias) is allowed when it names an account in the grant (reconnect), or, with
-`connect_new`, when the alias is `<client>--<rest>` (`rest` not starting with `-`, holding no `--`) and the app has
+`connect_new`, when the alias is `<client>--<rest>` (`rest` starting with a letter or digit and holding no `--`) and the app has
 no account under it (new). Everything else, including every request of a client without `connect`, gets one refusal,
 `not-granted` (exit 6), whose text depends on the client's own name only. It is decided from the granted records and,
 inside the client's namespace, that one alias; nothing is pulled, built or sent first. An account in the namespace
@@ -1351,7 +1351,8 @@ id and connection id, or "new". It is carried to the end and checked, never look
 
 **OAuth** is the paste-back flow. The broker keeps the PKCE verifier and client secret, and the pending
 authorization carries the sealed binding above. Only that grant completes it: another client, a re-paired one, and
-the broker's own `connect --complete` or web UI get `unknown-state`, which leaves it pending; and a client cannot
+the broker's own `connect --complete` or web UI get `unknown-state` (`authorization-expired` once it has lapsed, as
+anyone holding its state does), which leaves it pending; and a client cannot
 complete one the broker's person started. A target that changed since the start ends it (`account-changed`). A grant
 keeps at most 8 unclaimed pending authorizations, the oldest giving way, and loses them when it is removed.
 
@@ -1362,7 +1363,8 @@ verifies it as a local connect does before storing it. The token is in no output
 **The thin client** runs `connect` on the broker, with the same output and exit codes. OAuth needs `--no-browser`,
 then `--complete`: without it the command is refused (`usage`) before anything is sent. A `connect.complete` or
 `connect.token` whose signed answer never arrives, or says `interrupted`, warns that the account may have been
-connected. A failure of the broker's own storage is HTTP 500 (`broker-error`).
+connected. A failure of the broker's own storage is HTTP 500 (`broker-error`). The three operations push to the
+broker's sync mailbox and carry its notice, as `call` does.
 
 **Vault** (migration 010): `pending_auth` gains `broker_grant` (the grant's serial, empty for a local one) and
 `broker_binding` (sealed, AAD naming the row). The schema version keeps an older binary, which would complete a

@@ -18,7 +18,7 @@ var onThinClient = map[string]string{
 	"": staysLocal, "help": staysLocal, "version": staysLocal, "guide": staysLocal, "providers": staysLocal, "tools": staysLocal,
 	"init": staysLocal, "mailbox": staysLocal, "mailbox serve": staysLocal, "auth": staysLocal,
 	"remote": staysLocal, "remote login": staysLocal, "remote logout": staysLocal,
-	"call": forwarded, "search": forwarded, "describe": forwarded, "auth check": forwarded,
+	"call": forwarded, "connect": forwarded, "search": forwarded, "describe": forwarded, "auth check": forwarded,
 	"accounts": forwarded, "accounts list": forwarded, "accounts show": forwarded, "accounts check": forwarded,
 }
 
@@ -47,7 +47,7 @@ func (t *remoteTarget) route(cmd *cobra.Command, s *service.Service) error {
 	}
 	if kind != forwarded {
 		return &Error{Code: "remote-logged-in", Exit: ExitUsage, Message: "this machine uses a broker and holds no accounts: only " +
-			"`call`, `search`, `describe` and `accounts list/show/check` run there; `addition remote logout` ends that"}
+			"`call`, `connect`, `search`, `describe` and `accounts list/show/check` run there; `addition remote logout` ends that"}
 	}
 	t.broker = broker
 	return nil
@@ -71,7 +71,8 @@ func newRemoteCmd(s *service.Service) *cobra.Command {
 		Short: "Pair this machine with a broker, typing its invite code (human only)",
 		Long: "Type the code `addition serve invite` showed on the broker, check both screens show the same words, then\n" +
 			"confirm on the broker. This machine then runs `call`, `search`, `describe` and `accounts list/show/check`\n" +
-			"there, for the accounts granted; every other command about accounts is refused until `remote logout`. It\n" +
+			"there, for the accounts granted, and `connect` if the invite allowed it; every other command about accounts\n" +
+			"is refused until `remote logout`. It\n" +
 			"needs a data dir with no accounts, OAuth client or sync group, and creates the vault if there is none.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

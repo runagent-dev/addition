@@ -185,6 +185,11 @@ addition call gmail -a work GET /gmail/v1/users/me/profile # runs on the broker 
 addition remote logout                                     # or on the broker: addition serve clients remove <name>
 ```
 
+A client connects accounts only if its invite says so: `--connect` lets it reconnect the `--allow` accounts, and
+`--connect-new --name ci` also lets it add its own, named `ci--<alias>` (aliases with `--` are reserved for these). It
+uses `addition connect ... --no-browser` and `--complete` for OAuth, or `--token-stdin` for a token, which is sent
+sealed to the broker and not kept on the client.
+
 `serve` also prints a link to the web UI, which listens on `http://[::1]` only so that no client ever sees its
 session; stop a running `addition ui` before starting it.
 

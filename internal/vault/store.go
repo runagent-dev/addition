@@ -243,6 +243,15 @@ func LooksLikeCredential(name string) bool {
 	return false
 }
 
+// reservedSeparator joins a broker client's name to the aliases it adds.
+const reservedSeparator = "--"
+
+// ReservedAlias reports an alias only a broker client's connect may create. Existing ones stay valid.
+func ReservedAlias(alias string) bool { return strings.Contains(alias, reservedSeparator) }
+
+// ClientNamespace is what the aliases a broker client adds start with.
+func ClientNamespace(client string) string { return client + reservedSeparator }
+
 // ValidateAccountName checks a provider id and alias before anything is stored under them.
 func ValidateAccountName(provider, alias string) error {
 	if !providerIDPattern.MatchString(provider) {

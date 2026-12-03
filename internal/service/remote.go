@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/runagent-dev/addition/internal/brokerchan"
+	"github.com/runagent-dev/addition/internal/catalog"
+	"github.com/runagent-dev/addition/internal/oauth"
 	"github.com/runagent-dev/addition/internal/proxy"
 	"github.com/runagent-dev/addition/internal/syncengine"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -94,9 +96,9 @@ func (s *Service) brokerClient(url string) (*brokerchan.Client, error) {
 	return client, nil
 }
 
-// channelError names a failure of the channel with addition's own words. unsure is for an operation that must
-// not be repeated blindly: no unsigned answer says whether it ran.
-func channelError(err error, unsure bool) *Error {
+// channelError names a failure of the channel with addition's own words. warning is for an operation that must
+// not be repeated blindly, since no unsigned answer says whether it ran; others pass "".
+func channelError(err error, warning string) *Error {
 	var typed *Error
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -109,7 +111,7 @@ func channelError(err error, unsure bool) *Error {
 		typed = &Error{Code: "body-too-large", Exit: ExitUsage, Message: err.Error()}
 	case errors.Is(err, brokerchan.ErrBusy):
 		typed = &Error{Code: "broker-busy", Exit: ExitUpstreamServer, Message: err.Error()}
-		if !unsure {
+		if warning == "" {
 			typed.Message += "; try again shortly"
 		}
 	case errors.Is(err, brokerchan.ErrResponse):
@@ -119,18 +121,30 @@ func channelError(err error, unsure bool) *Error {
 	default:
 		typed = &Error{Code: "broker-unreachable", Exit: ExitUpstreamServer, Message: brokerchan.ErrUnreachable.Error()}
 	}
-	if unsure {
-		typed.Message += mayHaveRun
-	}
+	typed.Message += warning
 	return typed
 }
 
-const mayHaveRun = "; the call may have run, so check with the user before repeating a write"
+const (
+	mayHaveRun       = "; the call may have run, so check with the user before repeating a write"
+	mayHaveConnected = "; the account may have been connected, so check `addition accounts list` before connecting it again"
+)
 
-// warnInterrupted warns of a call the broker reports as interrupted, which may have been after it was sent.
-func warnInterrupted(err error) error {
+// lostWarning is what to say when an operation's outcome is not known.
+func lostWarning(op string) string {
+	switch op {
+	case brokerchan.OpCall:
+		return mayHaveRun
+	case brokerchan.OpConnectComplete, brokerchan.OpConnectToken:
+		return mayHaveConnected
+	}
+	return ""
+}
+
+// warnInterrupted warns of an operation the broker reports as interrupted, which may have been after it took effect.
+func warnInterrupted(op string, err error) error {
 	if typed, ok := errors.AsType[*Error](err); ok && typed.Code == interrupted().Code {
-		typed.Message += mayHaveRun
+		typed.Message += lostWarning(op)
 	}
 	return err
 }
@@ -153,7 +167,7 @@ func (r *Remote) do(ctx context.Context, op string, args any) (brokerchan.Respon
 	}
 	response, err := client.Do(ctx, r.login.Broker, r.login.Key, request)
 	if err != nil {
-		return response, channelError(err, op == brokerchan.OpCall)
+		return response, channelError(err, lostWarning(op))
 	}
 	return response, nil
 }
@@ -178,7 +192,47 @@ func (r *Remote) Run(ctx context.Context, op string, args any, stdout, stderr io
 	if err != nil {
 		return err
 	}
-	return finish(response, stdout, stderr)
+	return warnInterrupted(op, finish(response, stdout, stderr))
+}
+
+// Connect is Service.Connect on the broker. A command that cannot work is refused here, before anything is sent; a
+// token is read here, sent sealed and kept nowhere.
+func (r *Remote) Connect(ctx context.Context, f ConnectOptions, stdout io.Writer) error {
+	c, err := r.s.loadCatalog()
+	if err != nil {
+		return err
+	}
+	app, err := ResolveApp(c, f.App)
+	if err != nil {
+		return err
+	}
+	method, err := chooseMethod(app, f)
+	if err != nil {
+		return err
+	}
+	if err := vault.ValidateAccountName(app.ID, f.Alias); err != nil {
+		return vaultError(err)
+	}
+	args := brokerchan.ConnectArgs{App: app.ID, Alias: f.Alias, Method: method}
+	if method == catalog.MethodAPIKey {
+		if args.Token, err = r.s.checkedToken(ctx, app, f); err != nil {
+			return err
+		}
+		return r.Run(ctx, brokerchan.OpConnectToken, args, stdout, f.Notices)
+	}
+	if !f.NoBrowser {
+		return usageError("through a broker OAuth takes two steps: run `addition connect <app> --as <alias> --no-browser`, " +
+			"then `addition connect --complete '<redirect-url>'`")
+	}
+	return r.Run(ctx, brokerchan.OpConnectStart, args, stdout, f.Notices)
+}
+
+// CompleteConnect is Service.CompleteConnect on the broker.
+func (r *Remote) CompleteConnect(ctx context.Context, pasted string, stdout, stderr io.Writer) error {
+	if _, err := oauth.ParseCallback(pasted); err != nil {
+		return oauthError(err)
+	}
+	return r.Run(ctx, brokerchan.OpConnectComplete, brokerchan.ConnectArgs{URL: pasted}, stdout, stderr)
 }
 
 // Call is Service.Call on the broker. The --data source is read and the -o file is opened here, before
@@ -212,11 +266,11 @@ func (r *Remote) Call(ctx context.Context, f CallOptions, stdout io.Writer) (*Sa
 		return nil, err
 	}
 	if err := finish(response, stdout, f.Notices); err != nil || out == nil {
-		return nil, warnInterrupted(err)
+		return nil, warnInterrupted(brokerchan.OpCall, err)
 	}
 	file := response.File
 	if file == nil {
-		return nil, channelError(brokerchan.ErrResponse, true)
+		return nil, channelError(brokerchan.ErrResponse, mayHaveRun)
 	}
 	if err := out.store(file.Body); err != nil {
 		return nil, err
@@ -331,7 +385,7 @@ func (s *Service) requestPairing(ctx context.Context, invite brokerchan.Invite) 
 	}
 	identity, err := client.Identity(ctx)
 	if err != nil {
-		return nil, "", channelError(err, false)
+		return nil, "", channelError(err, "")
 	}
 	if identity.Fingerprint() != invite.Fingerprint {
 		return nil, "", &Error{Code: "broker-mismatch", Exit: ExitPolicyDenied,
@@ -351,9 +405,9 @@ func (s *Service) requestPairing(ctx context.Context, invite brokerchan.Invite) 
 		return nil, "", &Error{Code: "invite-used", Exit: ExitPolicyDenied,
 			Message: "someone else already used this invite; answer no on the broker and make a new one"}
 	case err != nil:
-		return nil, "", channelError(err, false)
+		return nil, "", channelError(err, "")
 	case reply.Client != remote.login.ClientID():
-		return nil, "", channelError(brokerchan.ErrResponse, false)
+		return nil, "", channelError(brokerchan.ErrResponse, "")
 	}
 	return remote, reply.Client, nil
 }
@@ -367,7 +421,7 @@ func (s *Service) awaitGrant(ctx context.Context, tty io.Writer, remote *Remote,
 		response, err := remote.pollStatus(ctx)
 		if err == nil {
 			if response.Error != nil || json.Unmarshal(response.Stdout, &status) != nil {
-				return status, channelError(brokerchan.ErrResponse, false)
+				return status, channelError(brokerchan.ErrResponse, "")
 			}
 			if status.State == brokerchan.StateActive {
 				return status, nil

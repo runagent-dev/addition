@@ -29,6 +29,10 @@ const (
 	OpAccountsCheck = "accounts.check"
 	OpSearch        = "search"
 	OpDescribe      = "describe"
+	// The connect operations are for a client whose grant includes connect.
+	OpConnectStart    = "connect.start"
+	OpConnectComplete = "connect.complete"
+	OpConnectToken    = "connect.token"
 )
 
 // CallArgs are an `addition call`; Body is sent only when HasBody, and Save keeps the response for the client's -o file.
@@ -62,6 +66,15 @@ type SearchArgs struct {
 
 type DescribeArgs struct {
 	Op string `json:"op"`
+}
+
+// ConnectArgs are an `addition connect`: App, Alias and Method to start one or to connect Token, URL to complete one.
+type ConnectArgs struct {
+	App    string `json:"app,omitempty"`
+	Alias  string `json:"alias,omitempty"`
+	Method string `json:"method,omitempty"`
+	URL    string `json:"url,omitempty"`
+	Token  string `json:"token,omitempty"`
 }
 
 // Status is where a client stands and what it was granted, as app:alias.

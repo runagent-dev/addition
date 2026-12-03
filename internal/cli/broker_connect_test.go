@@ -422,8 +422,8 @@ func TestAChangedTargetEndsTheAuthorization(t *testing.T) {
 		"a new alias taken": {"ci--mail", func(h *connectHarness) {
 			h.seedAccount("gmail", "ci--mail", "55", vault.Credential{AccessToken: "ya29.fake-access-token-0001-other"})
 		}},
-		"reconnected":   {"work", func(h *connectHarness) { h.mustAdmin("connect", "gmail", "--as", "work") }},
-		"removed":       {"work", func(h *connectHarness) { h.mustAdmin("accounts", "remove", "gmail:work") }},
+		"reconnected": {"work", func(h *connectHarness) { h.mustAdmin("connect", "gmail", "--as", "work") }},
+		"removed":     {"work", func(h *connectHarness) { h.mustAdmin("accounts", "remove", "gmail:work") }},
 		"alias reused": {"work", func(h *connectHarness) {
 			h.mustAdmin("accounts", "remove", "gmail:work")
 			h.seedAccount("gmail", "work", workSubject, vault.Credential{AccessToken: "ya29.fake-access-token-0001-new"})
@@ -571,8 +571,8 @@ func TestARefusedTokenIsNotStored(t *testing.T) {
 	h.wantError(r, ExitNeedsConnect, "invalid-token")
 	d := h.brokerDeps()
 	d.stdin = strings.NewReader(pastedToken + "\n")
-	local := h.execute(context.Background(), d, "connect", tokenApp, "--as", "ci--tok", "--token-stdin")
-	if local.code == ExitOK || r.code != local.code {
+	local := h.execute(context.Background(), d, "connect", tokenApp, "--as", "mine", "--token-stdin")
+	if local.code == ExitOK || r.code != local.code || r.stdout != local.stdout || r.stderr != strings.ReplaceAll(local.stderr, "mine", "ci--tok") {
 		t.Fatalf("local: %d %s", local.code, local.stderr)
 	}
 	h.wantNoAccount(tokenApp, "ci--tok")

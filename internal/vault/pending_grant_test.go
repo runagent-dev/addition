@@ -52,6 +52,12 @@ func TestAPendingAuthorizationKeepsItsGrantSealed(t *testing.T) {
 			t.Errorf("%s: %v, want kept=%v", state, err, want)
 		}
 	}
+	if err := errors.Join(s.DeletePendingAuthOf(ctx, ""), s.TrimPendingAuth(ctx, "", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetPendingAuth(ctx, "local"); err != nil {
+		t.Errorf("no grant reached a local authorization: %v", err)
+	}
 	if err := s.DeletePendingAuthOf(ctx, "one"); err != nil {
 		t.Fatal(err)
 	}
