@@ -738,8 +738,8 @@ func (o ops) purgeEnd(ctx context.Context, before time.Time) (int64, error) {
 	return end.Int64, err
 }
 
-// purgeBatch removes at most callPurgeBatch of the oldest rows batchEnd allows, only once those rows and the
-// head verify. more reports rows left before end.
+// purgeBatch removes the oldest rows up to batchEnd, only once those rows and the head verify. more reports
+// rows left before end.
 func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more bool, err error) {
 	var first sql.NullInt64
 	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
@@ -771,8 +771,8 @@ func (o ops) purgeBatch(ctx context.Context, end int64) (removed int64, more boo
 	return removed, last < end, err
 }
 
-// batchEnd is the last row of the batch starting at first. A batch keeps each call whole when it can; one a
-// call is longer than cuts through it, but only among rows this purge removes whole by its end.
+// batchEnd is the last row of the batch starting at first: at most callPurgeBatch rows, no call split and no
+// call in flight losing its start. A call longer than that widens the batch just far enough to take it whole.
 func (o ops) batchEnd(ctx context.Context, first, end int64) (int64, error) {
 	limit := min(end, first+int64(callPurgeBatch)-1)
 	last, err := o.purgeBoundary(ctx, limit)
@@ -780,7 +780,21 @@ func (o ops) batchEnd(ctx context.Context, first, end int64) (int64, error) {
 		return last, err
 	}
 	whole, err := o.purgeBoundary(ctx, end)
-	return min(whole, limit), err
+	if err != nil || whole < first {
+		return whole, err
+	}
+	for last = limit; last < whole; {
+		var reach sql.NullInt64
+		if err := o.q.QueryRowContext(ctx, `SELECT max(id) FROM call_log WHERE id <= ?2 AND call_id IN
+			(SELECT call_id FROM call_log WHERE call_id != '' AND id <= ?1)`, last, whole).Scan(&reach); err != nil {
+			return 0, err
+		}
+		if reach.Int64 <= last {
+			break
+		}
+		last = reach.Int64
+	}
+	return min(last, whole), nil
 }
 
 // purgeBoundary moves last down until no call has events on both sides of it and no started row of a

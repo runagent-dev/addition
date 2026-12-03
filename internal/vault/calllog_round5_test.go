@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -65,7 +66,8 @@ func TestAPurgeStoppedByTamperReportsWhatEarlierBatchesRemoved(t *testing.T) {
 	}
 }
 
-func TestAPurgeGetsPastACallLongerThanABatch(t *testing.T) {
+// longCall writes one call with three others between its start and its end, then a row to keep.
+func longCall(t *testing.T) (*vault.Store, *fakeEnv) {
 	t.Cleanup(vault.SetCallPurgeBatch(2))
 	s, f := newStore(t)
 	f.now = oldNow
@@ -74,21 +76,40 @@ func TestAPurgeGetsPastACallLongerThanABatch(t *testing.T) {
 		appendCall(t, s, fmt.Sprintf("c%d", i), vault.CallFinished, `{}`)
 	}
 	appendCall(t, s, "long", vault.CallFinished, `{}`)
+	appendCall(t, s, "d", vault.CallFinished, `{}`)
 	f.now = testNow
 	appendCall(t, s, "fresh", vault.CallFinished, `{}`)
+	return s, f
+}
 
+func TestAPurgeWidensABatchOnlyToTakeALongCallWhole(t *testing.T) {
+	s, _ := longCall(t)
 	removed, err := s.PurgeCalls(context.Background(), cutoff)
-	if err != nil || removed != 5 {
-		t.Fatalf("PurgeCalls = %d, %v; want all 5 old rows, in batches of at most 2", removed, err)
+	if err != nil || removed != 6 {
+		t.Fatalf("PurgeCalls = %d, %v; want all 6 old rows", removed, err)
 	}
 	purges, _ := callEvents(t, s, vault.CallQuery{Events: []string{vault.CallPurged}})
+	var sizes []int64
 	for _, p := range purges {
-		if p.PurgedRows > 2 {
-			t.Errorf("one batch removed %d rows, past its limit of 2", p.PurgedRows)
-		}
+		sizes = append(sizes, p.PurgedRows)
+	}
+	slices.Sort(sizes)
+	if !slices.Equal(sizes, []int64{1, 5}) {
+		t.Errorf("batches removed %v rows, want the call's 5 rows in one and the last row in another", sizes)
 	}
 	if _, err := s.VerifyCallLog(context.Background()); err != nil {
 		t.Errorf("verify after the purge: %v", err)
+	}
+}
+
+func TestATamperedEndOfALongCallLeavesItsStart(t *testing.T) {
+	s, f := longCall(t)
+	if _, err := rawDB(t, f.home).Exec(`UPDATE call_log SET status = 500 WHERE id = 5`); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := s.PurgeCalls(context.Background(), cutoff)
+	if removed != 0 || !errors.Is(err, vault.ErrCallLogTampered) {
+		t.Errorf("PurgeCalls = %d, %v; want nothing removed and the tampering reported", removed, err)
 	}
 }
 
