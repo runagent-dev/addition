@@ -9,7 +9,7 @@ import (
 // Every secret the harness knows is checked, at cleanup, against the stdout and stderr of every
 // command below; the audit log and vault are checked here.
 func TestCallNeverLeaksCredentialsOnAnyPath(t *testing.T) {
-	c := newCallHarness(t, func(g *fakeGoogle) { g.rotateRefresh = true })
+	c := newParallelCallHarness(t, func(g *fakeGoogle) { g.rotateRefresh = true })
 	dir := t.TempDir()
 	run := func(args ...string) { c.call(append([]string{"-a", "work"}, args...)...) }
 

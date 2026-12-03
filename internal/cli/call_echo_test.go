@@ -68,7 +68,7 @@ func TestCallRefusesATokenSplitAcrossResponseChunks(t *testing.T) {
 }
 
 func TestCallRefusesATokenSplitAcrossTheErrorBodyCap(t *testing.T) {
-	c := newCallHarness(t)
+	c := newParallelCallHarness(t)
 	atCap := service.MaxErrorBody - len(fakeAccessToken)/2
 	c.api.respond(func(_ int, w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")

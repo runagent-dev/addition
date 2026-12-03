@@ -278,6 +278,10 @@ func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, expo
 		}
 	}
 	for _, x := range exposed {
+		if x.Kind == syncengine.ExposureOpaque {
+			out = append(out, opaqueStep(x))
+			continue
+		}
 		key := exposureKey(x)
 		credential := x.Kind == string(vault.OpClient) || x.Kind == string(vault.OpConnection) && x.Connection != ""
 		if !named[key] && credential && x.Provider != "" {
@@ -286,6 +290,15 @@ func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, expo
 		}
 	}
 	return out, nil
+}
+
+// opaqueStep is the step for an exposed op that failed validation: nothing it says is used or shown, only the
+// generic step, under a fixed name.
+func opaqueStep(x syncengine.Exposure) ExposureStep {
+	return ExposureStep{Account: "unreadable-op", Action: ActionRevokeAppAccess,
+		Step: "an op the removed device could read failed validation, so what it held is unknown: revoke the app's access " +
+			"on the account page of each provider whose accounts this group held",
+		target: rotationTarget{Key: "opaque\x00" + x.Record}}
 }
 
 // stepFromExposure is the step for an exposed op that never entered this device's history. Its page comes from
@@ -450,7 +463,7 @@ func updateRotationPlan(ctx context.Context, st *vault.Store, change func(*vault
 		}
 		return sweepLocks(ctx, tx, plan)
 	})
-	if errors.Is(err, errPlanChanged) || errors.Is(err, errSiblingsChanged) || errors.Is(err, errCredentialChanged) {
+	if errors.Is(err, errPlanChanged) || errors.Is(err, errSiblingsChanged) || errors.Is(err, errCredentialChanged) || errors.Is(err, errClaimLost) {
 		return rotationPlan{}, err
 	}
 	if err != nil {
@@ -593,7 +606,7 @@ func (s *Service) openSyncOrLocal(ctx context.Context) (*syncSession, bool, erro
 	case err == nil:
 		return &syncSession{catalog: c, store: st, engine: eng, config: cfg}, false, nil
 	case mailboxUnreachable(err) && ctx.Err() == nil:
-		local := syncengine.New(syncengine.Options{Store: st, Rotates: rotationPolicy(c), Now: s.now, Random: rand.Reader})
+		local := syncengine.New(syncengine.Options{Store: st, Rotates: rotationPolicy(c), IdentityRoot: identityRootOf(c), Now: s.now, Random: rand.Reader})
 		return &syncSession{catalog: c, store: st, engine: local, config: cfg}, true, nil
 	}
 	_ = st.Close()
@@ -655,6 +668,9 @@ func (s *Service) SyncRotate(ctx context.Context) (*RotateResult, error) {
 	return w.plan.result(), nil
 }
 
+// settleTimeout bounds recording what the provider already did, once cancelling no longer stops it.
+const settleTimeout = 30 * time.Second
+
 // rotateRunKey marks the `sync rotate` run that owns this vault's walk-through; rotateClaimLapse is how long a
 // mark from a run that died stands before another run may take over.
 const (
@@ -677,13 +693,26 @@ type rotateClaim struct {
 	mine rotateRun
 }
 
-// touch renews the claim while the person works through the items, so a long walk keeps it.
-func (c *rotateClaim) touch() {
+// touch renews the claim right before the walk acts, and reports whether this run still holds it.
+func (c *rotateClaim) touch() bool {
+	held := false
 	c.update(func(tx *vault.Tx) error {
+		held = true
 		c.mine.At = c.s.now()
 		data, _ := json.Marshal(c.mine)
 		return tx.SetSyncValue(c.ctx, rotateRunKey, string(data))
 	})
+	return held
+}
+
+// heldIn reports, inside a writer transaction, whether this run still holds the claim and it has not lapsed.
+func (c *rotateClaim) heldIn(ctx context.Context, tx *vault.Tx) (bool, error) {
+	raw, found, err := tx.SyncValue(ctx, rotateRunKey)
+	var held rotateRun
+	if err != nil || !found || json.Unmarshal([]byte(raw), &held) != nil {
+		return false, err
+	}
+	return held.ID == c.mine.ID && c.s.now().Sub(held.At) < rotateClaimLapse, nil
 }
 
 func (c *rotateClaim) release() {
@@ -695,7 +724,7 @@ func (c *rotateClaim) update(write func(*vault.Tx) error) {
 	_ = c.st.WithImmediateTx(c.ctx, func(tx *vault.Tx) error {
 		raw, found, err := tx.SyncValue(c.ctx, rotateRunKey)
 		var held rotateRun
-		if err != nil || !found || json.Unmarshal([]byte(raw), &held) != nil || held.ID != c.mine.ID {
+		if err != nil || !found || json.Unmarshal([]byte(raw), &held) != nil || held.ID != c.mine.ID || c.s.now().Sub(held.At) >= rotateClaimLapse {
 			return err
 		}
 		return write(tx)
@@ -736,6 +765,26 @@ type rotationWalk struct {
 	plan   rotationPlan
 	failed int
 	claim  *rotateClaim
+}
+
+// updatePlan is updateRotationPlan for this walk: every change first checks, under the writer lock, that this
+// run still holds the claim, so a run another took over changes nothing.
+func (w *rotationWalk) updatePlan(ctx context.Context, change func(*vault.Tx, *rotationPlan) (bool, error)) (rotationPlan, error) {
+	return updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+		if held, err := w.claim.heldIn(ctx, tx); err != nil || !held {
+			if err == nil {
+				err = errClaimLost
+			}
+			return false, err
+		}
+		return change(tx, p)
+	})
+}
+
+// claimLost is the walk stopping because another run took over: nothing more it was told is acted on.
+func claimLost() *Error {
+	return &Error{Code: "rotate-in-progress", Exit: ExitUsage,
+		Message: "another `addition sync rotate` took over while this one waited; nothing more was done here, so run it again if needed"}
 }
 
 // say writes to the terminal with every argument stripped of control characters: names and identities come
@@ -800,8 +849,11 @@ func (w *rotationWalk) run(ctx context.Context) error {
 		entry := *it
 		w.claim.touch()
 		w.say("\n[%d/%d] %s", n+1, len(ids), title(entry))
-		if entry.Identity != "" {
+		switch {
+		case entry.Identity != "":
 			w.say(" (%s)", entry.Identity)
+		case entry.ClientID != "":
+			w.say(" (client %s)", entry.ClientID)
 		}
 		w.say("\n  %s\n", entry.Step)
 		if entry.State == rotationRevoked {
@@ -811,13 +863,15 @@ func (w *rotationWalk) run(ctx context.Context) error {
 		switch {
 		case !ok || answer == "q" || answer == "quit":
 			return nil
+		case (answer == "d" || answer == "done" || answer == "y" || answer == "yes") && !w.claim.touch():
+			return claimLost() // the prompt outlived this run's claim: what was answered is not acted on
 		case answer == "d" || answer == "done":
 			if err := w.finish(ctx, entry); err != nil {
-				return err
+				return lostOr(err)
 			}
 		case answer == "y" || answer == "yes":
 			if err := w.perform(ctx, entry); err != nil {
-				return err
+				return lostOr(err)
 			}
 		}
 		for _, added := range w.plan.Items { // reconnects a revocation added come in this run too
@@ -829,6 +883,13 @@ func (w *rotationWalk) run(ctx context.Context) error {
 	return nil
 }
 
+func lostOr(err error) error {
+	if errors.Is(err, errClaimLost) {
+		return claimLost()
+	}
+	return err
+}
+
 func title(it rotationEntry) string {
 	if it.Client != "" {
 		return "client:" + it.Client
@@ -838,7 +899,7 @@ func title(it rotationEntry) string {
 
 // setState moves the named items forward to state, with whatever more writes in the same transaction.
 func (w *rotationWalk) setState(ctx context.Context, state string, ids []string, more func(*vault.Tx) error) error {
-	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+	plan, err := w.updatePlan(ctx, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		if more != nil {
 			if err := more(tx); err != nil {
 				return false, err
@@ -859,45 +920,63 @@ func (w *rotationWalk) setState(ctx context.Context, state string, ids []string,
 }
 
 // finish marks an item done for a person who says it is: a client only once its exposed secret is no longer
-// the one in use, and a kept token is dropped with it.
+// the one in use, judged in the very transaction that marks it done, and a kept token is dropped with it.
 func (w *rotationWalk) finish(ctx context.Context, it rotationEntry) error {
-	if it.Action == ActionRotateClientSecret {
-		current, err := w.clientStillExposed(ctx, it)
-		if err != nil {
-			return err
-		}
-		if current {
-			w.say("  %s still uses the secret the removed device could read; add the new one with `addition client add %s --file client_secret.json`.\n",
-				it.Client, it.Client)
-			return nil
-		}
+	if w.s.d.BeforeRotationFinish != nil {
+		w.s.d.BeforeRotationFinish()
 	}
-	var drop func(*vault.Tx) error
-	if it.Target.Home {
-		drop = func(tx *vault.Tx) error {
-			t, found, err := tx.SupersededFor(ctx, it.Target.Connection)
-			if err != nil || !found {
-				return err
+	stillExposed := false
+	plan, err := w.updatePlan(ctx, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+		item := p.find(it.ID)
+		if item == nil || item.State == rotationDone {
+			return false, nil
+		}
+		if item.Action == ActionRotateClientSecret {
+			exposed, err := clientStillExposed(ctx, tx, *item)
+			if err != nil || exposed {
+				stillExposed = exposed
+				return false, err
 			}
-			_, err = tx.DropSupersededRefreshToken(ctx, t, false)
-			return err
 		}
+		if item.Target.Home {
+			t, found, err := tx.SupersededFor(ctx, item.Target.Connection)
+			if err != nil {
+				return false, err
+			}
+			if found {
+				if _, err := tx.DropSupersededRefreshToken(ctx, t, false); err != nil {
+					return false, err
+				}
+			}
+		}
+		item.State = rotationDone
+		return true, nil
+	})
+	if err != nil {
+		return err
 	}
-	return w.setState(ctx, rotationDone, []string{it.ID}, drop)
+	w.plan = plan
+	if stillExposed {
+		w.say("  %s still uses the secret the removed device could read; add the new one with `addition client add %s --file client_secret.json`.\n",
+			it.Client, it.Client)
+	}
+	return nil
 }
 
-func (w *rotationWalk) clientStillExposed(ctx context.Context, it rotationEntry) (bool, error) {
+type clientState interface {
+	ClientOpIsCurrent(ctx context.Context, author string, seq int64) (bool, error)
+	GetOAuthClient(ctx context.Context, provider string) (vault.OAuthClient, error)
+}
+
+func clientStillExposed(ctx context.Context, st clientState, it rotationEntry) (bool, error) {
 	for _, op := range it.Target.ClientOps {
-		current, err := w.st.ClientOpIsCurrent(ctx, op.Author, op.Seq)
-		if err != nil {
-			return false, vaultError(err)
-		}
-		if current {
-			return true, nil
+		current, err := st.ClientOpIsCurrent(ctx, op.Author, op.Seq)
+		if err != nil || current {
+			return current, err
 		}
 	}
 	if len(it.Target.ClientOps) == 0 { // listed by exposure alone: the client id is all there is to compare
-		client, err := w.st.GetOAuthClient(ctx, it.Client)
+		client, err := st.GetOAuthClient(ctx, it.Client)
 		return err == nil && client.ClientID == it.ClientID, nil
 	}
 	return false, nil
@@ -921,7 +1000,7 @@ func (w *rotationWalk) perform(ctx context.Context, it rotationEntry) error {
 			if !w.onPage(it.URL, "Type yes once it is revoked or rotated there: ") {
 				return nil
 			}
-			if err := w.setState(ctx, rotationRevoked, []string{it.ID}, nil); err != nil {
+			if err := w.revokedOnPage(ctx, it); err != nil {
 				return err
 			}
 		}
@@ -946,6 +1025,31 @@ func (w *rotationWalk) perform(ctx context.Context, it rotationEntry) error {
 		}
 		return nil
 	}
+}
+
+// revokedOnPage records a revocation the person made on the provider's page like one made by API: the connection
+// it was and whether it had a refresh token, so the reconnect must bring a new one.
+func (w *rotationWalk) revokedOnPage(ctx context.Context, it rotationEntry) error {
+	acct, cred, planned, err := w.planned(ctx, it)
+	if err != nil {
+		return err
+	}
+	plan, err := w.updatePlan(ctx, func(_ *vault.Tx, p *rotationPlan) (bool, error) {
+		item := p.find(it.ID)
+		if item == nil || rotationRank[item.State] >= rotationRank[rotationRevoked] {
+			return false, nil
+		}
+		item.State = rotationRevoked
+		if planned {
+			item.Target.Record, item.Target.Connection = acct.RecordID, acct.ConnectionID
+			item.Target.HadRefresh = cred.RefreshToken != "" || cred.RefreshHome != ""
+		}
+		return true, nil
+	})
+	if err == nil {
+		w.plan = plan
+	}
+	return err
 }
 
 // offerClientAdd adds the rotated client from its file, only for the root's current client: a retired one is
@@ -1011,6 +1115,7 @@ func (w *rotationWalk) pageInstead(ctx context.Context, it rotationEntry) error 
 }
 
 var (
+	errClaimLost         = errors.New("another sync rotate took over")
 	errPlanChanged       = errors.New("the planned connection changed")
 	errSiblingsChanged   = errors.New("the accounts under the grant changed")
 	errCredentialChanged = errors.New("the credential changed since it was read")
@@ -1129,7 +1234,7 @@ func (w *rotationWalk) confirmGrant(reach []revokingConnectionID) bool {
 // markRevoking stores revoking with the confirmed reach, after checking under the writer lock that the planned
 // connection and the grant's siblings are still what the person confirmed.
 func (w *rotationWalk) markRevoking(ctx context.Context, it rotationEntry, acct vault.Account, cred vault.Credential, reach []revokingConnectionID) error {
-	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+	plan, err := w.updatePlan(ctx, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		now, err := tx.GetAccount(ctx, acct.Provider, acct.Alias)
 		if err != nil || now.RecordID != acct.RecordID || now.ConnectionID != acct.ConnectionID {
 			return false, errPlanChanged
@@ -1205,7 +1310,7 @@ func sweepLocks(ctx context.Context, tx *vault.Tx, plan rotationPlan) error {
 // accounts be connected again.
 func (w *rotationWalk) unrevoked(ctx context.Context, id string) error {
 	ctx = context.WithoutCancel(ctx) // it records that nothing was revoked, whatever stopped the run
-	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+	plan, err := w.updatePlan(ctx, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		it := p.find(id)
 		if it == nil || it.State != rotationRevoking {
 			return false, nil
@@ -1294,7 +1399,7 @@ func (w *rotationWalk) send(ctx context.Context, it rotationEntry, p *catalog.Pr
 }
 
 func (w *rotationWalk) markSent(ctx context.Context, id string) error {
-	plan, err := updateRotationPlan(ctx, w.st, func(_ *vault.Tx, p *rotationPlan) (bool, error) {
+	plan, err := w.updatePlan(ctx, func(_ *vault.Tx, p *rotationPlan) (bool, error) {
 		it := p.find(id)
 		if it == nil || it.Target.Sent {
 			return false, nil
@@ -1312,7 +1417,7 @@ func (w *rotationWalk) markSent(ctx context.Context, id string) error {
 // connection is marked needs-reauth and audited, the item of each such connection moves to revoked, and one that
 // no list named (connected after the removal) gets a reconnect item. Unverified siblings keep their own items.
 func (w *rotationWalk) commitRevoked(ctx context.Context, it rotationEntry, reach []revokingConnectionID) error {
-	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+	plan, err := w.updatePlan(ctx, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		ctx := tx.Settle(ctx)
 		if item := p.find(it.ID); item != nil && rotationRank[item.State] < rotationRank[rotationRevoked] {
 			item.State = rotationRevoked
@@ -1372,7 +1477,7 @@ func (w *rotationWalk) revokeOldHome(ctx context.Context, it rotationEntry) erro
 	conn := it.Target.Connection
 	var kept vault.SupersededToken
 	undone := false
-	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+	plan, err := w.updatePlan(ctx, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		item := p.find(it.ID)
 		if item == nil {
 			return false, nil
@@ -1416,7 +1521,7 @@ func (w *rotationWalk) revokeOldHome(ctx context.Context, it rotationEntry) erro
 	}
 	if !oauth.Revoked(revokeErr) {
 		settled := context.WithoutCancel(ctx)
-		plan, err := updateRotationPlan(settled, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+		plan, err := w.updatePlan(settled, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 			if item := p.find(it.ID); item != nil {
 				item.State = rotationPending
 			}
@@ -1434,8 +1539,13 @@ func (w *rotationWalk) revokeOldHome(ctx context.Context, it rotationEntry) erro
 		return nil
 	}
 	w.say("  Revoked the token this device kept.\n")
-	plan, err = updateRotationPlan(ctx, w.st, func(tx *vault.Tx, plan *rotationPlan) (bool, error) {
-		ctx := tx.Settle(ctx)
+	if w.s.d.AfterRotationRevoke != nil {
+		w.s.d.AfterRotationRevoke()
+	}
+	settled, stop := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout) // the provider revoked it: record that
+	defer stop()
+	plan, err = w.updatePlan(settled, func(tx *vault.Tx, plan *rotationPlan) (bool, error) {
+		ctx := settled
 		if _, err := tx.DropSupersededRefreshToken(ctx, kept, true); err != nil {
 			return false, err
 		}

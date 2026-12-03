@@ -130,7 +130,17 @@ type callHarness struct {
 
 func newCallHarness(t *testing.T, tweak ...func(*fakeGoogle)) *callHarness {
 	t.Helper()
-	h := newHarness(t)
+	return callHarnessOn(t, newHarness(t), tweak...)
+}
+
+// newParallelCallHarness is newCallHarness for a test that runs in parallel; its environment is injected.
+func newParallelCallHarness(t *testing.T, tweak ...func(*fakeGoogle)) *callHarness {
+	t.Helper()
+	return callHarnessOn(t, parallelHarness(t), tweak...)
+}
+
+func callHarnessOn(t *testing.T, h *harness, tweak ...func(*fakeGoogle)) *callHarness {
+	t.Helper()
 	h.addClient()
 	for _, fn := range tweak {
 		h.google.configure(fn)

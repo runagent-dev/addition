@@ -676,6 +676,9 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
   removed while still pending (a word mismatch included) never held a group key; its removal lists nothing and
   exposes nothing. A removed device's own ops past its cutoff are refused, but it wrote them: the exposure rule lists
   them.
+- **Unreadable ops:** the exposure rule takes labels only from an op that passes validation; another becomes an
+  opaque `unreadable-op` item, named by its device and seq, with the generic app-access step, and nothing it says is
+  shown.
 - **Items** are keyed by what they rotate: an account's (record id, connection id), a client's (root, client id), a
   kept token's connection id; an item's id is the SHA-256 of its key, in hex. Reconnect commands in steps name the
   method when the account's is not the app's default (`--method oauth2`, `--token-stdin`). A late exposure is matched by its op's connection id or client, never by record alone,
@@ -697,10 +700,13 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
     reaches, and for a grant-wide one the identity root and subject: while it holds, `connect` of those accounts, or
     of any alias that would get a grant for that root and subject, fails with `revocation-in-progress`, a refresh of
     them is refused the same way, and a pull holds back any connection op for them (it waits unseen for the next
-    pull). Locks of different attempts coexist; a lock lives exactly while its item is `revoking`, so every way an
+    pull; a connection op for the locked grant's identity root and subject is held back too, whatever its alias).
+    Locks of different attempts coexist; a lock lives exactly while its item is `revoking`, so every way an
     item settles (revoked, done, `d`, back to pending, a restored old-home token) releases it, and every plan update
     sweeps locks no revoking item owns, including those a crash left. One `sync rotate` runs per vault at a time
-    (a claim renewed per item, lapsing after 15 minutes); another fails with `rotate-in-progress`. A `sent` marker is stored only once the provider confirmed
+    (a claim renewed per item and right before acting, lapsing after 15 minutes); another fails with
+    `rotate-in-progress`. Every change the walk makes checks under the writer lock that it still holds the claim; a
+    run whose prompt outlived it stops before acting, with `rotate-in-progress`, and what it was told is discarded. A `sent` marker is stored only once the provider confirmed
     the revocation (or said the token is already gone); a refused or failed request puts the item back to pending with
     no marker and no lock. `revoked` is stored in one
     transaction with marking each reached, verified account needs-reauth, matched by connection id, never alias;
@@ -715,9 +721,10 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
     otherwise, which counts as done): the record, subject and scopes stay, and a consent by another account is refused.
     Nothing is deleted first. When the revoked credential had a refresh token, the reconnect must bring a new one:
     a grant without one is refused (`no-refresh-token`), the item stays to do, and the revoked token is never kept.
-    Grant siblings moved to `revoked` carry their own connection id and whether they had a refresh token, so the
-    same holds for them.
-  - A client item is done only once its exposed secret is no longer the vault's current one for that root. For the
+    Grant siblings moved to `revoked` carry their own connection id and whether they had a refresh token, and so does
+    a revocation the person confirms on the provider's page, so the same holds for them.
+  - A client item is done only once its exposed secret is no longer the vault's current one for that root, judged in
+    the transaction that marks it done. A client item shows its client id. For the
     root's current client the walk can take the new `client_secret.json` and `client add` it there and then: the file
     is read once, a file of another client id replaces it only on the word `yes`, and the write checks in its
     transaction that the root's client is still the one checked, id and secret (else the person is asked again). A retired client
@@ -732,7 +739,7 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
   itself (a revoke endpoint, `revoke_scope: token`, refresh among `revoke_token_kinds`), otherwise the app-access page,
   with the warning that it signs the new home out too. On a yes, the walk checks under the writer lock that the token
   is still parked and superseded, and that its own connection is not homed here again, and marks it `revoking` (with
-  the revocation lock on its record), which no rebuild hands back; then it revokes it and drops it with an audit row.
+  the revocation lock on its record), which no rebuild hands back; then it revokes it and drops it with an audit row, recorded even if the run is cancelled once the provider answered.
   If a pull voided the move while the request was out, that same connection (matched by connection id and home,
   never a newer one under the record) becomes needs-reauth with a `reconnect` item. A failed revocation takes the
   mark back and rebuilds, so a move voided meanwhile gets its token back. A move undone before the yes, or an item

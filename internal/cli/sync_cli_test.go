@@ -22,9 +22,15 @@ type syncHarness struct {
 	other  string
 }
 
+// newSyncHarness runs its test in parallel with the others like it: its environment is injected, never set.
 func newSyncHarness(t *testing.T) *syncHarness {
 	t.Helper()
-	b := newBundleHarness(t)
+	return newParallelSyncHarness(t)
+}
+
+func syncHarnessOn(b *bundleHarness) *syncHarness {
+	t := b.t
+	t.Helper()
 	zero := time.Duration(0)
 	b.deps.syncWait = &zero
 	return &syncHarness{bundleHarness: b, folder: privateTempDir(t), other: b.elsewhere()}

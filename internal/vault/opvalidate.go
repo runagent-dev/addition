@@ -211,3 +211,7 @@ func CheckOutgoingOp(op Op, rotates RotationPolicy) error {
 }
 
 const maxOpWall = int64(1) << 62
+
+// ValidateOp checks every field of op as storing or applying it would; a caller that only reads an op's labels
+// uses those of an op that passes.
+func ValidateOp(op Op) error { return validateOp(op) }

@@ -51,8 +51,10 @@ type Engine struct {
 	store   *vault.Store
 	box     mailbox.Mailbox
 	rotates vault.RotationPolicy
-	now     func() time.Time
-	random  io.Reader
+	// identityRoot maps an app to its identity root; nil when the caller has no catalog.
+	identityRoot func(provider string) string
+	now          func() time.Time
+	random       io.Reader
 	// beforeMerge and beforeSeal are for tests: they run just before an op is merged and just before this
 	// device's ops are sealed, so a test can change the vault from another process in that window.
 	beforeMerge, beforeSeal, beforeEnforce, beforeTakeover, beforeHeadStore, beforeInitStore func()
@@ -71,8 +73,10 @@ type Options struct {
 	Mailbox mailbox.Mailbox
 	// Rotates says which providers rotate refresh tokens; such a token never enters an op.
 	Rotates vault.RotationPolicy
-	Now     func() time.Time
-	Random  io.Reader
+	// IdentityRoot names the provider whose OAuth client an app uses, for grant-wide revocation locks; nil skips them.
+	IdentityRoot func(provider string) string
+	Now          func() time.Time
+	Random       io.Reader
 }
 
 func New(o Options) *Engine {
@@ -82,7 +86,7 @@ func New(o Options) *Engine {
 	if o.Random == nil {
 		o.Random = rand.Reader
 	}
-	return &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, now: o.Now, random: o.Random}
+	return &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
 }
 
 // Config is the device-local sync setup: the group and where this device reaches its mailbox.

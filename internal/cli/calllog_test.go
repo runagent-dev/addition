@@ -177,7 +177,7 @@ func TestEveryKindOfAttemptLeavesItsEvents(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			if tc.handler != nil {
 				c.api.respond(tc.handler)
 			}
@@ -258,7 +258,7 @@ func TestACallIsNotSentWhenItsStartCannotBeLogged(t *testing.T) {
 	}
 	for name, fail := range failures {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			undo := fail(c)
 			r := c.call("GET", "/gmail/v1/users/me/profile")
 			undo()
@@ -361,7 +361,7 @@ func TestShowHasTheRequestAsSentAndTheResponse(t *testing.T) {
 }
 
 func TestLargeBodiesAreCappedAndSavedBodiesOnlyHashed(t *testing.T) {
-	c := newCallHarness(t)
+	c := newParallelCallHarness(t)
 	big := `"` + strings.Repeat("a", 3<<19) + `"`
 	c.api.respond(jsonBody(big))
 	c.mustRun("call", "gmail", "GET", "/gmail/v1/users/me/profile")

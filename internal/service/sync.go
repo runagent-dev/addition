@@ -41,6 +41,16 @@ func (s *Service) readLine() (string, error) {
 	return s.d.Prompter.ReadSecret()
 }
 
+// identityRootOf maps an app to the provider that owns its OAuth client, as the catalog says.
+func identityRootOf(c *catalog.Catalog) func(string) string {
+	return func(provider string) string {
+		if p, ok := c.Provider(provider); ok {
+			return p.IdentityRoot
+		}
+		return provider
+	}
+}
+
 // rotationPolicy is the catalog's: a provider rotates its refresh tokens unless it says otherwise.
 func rotationPolicy(c *catalog.Catalog) vault.RotationPolicy {
 	return func(provider string) bool { return !refreshPortable(c, provider) }
@@ -108,7 +118,7 @@ func (s *Service) newEngine(ctx context.Context, c *catalog.Catalog, st *vault.S
 	if err != nil {
 		return nil, err
 	}
-	return syncengine.New(syncengine.Options{Store: st, Mailbox: box, Rotates: rotationPolicy(c), Now: s.now, Random: rand.Reader}), nil
+	return syncengine.New(syncengine.Options{Store: st, Mailbox: box, Rotates: rotationPolicy(c), IdentityRoot: identityRootOf(c), Now: s.now, Random: rand.Reader}), nil
 }
 
 // openSync opens the vault and its configured sync engine.

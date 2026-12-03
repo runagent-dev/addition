@@ -13,7 +13,7 @@ import (
 func TestCallNeverReplaysAPostAfterTheConnectionIsLost(t *testing.T) {
 	for _, key := range []string{"Idempotency-Key", "X-Idempotency-Key"} {
 		t.Run(key, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(func(n int, w http.ResponseWriter, r *http.Request) {
 				switch n {
 				case 1:
@@ -45,7 +45,7 @@ func TestCallReportsARedirectWhateverItsLocation(t *testing.T) {
 		"unparseable v": "http://[::1",
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			switch location {
 			case "":
 				location = c.evil.url("/x")

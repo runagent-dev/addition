@@ -308,10 +308,14 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	home := isolatedHome(t)
+	return buildHarness(t, isolatedHome(t), vault.OSEnv(), true)
+}
+
+// buildHarness is newHarness on a data dir and environment the caller chose; initVault runs `init --key-file`.
+func buildHarness(t *testing.T, home string, env vault.Env, initVault bool) *harness {
+	t.Helper()
 	g := newFakeGoogle(t)
 	clock := &fakeClock{t: time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)}
-	env := vault.OSEnv()
 	env.Now = clock.Now
 	h := &harness{t: t, home: home, google: g, clock: clock, challenges: map[string]bool{}}
 	h.deps = deps{
@@ -323,7 +327,9 @@ func newHarness(t *testing.T) *harness {
 		loopbackProviders: true,
 	}
 	t.Cleanup(h.assertNothingLeaked)
-	h.mustRun("init", "--key-file")
+	if initVault {
+		h.mustRun("init", "--key-file")
+	}
 	return h
 }
 

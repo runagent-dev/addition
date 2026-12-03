@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/runagent-dev/addition/internal/membership"
@@ -427,8 +428,15 @@ func candidatesFrom(ctx context.Context, r stateReader, device string, from int6
 	return out, nil
 }
 
-// candidateOf takes from an op's body what a rotation step needs, never a secret.
+// ExposureOpaque is the kind of an exposure whose op fails validation: nothing it says is used or shown.
+const ExposureOpaque = "opaque"
+
+// candidateOf takes from an op's body what a rotation step needs, never a secret, and only from an op that
+// passes validation; another is an opaque exposure named by its header alone.
 func candidateOf(h CoreHeader, body vault.OpBody) exposureCandidate {
+	if vault.ValidateOp(vault.Op{Author: h.Device, Seq: h.Seq, Body: body}) != nil {
+		return exposureCandidate{header: h, Exposure: Exposure{Record: h.Device + ":" + strconv.FormatInt(h.Seq, 10), Kind: ExposureOpaque}}
+	}
 	c := exposureCandidate{header: h, Exposure: Exposure{Record: body.Record, Kind: string(body.Kind)}}
 	switch body.Kind {
 	case vault.OpConnection:

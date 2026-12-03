@@ -160,3 +160,15 @@ func TestRevocationStepsPointToTheWalkThrough(t *testing.T) {
 		}
 	}
 }
+
+// An opaque exposure gets the generic step under a fixed name, never anything its op said.
+func TestAnOpaqueExposureGetsTheGenericStep(t *testing.T) {
+	c, st := exposureFixture(t)
+	steps, err := exposedSteps(context.Background(), c, st, []syncengine.Exposure{{Record: "00000000-0000-4000-8000-0000000000d1:3", Kind: syncengine.ExposureOpaque}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || steps[0].Account != "unreadable-op" || steps[0].Action != ActionRevokeAppAccess || steps[0].URL != "" {
+		t.Errorf("steps = %+v", steps)
+	}
+}
