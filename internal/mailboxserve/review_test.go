@@ -122,9 +122,25 @@ func (h *harness) slowPut(group string, length int64) func() {
 			_ = resp.Body.Close()
 		}
 	}()
-	_, _ = pw.Write([]byte("x")) // the server is now reading this body
-	time.Sleep(50 * time.Millisecond)
-	return func() { _ = pw.CloseWithError(errors.New("gave up")); <-done }
+	_, _ = pw.Write([]byte("x"))
+	h.waitInFlight(1)
+	return func() {
+		_ = pw.CloseWithError(errors.New("gave up"))
+		<-done
+		h.waitInFlight(0)
+	}
+}
+
+// waitInFlight waits until n requests hold a place for their body.
+func (h *harness) waitInFlight(n int) {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for mailboxserve.InFlight(h.srv) != n {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("%d requests in flight, want %d", mailboxserve.InFlight(h.srv), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestBodiesInFlightAreCappedPerClientAndInAll(t *testing.T) {
