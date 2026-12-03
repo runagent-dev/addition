@@ -1,0 +1,84 @@
+package mailbox_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/mailbox"
+)
+
+// limiting answers every request 429 with the given Retry-After, counting the requests.
+func limiting(t *testing.T, retryAfter string, requests *atomic.Int32) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestARateLimitCarriesTheWaitTheMailboxAskedFor(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		header string
+		want   time.Duration
+	}{
+		{"7", 7 * time.Second},
+		{now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second},
+		{"", 0},
+		{"soon", 0},
+		{"-3", 0},
+	} {
+		var requests atomic.Int32
+		srv := limiting(t, c.header, &requests)
+		remote, err := mailbox.OpenRemote(srv.URL, mailbox.RemoteOptions{Client: srv.Client(), Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bucket, err := mailbox.OpenS3("s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region,
+			mailbox.S3Credentials{AccessKeyID: s3KeyID, SecretAccessKey: s3Secret}, mailbox.S3Options{Client: srv.Client(), Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, box := range map[string]mailbox.Mailbox{"mailbox serve": remote, "bucket": bucket} {
+			requests.Store(0)
+			_, _, err := box.List(ctx, group, "")
+			if !errors.Is(err, mailbox.ErrBusy) {
+				t.Fatalf("%s, Retry-After %q: %v", name, c.header, err)
+			}
+			if got, _ := mailbox.RetryAfter(err); got != c.want {
+				t.Errorf("%s, Retry-After %q: wait %v, want %v", name, c.header, got, c.want)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Errorf("%s: a rate limit was asked again at once (%d requests)", name, n)
+			}
+			if strings.Contains(err.Error(), c.header) && c.header != "" {
+				t.Errorf("%s: the error repeats what the server sent: %v", name, err)
+			}
+		}
+	}
+}
+
+func TestAWaitAskedForIsCapped(t *testing.T) {
+	var requests atomic.Int32
+	srv := limiting(t, "86400", &requests)
+	remote, err := mailbox.OpenRemote(srv.URL, mailbox.RemoteOptions{Client: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = remote.List(context.Background(), group, "")
+	if got, ok := mailbox.RetryAfter(err); !ok || got != mailbox.MaxRetryAfter {
+		t.Errorf("a day's Retry-After = %v, %v; want the cap %v", got, ok, mailbox.MaxRetryAfter)
+	}
+}

@@ -565,6 +565,9 @@ func TestSizeCapsAndRateLimits(t *testing.T) {
 	if !errors.Is(busy, mailbox.ErrBusy) {
 		t.Fatalf("past the burst = %v", busy)
 	}
+	if wait, ok := mailbox.RetryAfter(busy); !ok || wait < time.Second {
+		t.Errorf("the rate limit asks the client to wait %v, %v", wait, ok)
+	}
 	h.clock.advance(time.Minute)
 	if _, _, err := p.List(ctx, c.group(), ""); err != nil {
 		t.Fatalf("after the bucket refilled = %v", err)
