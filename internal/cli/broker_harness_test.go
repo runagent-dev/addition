@@ -247,6 +247,7 @@ var (
 
 type pairOptions struct {
 	allow                     []string
+	extra                     []string
 	brokerAnswer, clientTyped string
 	// code replaces the invite code the client types.
 	code func(string) string
@@ -290,6 +291,7 @@ func (b *brokerHarness) pair(c *thinClient, o pairOptions) pairing {
 	for _, ref := range o.allow {
 		args = append(args, "--allow", ref)
 	}
+	args = append(args, o.extra...)
 	go func() {
 		invited <- b.execute(context.Background(), broker, args...)
 		close(inviteDone)

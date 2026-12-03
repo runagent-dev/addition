@@ -27,6 +27,10 @@ type PendingAuth struct {
 	ExpiresAt     time.Time
 	// Purpose is what the authorization is for beyond a connect: PurposeHome moves a refresh token's home here.
 	Purpose string
+	// Grant is the broker grant that started it and Binding what that grant may complete, sealed; both are
+	// empty for an authorization this machine's own person started.
+	Grant   string
+	Binding string
 }
 
 // PurposeHome marks an authorization made by `sync home`, which must yield a refresh token.
@@ -38,6 +42,10 @@ func formatSortable(t time.Time) string { return t.UTC().Format(sortableTime) }
 
 func verifierSlot(state string) slot {
 	return slot{"pending_auth", state, "code_verifier_encrypted"}
+}
+
+func bindingSlot(state string) slot {
+	return slot{"pending_auth", state, "broker_binding"}
 }
 
 // PutPendingAuth stores p and prunes every expired authorization.
@@ -64,14 +72,21 @@ func (o ops) PutPendingAuth(ctx context.Context, p PendingAuth) error {
 	if err != nil {
 		return err
 	}
+	var binding string
+	if p.Binding != "" {
+		if binding, err = o.seal(bindingSlot(p.State), p.Binding); err != nil {
+			return err
+		}
+	}
 	if err := o.pruneExpiredPendingAuth(ctx); err != nil {
 		return err
 	}
 	_, err = o.q.ExecContext(ctx, `
-		INSERT INTO pending_auth (state, provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, created_at, expires_at, purpose)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO pending_auth (state, provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, created_at, expires_at, purpose,
+			broker_grant, broker_binding)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.State, p.Provider, p.Alias, string(scopes), string(accountScopes), p.RedirectURI, verifier,
-		o.timestamp(), formatSortable(p.ExpiresAt), p.Purpose)
+		o.timestamp(), formatSortable(p.ExpiresAt), p.Purpose, p.Grant, binding)
 	return err
 }
 
@@ -122,12 +137,14 @@ func (s *Store) findPendingAuth(ctx context.Context, state string, claim bool) (
 
 func (o ops) readPendingAuth(ctx context.Context, state string) (PendingAuth, bool, error) {
 	p := PendingAuth{State: state}
-	var scopes, accountScopes, expires string
+	var scopes, accountScopes, expires, binding string
 	var verifier, claimedAt sql.NullString
 	err := o.q.QueryRowContext(ctx, `
-		SELECT provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, claimed_at, expires_at, purpose
+		SELECT provider, alias, scopes, account_scopes, redirect_uri, code_verifier_encrypted, claimed_at, expires_at, purpose,
+			broker_grant, broker_binding
 		FROM pending_auth WHERE state = ?`, state).
-		Scan(&p.Provider, &p.Alias, &scopes, &accountScopes, &p.RedirectURI, &verifier, &claimedAt, &expires, &p.Purpose)
+		Scan(&p.Provider, &p.Alias, &scopes, &accountScopes, &p.RedirectURI, &verifier, &claimedAt, &expires, &p.Purpose,
+			&p.Grant, &binding)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PendingAuth{}, false, fmt.Errorf("pending authorization: %w", ErrNotFound)
 	}
@@ -145,6 +162,11 @@ func (o ops) readPendingAuth(ctx context.Context, state string) (PendingAuth, bo
 	}
 	if verifier.Valid {
 		if p.Verifier, err = o.open(verifierSlot(state), verifier.String); err != nil {
+			return PendingAuth{}, false, fmt.Errorf("pending authorization: %w", err)
+		}
+	}
+	if binding != "" {
+		if p.Binding, err = o.open(bindingSlot(state), binding); err != nil {
 			return PendingAuth{}, false, fmt.Errorf("pending authorization: %w", err)
 		}
 	}
@@ -183,6 +205,21 @@ func (s *Store) DeleteUnclaimedPendingAuth(ctx context.Context, state string) er
 // DeletePendingAuth removes the authorization for state, if it is still there.
 func (o ops) DeletePendingAuth(ctx context.Context, state string) error {
 	_, err := o.q.ExecContext(ctx, `DELETE FROM pending_auth WHERE state = ?`, state)
+	return err
+}
+
+// TrimPendingAuth keeps the newest keep of grant's unclaimed authorizations.
+func (o ops) TrimPendingAuth(ctx context.Context, grant string, keep int) error {
+	_, err := o.q.ExecContext(ctx, `
+		DELETE FROM pending_auth WHERE state IN (
+			SELECT state FROM pending_auth WHERE broker_grant = ? AND broker_grant <> '' AND claimed_at IS NULL
+			ORDER BY rowid DESC LIMIT -1 OFFSET ?)`, grant, keep)
+	return err
+}
+
+// DeletePendingAuthOf removes every authorization grant started.
+func (o ops) DeletePendingAuthOf(ctx context.Context, grant string) error {
+	_, err := o.q.ExecContext(ctx, `DELETE FROM pending_auth WHERE broker_grant = ? AND broker_grant <> ''`, grant)
 	return err
 }
 

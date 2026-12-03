@@ -172,8 +172,8 @@ func TestMigrationsCreateTheSchema(t *testing.T) {
 	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
 		t.Fatalf("schema_version: %v", err)
 	}
-	if version != "9" || vault.SchemaVersion != 9 {
-		t.Errorf("schema_version = %s (binary %d), want 9", version, vault.SchemaVersion)
+	if version != "10" || vault.SchemaVersion != 10 {
+		t.Errorf("schema_version = %s (binary %d), want 10", version, vault.SchemaVersion)
 	}
 	var mode string
 	_ = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode)

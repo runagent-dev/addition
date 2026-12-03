@@ -93,7 +93,7 @@ func newRootFor(d deps, s *service.Service) *cobra.Command {
 	root.SetHelpCommand(newHelpCmd(root))
 	root.AddCommand(
 		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
-		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s, &target), newAuthCmd(s, &target), newCallCmd(s, &target), newDoctorCmd(s),
+		newClientCmd(s), newConnectCmd(s, d, &target), newAccountsCmd(s, &target), newAuthCmd(s, &target), newCallCmd(s, &target), newDoctorCmd(s),
 	)
 	root.AddCommand(newGuideCmd(s), newSearchCmd(s, &target), newDescribeCmd(s, &target), newVaultCmd(s), newLogCmd(s), newUICmd(s, d),
 		newSyncCmd(s), newMailboxCmd(s, d), newServeCmd(s, d), newRemoteCmd(s))

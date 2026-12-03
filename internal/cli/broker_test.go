@@ -566,7 +566,7 @@ func TestLogout(t *testing.T) {
 	b.shutdown()
 	b.wantError(c.run("remote", "logout"), ExitUpstreamServer, "broker-unreachable")
 	b.wantError(c.run("call", "gmail", "GET", profilePath), ExitUpstreamServer, "broker-unreachable")
-	b.wantError(c.run("connect", "gmail", "--as", "x"), ExitUsage, "remote-logged-in")
+	b.wantError(c.run("client", "list"), ExitUsage, "remote-logged-in")
 
 	out := decodeSummary(t, c.mustRun("remote", "logout", "--local").stdout)
 	if out["broker_confirmed"] != false {
@@ -813,7 +813,7 @@ var remoteCommands = map[string]string{
 	"": "local", "help": "local", "version": "local", "guide": "local", "providers": "local", "tools": "local", "init": "local",
 	"mailbox": "local", "mailbox serve": "local", "remote": "local", "remote login": "local", "remote logout": "local", "auth": "local",
 	"call": "forwarded", "search": "forwarded", "describe": "forwarded", "accounts": "forwarded", "accounts list": "forwarded",
-	"accounts show": "forwarded", "accounts check": "forwarded", "auth check": "forwarded",
+	"accounts show": "forwarded", "accounts check": "forwarded", "auth check": "forwarded", "connect": "forwarded",
 }
 
 func commandPaths(cmd *cobra.Command, prefix string) []string {
@@ -828,7 +828,7 @@ func TestEveryOtherCommandIsRefusedOnAThinClient(t *testing.T) {
 	b := newBrokerHarness(t)
 	c := b.unattendedClient()
 	arguments := map[string][]string{
-		"connect": {"gmail", "--as", "x"}, "client add": {"google", "--file", "x"}, "accounts remove": {"gmail:work"},
+		"client add": {"google", "--file", "x"}, "accounts remove": {"gmail:work"},
 		"accounts default": {"gmail:work"}, "log show": {"x"}, "vault export": {"-o", "x"}, "vault import": {"x"},
 		"log retention set": {"3"}, "log purge": {"--before", "2026-01-01"}, "log export": {"-o", "x"}, "sync init": {"--mailbox", "x"},
 		"sync remove": {"x"}, "sync pick": {"x", "y"}, "sync move": {"x"}, "sync home": {"gmail:x"}, "serve clients remove": {"x"},

@@ -24,14 +24,14 @@ const maxIdentityBody = 1 << 20
 
 // connectWithToken stores an account for provider from a token the user created. The token is
 // read, shape-checked and proved with one GET through the request engine before anything is stored.
-func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provider, f ConnectOptions) (*ConnectResult, error) {
+func (s *Service) connectWithToken(ctx context.Context, c *catalog.Catalog, provider *catalog.Provider, f ConnectOptions) (*ConnectResult, error) {
 	st, err := s.openVault(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer st.Close()
-	if c, err := s.loadCatalog(); err == nil {
-		s.pullBeforeConnect(ctx, c, st, provider.ID, f.Alias)
+	if err := s.settleTarget(ctx, c, st, provider.ID, &f); err != nil {
+		return nil, err
 	}
 	if conflict, err := st.AliasInConflict(ctx, provider.ID, f.Alias); err != nil {
 		return nil, vaultError(err)
@@ -44,25 +44,34 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 	if err := notRevoking(ctx, st, provider.ID, f.Alias); err != nil {
 		return nil, commitError(err)
 	}
-	token, err := s.readToken(ctx, provider, f)
+	token, err := s.checkedToken(ctx, provider, f)
 	if err != nil {
 		return nil, err
 	}
-	if token != "" && strings.Contains(f.Alias, token) {
-		return nil, &Error{Code: "invalid-account", Exit: ExitUsage, Message: "an alias must not contain a credential; nothing was sent"}
-	}
-	if err := checkTokenShape(provider.APIKey, token); err != nil {
+	if err := f.delegate.live(ctx); err != nil {
 		return nil, err
 	}
 	who, err := verifyToken(ctx, s, provider, f.Alias, token)
 	if err != nil {
 		return nil, err
 	}
-	result, err := storeTokenAccount(ctx, st, provider, f.Alias, token, who, f.Expect)
+	result, err := storeTokenAccount(ctx, st, provider, token, who, f)
 	if err != nil {
 		return nil, commitError(err)
 	}
 	return &result, nil
+}
+
+// checkedToken reads the token and refuses one that must not be sent anywhere.
+func (s *Service) checkedToken(ctx context.Context, provider *catalog.Provider, f ConnectOptions) (string, error) {
+	token, err := s.readToken(ctx, provider, f)
+	if err != nil {
+		return "", err
+	}
+	if token != "" && strings.Contains(f.Alias, token) {
+		return "", &Error{Code: "invalid-account", Exit: ExitUsage, Message: "an alias must not contain a credential; nothing was sent"}
+	}
+	return token, checkTokenShape(provider.APIKey, token)
 }
 
 // readToken gets the token from standard input, the named environment variable, or a prompt.
@@ -146,7 +155,7 @@ func checkTokenShape(key *catalog.APIKey, token string) error {
 	if token == "" {
 		return &Error{Code: "empty-token", Exit: ExitUsage, Message: "the token is empty"}
 	}
-	if strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+	if len(token) > maxTokenBytes || strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
 		return badToken()
 	}
 	if key.TokenPrefix != "" && !strings.HasPrefix(token, key.TokenPrefix) {
@@ -245,15 +254,24 @@ func readIdentity(ctx context.Context, resp *proxy.Response, identity *catalog.A
 
 // storeTokenAccount creates the account, or rebinds the alias to the same subject, and replaces
 // its credential with the token, in one transaction with the connect audit row.
-func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.Provider, alias, token string, who oauth.Identity, expect *ExpectedConnection) (ConnectResult, error) {
+func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.Provider, token string, who oauth.Identity, f ConnectOptions) (ConnectResult, error) {
+	alias, expect, delegate := f.Alias, f.Expect, f.delegate
 	who.Display = ScrubSecrets(who.Display, token)
 	result := ConnectResult{Provider: provider.ID, Alias: alias, Identity: who.Display, Scopes: []string{}, Method: catalog.MethodAPIKey}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if _, err := delegate.permit(ctx, tx, expect); err != nil {
+			return err
+		}
 		if err := expect.check(tx.GetAccount(ctx, provider.ID, alias)); err != nil {
 			return err
 		}
 		if err := notRevoking(ctx, tx, provider.ID, alias); err != nil {
 			return err
+		}
+		if delegate == nil {
+			if _, err := tx.GetAccount(ctx, provider.ID, alias); errors.Is(err, vault.ErrNotFound) && vault.ReservedAlias(alias) {
+				return reservedAlias()
+			}
 		}
 		acct, created, err := bindTokenAccount(ctx, tx, provider, alias, who)
 		if err != nil {
@@ -263,7 +281,10 @@ func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.P
 		if err := tx.PutCredential(ctx, acct.ID, vault.Credential{Kind: vault.KindAPIKey, AccessToken: token}); err != nil {
 			return err
 		}
-		return tx.Audit(ctx, vault.ConnectEvent{AccountID: acct.ID})
+		if err := tx.Audit(ctx, vault.ConnectEvent{AccountID: acct.ID, Client: delegate.clientID()}); err != nil {
+			return err
+		}
+		return delegate.adopt(ctx, tx, acct, expect)
 	})
 	return result, err
 }
