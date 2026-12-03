@@ -90,6 +90,9 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrMovePublished, "move-published", ExitUsage},
 	{syncengine.ErrMoveSuperseded, "membership-moved", ExitUsage},
 	{syncengine.ErrMoveBusy, "move-in-progress", ExitUsage},
+	{syncengine.ErrMoveTakenOver, "membership-moved", ExitUsage},
+	{mailbox.ErrUnreachable, "mailbox-unreachable", ExitUpstreamServer},
+	{mailbox.ErrUpstream, "mailbox-error", ExitUpstreamServer},
 	{syncengine.ErrIncomplete, "mailbox-incomplete", ExitUpstreamServer},
 }
 
@@ -521,6 +524,11 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, syncError(err)
 	}
 	if found && cfg.Joining != nil {
+		if mailbox.KindOf(cfg.Location) == mailbox.KindS3 && o.S3Credentials != "" { // a file given now wins, and is kept
+			if _, err := s.prepareMailbox(ctx, tty, st, o.MailboxOptions, cfg.Location, false); err != nil {
+				return nil, err
+			}
+		}
 		// The waiting join is judged where it was made: its invite token goes to no other mailbox.
 		eng, err := s.newEngine(ctx, c, st, cfg.Location)
 		if err != nil {

@@ -63,6 +63,10 @@ type fakeS3 struct {
 	forbidVersionDelete bool
 	// versionPage, when set, pages version listings that many entries at a time.
 	versionPage int
+	// failAfterDelete answers this many plain deletes 503 after adding their delete marker.
+	failAfterDelete int
+	// conflicts answers this many conditional puts 409 ConditionalRequestConflict.
+	conflicts int
 }
 
 type fakeVersion struct {
@@ -103,6 +107,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch {
 	case r.Method == http.MethodPut && key != "":
+		if r.Header.Get("If-None-Match") != "" && f.conflicts > 0 {
+			f.conflicts--
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 		if r.Header.Get("If-None-Match") != "" && f.rejectConditional {
 			w.WriteHeader(http.StatusNotImplemented)
 			return
@@ -113,7 +122,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.objects[key] = body
 		f.versions[key]++
-		f.history[key] = append(f.history[key], fakeVersion{id: fmt.Sprintf("v%d", len(f.history[key])+1)})
+		f.history[key] = append(f.history[key], fakeVersion{id: fmt.Sprintf("v+%d", len(f.history[key])+1)})
 		if f.failAfterStore > 0 {
 			f.failAfterStore--
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -150,6 +159,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			delete(f.objects, key)
 			f.history[key] = append(f.history[key], fakeVersion{id: fmt.Sprintf("m%d", len(f.history[key])+1), marker: true})
+			if f.failAfterDelete > 0 {
+				f.failAfterDelete--
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
@@ -767,5 +781,57 @@ func TestS3VersionPagesFollowTheMarkersDecodedOnce(t *testing.T) {
 	defer fake.mu.Unlock()
 	if len(fake.history) != 0 {
 		t.Fatalf("%d keys keep versions", len(fake.history))
+	}
+}
+
+func TestS3RetriesAConflictedConditionalPut(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.conflicts = 1
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	if _, err := box.Put(ctx, group, []byte("conflicted")); err != nil {
+		t.Fatalf("a put whose first conditional write conflicted = %v", err)
+	}
+}
+
+func TestS3AFallbackDeleteNeverLeavesASecondMarker(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.noVersionAPI, fake.failAfterDelete = true, 1
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	name, err := box.Put(ctx, group, []byte("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := box.DeleteGroup(ctx, group); !errors.Is(err, mailbox.ErrOldVersionsRemain) {
+		t.Fatalf("DeleteGroup = %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	markers := 0
+	for _, v := range fake.history[group+"/"+name] {
+		if v.marker {
+			markers++
+		}
+	}
+	if markers != 1 {
+		t.Fatalf("%d delete markers after a delete whose answer was lost", markers)
+	}
+}
+
+func TestS3ServerErrorsAreUpstreamErrors(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.fail = func(*http.Request) int { return http.StatusInternalServerError }
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	if _, _, err := box.List(ctx, group, ""); !errors.Is(err, mailbox.ErrUpstream) {
+		t.Fatalf("a bucket that keeps failing = %v", err)
+	}
+	dead, err := mailbox.OpenRemote("http://127.0.0.1:1", mailbox.RemoteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dead.List(ctx, group, ""); !errors.Is(err, mailbox.ErrUnreachable) {
+		t.Fatalf("a mailbox nobody answers = %v", err)
 	}
 }

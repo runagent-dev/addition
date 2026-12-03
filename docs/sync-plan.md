@@ -580,7 +580,7 @@ independently of the Go code.
   old blob.
 - **Queue:** an own op is sealed once, at the first push after it is written, under the newest epoch the push reads,
   and kept sealed under the master key with its blob name until the mailbox acknowledges it; retries send those bytes.
-- **Pairing:** the invite code is unpadded base32 in groups of four of `1 || group id || head hash || 16-byte secret ||
+- **Pairing:** the invite code (version 1; S1d writes version 2 with the expiry, §5.10) is unpadded base32 in groups of four of `1 || group id || head hash || 16-byte secret ||
   location` (empty for a folder); from the secret come the invite id (`HKDF … "addition-sync-invite-id/v1"`, 16 bytes) and
   the MAC key (`"…-invite-mac/v1"`). The join request (group, invite id, device, keys, former id) carries an HMAC under
   that key, the device's signature, and, for a rejoin, the former key's. The primary lists a request only for a live
@@ -794,13 +794,19 @@ token and a SigV4 vector, made independently of the Go code.
   signer's quota, the group's size); an acceptance and a join request carry valid signatures.
   One copy is kept per change (its hash), op (its header hash), join (device and invite) or acceptance, however
   it is wrapped: another wrapping is a 200 that stores nothing. A read-only signer (a removed or pending device,
-  an invite) stores at most 16 blobs in a group. A restricted listing counts, and pages over, only the changes it
+  an invite) stores at most 16 blobs in a group. Membership changes count against their own 16 MiB, apart from
+  the group's 256 MiB, so ops filling a group never block a removal, a takeover or a move. A join request is
+  checked field by field (an invite id of 16 bytes in hex, a 32-byte MAC, 64-byte signatures, a former id only
+  with its signature), unknown fields refused. A restricted listing counts, and pages over, only the changes it
   shows.
 - **Setup code:** 20 random bytes, base32 in groups of four, made at every start and replacing the last, valid one
   hour and once: it lets one `PUT` of a valid create change whose hash is the group id create that group (64 groups at
   most). The group is written in a temporary directory, synced and renamed into place, and the code is spent in that
   same step: a failure leaves nothing and the code unspent, a crash forgets the code with the process. It goes to `mailbox serve`'s terminal, or with none to `<dir>/setup-code` (0600), never stdout or the log.
   `sync init` and `sync move` ask for it at the terminal.
+- **Invite code, version 2:** unpadded base32 in groups of four of `2 || group id || head hash || 16-byte secret ||
+  expiry (8 bytes, big-endian unix seconds) || location`; a joining device takes the invite's expiry from it, so a
+  late joiner learns its invite lapsed when the invite did. Version 1 codes (no expiry) are still read.
 - **Invite token:** `HKDF-SHA256(ikm = the invite's 16-byte secret, no salt, info = "addition-sync-invite-token/v1",
   32 bytes)`; the primary registers `hex(sha256(token))` when it makes the invite, and the joining device keeps the token
   sealed with its join request (sync state) until it is enrolled, after which its own key reads the chain. The
@@ -808,7 +814,8 @@ token and a SigV4 vector, made independently of the Go code.
   those same bytes possible. A join whose invite expired is stale on the joining device without asking the mailbox.
 - **Storage:** one server per `--dir` (an exclusive OS lock on `<dir>/.lock`; a second one refuses to start); the folder layout under `--dir` (`<group>/<blob>`, written with the folder mailbox's durability rules),
   plus `<group>/.index` (each blob's name, kind, signer, size and identity hash in arrival order, appended and
-  synced after the blob), `<group>/.chain` (the valid changes and the accepted head) and `<group>/.invites` (both
+  synced before the blob, so a blob never lands without its signer, a request cancelled midway finishes its
+  write, and a line whose blob never landed is skipped), `<group>/.chain` (the valid changes and the accepted head) and `<group>/.invites` (both
   replaced by a synced rename; an invite is live only once its file is). A request is judged from `.chain` and
   `.invites` alone, so a stranger costs no blob read; before that, when the group's directory changed, any change
   on disk the chain record lacks (one a crash left between storing it and recording it) is taken in, reading only
@@ -826,7 +833,10 @@ token and a SigV4 vector, made independently of the Go code.
   which credentials checked out (`device <id8>`, `recovery`, `invite`, `setup`). Never a body, a header or a key.
 - **Listening:** loopback by default; off loopback only on one IP with `--allow-host` for each name (any other `Host` is
   421) and TLS: `--tls-cert`/`--tls-key` (TLS 1.2 at least), or `--plain-http` behind a TLS proxy or on an encrypted
-  network. Timeouts: headers 10 s, a request a minute; headers at most 16 KiB. `--dir` must not nest with the data dir.
+  network. Timeouts: headers 10 s (TLS handshakes included), a request a minute; headers at most 16 KiB. The listener
+  closes a connection past 256 open, or 32 from one address, before any TLS or HTTP is read from it. The HTTP
+  server's own error lines (failed handshakes, broken requests) are replaced by one fixed line a second, since
+  they can carry what a client sent. `--dir` must not nest with the data dir.
 - **Clients** (`mailbox serve` and buckets) send https through `HTTPS_PROXY`/`NO_PROXY` as provider calls do and plain
   http (loopback only, decided on the host the request really goes to) through no proxy; a proxy sees no more than
   the mailbox, and nothing inside TLS. They never follow a redirect, give the transport no body it could rewind (so
@@ -837,7 +847,9 @@ token and a SigV4 vector, made independently of the Go code.
   library only), listed with ListObjectsV2 (by name, so a bucket has no cursor and lists everything, like a folder;
   a truncated page without a continuation token is an error). A put first asks `HEAD` and, when the object is there,
   reads it back to check it; otherwise it writes with `If-None-Match: *` and a 412 is checked the same way, so a
-  versioned bucket never keeps a second copy. Every attempt asks `HEAD` again, and a store that refuses
+  versioned bucket never keeps a second copy. A 409 (a conditional write racing another) is asked
+  again and retried; a plain delete asks `HEAD` before every attempt, so a lost answer never leaves a second
+  delete marker; version-id markers are passed back as given. Every attempt asks `HEAD` again, and a store that refuses
   `If-None-Match` (Backblaze B2: 400 or 501) is written with the HEAD check alone. Listings ask for
   `encoding-type=url` and decode the keys. Deleting a group (an abandoned move) deletes every version and delete
   marker by version id; a bucket that will not list versions keeps old ones, and the command says so. The query is parsed strictly (one value per known key; anything
@@ -874,7 +886,11 @@ token and a SigV4 vector, made independently of the Go code.
   names) before sending it, so a retry after a lost answer resends the same bytes. A waiting join is always
   checked on the mailbox it was made on, so its invite token goes nowhere else; given another `--mailbox`, it is
   refused unless that check finds the join stale (the group moved), and then a new invite is asked for. A seed that
-  a takeover of the new group cut off is reported (`membership-moved`) and its plan cleared, never taken for done.
+  a takeover of the new group cut off is reported (`membership-moved`) and its plan cleared, never taken for done,
+  and the new group, which the old one already points to, is never deleted: deleting is only for a move positively
+  unpublished in the old group. `--resume`, `--abandon` and a waiting bucket join take a `--s3-credentials` file
+  given to them, which also replaces the sealed copy. A mailbox that never answered, or kept failing, is exit 5
+  (`mailbox-unreachable`, `mailbox-error`).
   Before switching groups a device keeps every removal of the old one with what its devices could read
   (`past_removals`), so `sync rotate` still lists it; a client item is judged on the fingerprints of the secrets
   it exposed, kept with the item, never on ops a move retires. A device that reads a move stops pushing to the old mailbox (its writes wait),

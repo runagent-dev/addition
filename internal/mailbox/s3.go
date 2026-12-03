@@ -267,6 +267,8 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 			return name, nil
 		case status == http.StatusPreconditionFailed:
 			return s.present(ctx, group, name)
+		case status == http.StatusConflict: // ConditionalRequestConflict: another write to the key raced this one
+			lastErr = s3Error(status)
 		case conditional != nil && (status == http.StatusNotImplemented || status == http.StatusBadRequest):
 			s.unconditional.Store(true) // the store does not do conditional writes: the HEAD guards alone
 			lastErr = s3Error(status)
@@ -450,12 +452,10 @@ func (s *S3) versions(ctx context.Context, group string) ([]s3Version, error) {
 			return nil, errors.New("mailbox: the bucket cut its version listing short without saying where it goes on")
 		}
 		// With encoding-type=url the markers come encoded too: decoded once here, encoded once when sent.
-		if keyMarker, err = url.QueryUnescape(page.NextKeyMarker); err != nil {
+		if keyMarker, err = url.QueryUnescape(page.NextKeyMarker); err != nil { // keys come encoded, version ids never
 			return nil, errors.New("mailbox: a malformed version listing")
 		}
-		if versionMarker, err = url.QueryUnescape(page.NextVersionIDMarker); err != nil {
-			return nil, errors.New("mailbox: a malformed version listing")
-		}
+		versionMarker = page.NextVersionIDMarker
 	}
 	return nil, errors.New("mailbox: the version listing did not end")
 }
@@ -466,15 +466,53 @@ func (s *S3) deleteCurrent(ctx context.Context, group string) error {
 		return err
 	}
 	for _, n := range names {
-		status, _, err := s.do(ctx, http.MethodDelete, s.target(s.key(group, n), ""), nil, 4<<10, nil)
-		if err != nil {
+		if err := s.deleteObject(ctx, s.target(s.key(group, n), "")); err != nil {
 			return err
-		}
-		if status != http.StatusNoContent && status != http.StatusOK && status != http.StatusNotFound {
-			return s3Error(status)
 		}
 	}
 	return nil
+}
+
+// deleteObject deletes an object, asking before every attempt whether it is still there: on a versioned
+// bucket each delete adds a marker, so a retry after a lost answer must not delete again.
+func (s *S3) deleteObject(ctx context.Context, target *url.URL) error {
+	var lastErr error
+	for attempt := range remoteAttempts {
+		if attempt > 0 {
+			if err := pause(ctx, time.Duration(100<<attempt)*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		status, _, err := s.once(ctx, http.MethodHead, target, nil, 0, nil)
+		switch {
+		case err != nil:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+			continue
+		case status == http.StatusNotFound:
+			return nil
+		case status != http.StatusOK:
+			lastErr = s3Error(status)
+			continue
+		}
+		status, _, err = s.once(ctx, http.MethodDelete, target, nil, 4<<10, nil)
+		switch {
+		case err != nil:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+		case status == http.StatusNoContent || status == http.StatusOK || status == http.StatusNotFound:
+			return nil
+		case retryable(status):
+			lastErr = s3Error(status)
+		default:
+			return s3Error(status)
+		}
+	}
+	return lastErr
 }
 
 // s3Error never repeats the response: an S3 error body can echo the access key and what was signed.
@@ -488,6 +526,9 @@ func s3Error(status int) error {
 		return ErrTooLarge
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		return ErrBusy
+	}
+	if status >= 500 {
+		return fmt.Errorf("%w: the bucket answered HTTP %d", ErrUpstream, status)
 	}
 	return fmt.Errorf("mailbox: the bucket answered HTTP %d", status)
 }

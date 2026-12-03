@@ -117,6 +117,17 @@ type Joining struct {
 	Accepted    string    `json:"accepted,omitempty"`
 	// Token is the invite's access token, which a network mailbox asks for until the device is enrolled.
 	Token []byte `json:"token,omitempty"`
+	// InviteExpires is when the invite stops working, as its code says.
+	InviteExpires time.Time `json:"invite_expires,omitzero"`
+}
+
+// expires is when the join's invite stops working: as its code said, or, for a code that did not say, the
+// longest an invite lives from the request.
+func (j Joining) expires() time.Time {
+	if !j.InviteExpires.IsZero() {
+		return j.InviteExpires
+	}
+	return j.RequestedAt.Add(InviteLifetime)
 }
 
 const (

@@ -429,14 +429,14 @@ func TestInviteTokensAllowOneJoinAndOneAcceptAndExpire(t *testing.T) {
 	if _, err := j.Put(ctx, c.group(), c.op(c.primary, 2)); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("an invite wrote an op: %v", err)
 	}
-	join := c.join(joiner, "invite-one")
+	join := c.join(joiner, inviteOne)
 	if _, err := j.Put(ctx, c.group(), join); err != nil {
 		t.Fatalf("the join request = %v", err)
 	}
 	if _, err := j.Put(ctx, c.group(), join); err != nil {
 		t.Fatalf("the same join request again (a lost acknowledgement) = %v", err)
 	}
-	if _, err := j.Put(ctx, c.group(), c.join(newDevice(t), "invite-one")); !errors.Is(err, mailbox.ErrDenied) {
+	if _, err := j.Put(ctx, c.group(), c.join(newDevice(t), inviteOne)); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("a second join request on one invite = %v", err)
 	}
 	h.publish(p, c.group(), changeBlob(c.enroll(joiner)))
@@ -754,3 +754,6 @@ func (h *harness) blob(group, name string) []byte {
 	}
 	return data
 }
+
+// inviteOne is an invite id as a join request carries it.
+var inviteOne = strings.Repeat("ab", 16)

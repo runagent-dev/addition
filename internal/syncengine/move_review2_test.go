@@ -277,14 +277,18 @@ func TestASeedATakeoverCutOffIsReportedNotTakenForDone(t *testing.T) {
 	if err == nil {
 		t.Fatal("the seed upload that failed succeeded")
 	}
+	newGroup := newGroupDir(t, dst)
 	r := dst.node("r")
-	r.must(r.eng.Recover(ctx, rk, newGroupDir(t, dst), dst.location()))
+	r.must(r.eng.Recover(ctx, rk, newGroup, dst.location()))
 	_ = moved
 	box.onPut = nil
-	if _, err := a.eng.ResumeMove(ctx, box); !errors.Is(err, ErrMoveSuperseded) {
+	if _, err := a.eng.ResumeMove(ctx, box); !errors.Is(err, ErrMoveTakenOver) {
 		t.Fatalf("resuming a seed a takeover cut off = %v", err)
 	}
 	if st := a.status(); st.MovePending != "" {
 		t.Fatalf("the plan stayed: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dst.folder, newGroup)); err != nil {
+		t.Fatalf("the group the old one points to, live under its new primary, was deleted: %v", err)
 	}
 }

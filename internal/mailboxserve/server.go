@@ -55,6 +55,9 @@ type Limits struct {
 	Invites int
 	// ReaderBlobs caps what one read-only signer (a removed or pending device, an invite) may store in a group.
 	ReaderBlobs int
+	// ChangeBytes caps a group's membership changes apart from GroupBytes, so ops filling a group never block a
+	// removal, a takeover or a move.
+	ChangeBytes int64
 	// PerIPConcurrent caps one client address's requests in flight; InFlightBytes the bodies all of them hold.
 	PerIPConcurrent int
 	InFlightBytes   int64
@@ -75,6 +78,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.Invites == 0 {
 		l.Invites = 32
+	}
+	if l.ChangeBytes == 0 {
+		l.ChangeBytes = 16 << 20
 	}
 	if l.ReaderBlobs == 0 {
 		l.ReaderBlobs = 16
@@ -825,7 +831,11 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 	if signer != "-" && g.bySigner[signer] >= s.limits.ReaderBlobs {
 		return 0, nil, errFull
 	}
-	if g.bytes+int64(len(c.body)) > s.limits.GroupBytes {
+	if blobKind(c.body) == kindChange {
+		if g.changeBytes+int64(len(c.body)) > s.limits.ChangeBytes {
+			return 0, nil, errFull
+		}
+	} else if g.bytes-g.changeBytes+int64(len(c.body)) > s.limits.GroupBytes {
 		return 0, nil, errFull
 	}
 	info, err := inspect(g.id, &res, c.body)

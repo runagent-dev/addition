@@ -269,6 +269,9 @@ func statusError(status int) error {
 	case http.StatusInsufficientStorage:
 		return ErrFull
 	}
+	if status >= 500 {
+		return fmt.Errorf("%w: the server answered HTTP %d", ErrUpstream, status)
+	}
 	return fmt.Errorf("mailbox: the server answered HTTP %d", status)
 }
 
@@ -366,8 +369,13 @@ func nonReplayable(req *http.Request, body []byte) {
 }
 
 var (
-	errTimedOut       = errors.New("mailbox: the mailbox did not answer in time")
-	errConnectionLost = errors.New("mailbox: the connection to the mailbox failed")
+	// ErrUnreachable is a mailbox that did not answer, after every attempt.
+	ErrUnreachable = errors.New("mailbox: the mailbox could not be reached")
+	// ErrUpstream is a mailbox that answered with a server error, after every attempt.
+	ErrUpstream = errors.New("mailbox: the mailbox failed")
+
+	errTimedOut       = fmt.Errorf("%w: it did not answer in time", ErrUnreachable)
+	errConnectionLost = fmt.Errorf("%w: the connection failed", ErrUnreachable)
 )
 
 // transportError says what went wrong without a word the server sent: a malformed answer or redirect can

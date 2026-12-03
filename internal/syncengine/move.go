@@ -25,6 +25,9 @@ var (
 	// ErrMoveSuperseded is a move whose moved change the old group's line no longer holds (a takeover won).
 	ErrMoveSuperseded = errors.New("the old group changed under the move (a takeover?); undo it with `addition sync move --abandon`")
 	ErrMoved          = errors.New("this group moved to another mailbox; rejoin it: `addition sync invite` and `addition sync approve` on the primary, `addition sync join` here")
+	// ErrMoveTakenOver is a move whose new group a takeover went on with before the seed was in: the old group
+	// points there and the new one is live under another primary, so the plan is cleared and nothing deleted.
+	ErrMoveTakenOver = errors.New("the new group was taken over before this device finished seeding it; it is live under its new primary: ask it for an invite and run `addition sync join`")
 	// ErrMoveBusy is a second `sync move` on this device while one runs.
 	ErrMoveBusy = errors.New("another `addition sync move` is running on this device; wait for it, then run this again")
 )
@@ -393,11 +396,11 @@ func (e *Engine) finishMove(ctx context.Context, to mailbox.Mailbox, plan movePl
 		if err != nil {
 			return Moved{}, err
 		}
-		if st.Role == RoleRemoved { // a takeover of the new group went ahead of its seed: the move is over
+		if st.Role == RoleRemoved { // a takeover of the new group went ahead of its seed: it is live under its new primary
 			if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
 				return Moved{}, err
 			}
-			return Moved{}, ErrMoveSuperseded
+			return Moved{}, ErrMoveTakenOver
 		}
 		return Moved{}, fmt.Errorf("%w: %d of the seed's changes are not in the new mailbox yet", ErrIncomplete, left)
 	}

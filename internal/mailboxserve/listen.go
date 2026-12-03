@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +27,9 @@ type ListenOptions struct {
 	TLSCert    string
 	TLSKey     string
 	PlainHTTP  bool
+	// MaxConns and MaxConnsPerIP cap open connections, in all and from one address; zero takes the default.
+	MaxConns      int
+	MaxConnsPerIP int
 }
 
 var hostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -108,8 +115,10 @@ func Serve(ctx context.Context, srv *Server, o ListenOptions, ready func(Listeni
 	if o.TLSCert != "" {
 		scheme = "https"
 	}
+	ln = newLimitListener(ln, o.MaxConns, o.MaxConnsPerIP)
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: time.Minute,
-		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10, TLSConfig: tlsConfig}
+		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10, TLSConfig: tlsConfig,
+		ErrorLog: log.New(&connectionErrors{w: srv.cfg.Log, now: srv.cfg.Now}, "", 0)}
 	done := make(chan error, 1)
 	go func() {
 		if scheme == "https" {
@@ -130,4 +139,94 @@ func Serve(ctx context.Context, srv *Server, o ListenOptions, ready func(Listeni
 		_ = hs.Shutdown(shutdown)
 		return nil
 	}
+}
+
+// Connection caps that apply when ListenOptions leaves them zero.
+const (
+	defaultMaxConns      = 256
+	defaultMaxConnsPerIP = 32
+)
+
+// limitListener closes a connection past the caps at once, before any TLS or HTTP is read from it.
+type limitListener struct {
+	net.Listener
+	max, perIP int
+	mu         sync.Mutex
+	open       int
+	byIP       map[string]int
+}
+
+func newLimitListener(ln net.Listener, max, perIP int) *limitListener {
+	if max <= 0 {
+		max = defaultMaxConns
+	}
+	if perIP <= 0 {
+		perIP = defaultMaxConnsPerIP
+	}
+	return &limitListener{Listener: ln, max: max, perIP: perIP, byIP: map[string]int{}}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		l.mu.Lock()
+		if l.open >= l.max || l.byIP[ip] >= l.perIP {
+			l.mu.Unlock()
+			_ = conn.Close()
+			continue
+		}
+		l.open++
+		l.byIP[ip]++
+		l.mu.Unlock()
+		return &limitedConn{Conn: conn, release: func() { l.release(ip) }}, nil
+	}
+}
+
+func (l *limitListener) release(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.open--
+	if l.byIP[ip]--; l.byIP[ip] <= 0 {
+		delete(l.byIP, ip)
+	}
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	c.once.Do(c.release)
+	return c.Conn.Close()
+}
+
+// connectionErrors takes the HTTP server's own error lines (failed handshakes, broken requests) and writes one
+// fixed line a second in their place: they can carry what a client sent (an ALPN name, a header), so none of
+// their text is kept.
+type connectionErrors struct {
+	w          io.Writer
+	now        func() time.Time
+	mu         sync.Mutex
+	last       time.Time
+	suppressed int
+}
+
+func (c *connectionErrors) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if !c.last.IsZero() && now.Sub(c.last) < time.Second {
+		c.suppressed++
+		return len(p), nil
+	}
+	c.last = now
+	_, _ = fmt.Fprintf(c.w, "%s - connection error (+%d not logged)\n", now.UTC().Format(time.RFC3339), c.suppressed)
+	c.suppressed = 0
+	return len(p), nil
 }

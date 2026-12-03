@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base32"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -21,7 +22,8 @@ import (
 // InviteLifetime is how long an invite code works.
 const InviteLifetime = 15 * time.Minute
 
-const inviteVersion = 1
+// inviteVersion is the invite code format written; version 1 had no expiry and is still read.
+const inviteVersion = 2
 
 // Invite is a one-time code the primary shows only on its terminal.
 type Invite struct {
@@ -39,7 +41,9 @@ type storedInvite struct {
 type inviteCode struct {
 	group, head string
 	secret      []byte
-	location    string
+	// expires is when the invite stops working; zero for a version 1 code, which does not say.
+	expires  time.Time
+	location string
 }
 
 var codeText = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -50,6 +54,7 @@ func (c inviteCode) text() string {
 	raw := append([]byte{inviteVersion}, group...)
 	raw = append(raw, head...)
 	raw = append(raw, c.secret...)
+	raw = binary.BigEndian.AppendUint64(raw, uint64(c.expires.Unix()))
 	raw = append(raw, c.location...)
 	encoded := codeText.EncodeToString(raw)
 	var b strings.Builder
@@ -65,10 +70,23 @@ func (c inviteCode) text() string {
 func parseInvite(typed string) (inviteCode, error) {
 	clean := strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\n", "", "\r", "", "\t", "").Replace(typed))
 	raw, err := codeText.DecodeString(clean)
-	if err != nil || len(raw) < 81 || raw[0] != inviteVersion {
+	if err != nil || len(raw) < 81 {
 		return inviteCode{}, ErrInvite
 	}
-	return inviteCode{group: hex.EncodeToString(raw[1:33]), head: hex.EncodeToString(raw[33:65]), secret: raw[65:81], location: string(raw[81:])}, nil
+	code := inviteCode{group: hex.EncodeToString(raw[1:33]), head: hex.EncodeToString(raw[33:65]), secret: raw[65:81]}
+	switch raw[0] {
+	case 1:
+		code.location = string(raw[81:])
+	case 2:
+		if len(raw) < 89 {
+			return inviteCode{}, ErrInvite
+		}
+		code.expires = time.Unix(int64(binary.BigEndian.Uint64(raw[81:89])), 0).UTC()
+		code.location = string(raw[89:])
+	default:
+		return inviteCode{}, ErrInvite
+	}
+	return code, nil
 }
 
 func inviteID(secret []byte) string {
@@ -152,7 +170,7 @@ func (e *Engine) Invite(ctx context.Context) (Invite, error) {
 			return Invite{}, err
 		}
 	}
-	code := inviteCode{group: cfg.Group, head: res.Head().Head, secret: secret}
+	code := inviteCode{group: cfg.Group, head: res.Head().Head, secret: secret, expires: stored.Expires}
 	if label := res.Head().Mailbox; label != MailboxFolder {
 		code.location = label
 	}
@@ -273,7 +291,8 @@ func (e *Engine) sendJoin(ctx context.Context, invite inviteCode, location strin
 		e.beforeHeadStore()
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		joining := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC(), Token: e.inviteToken}}
+		joining := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC(),
+			InviteExpires: invite.expires, Token: e.inviteToken}}
 		if otherGroup {
 			if err := saveChain(ctx, tx, nil, ""); err != nil {
 				return err
@@ -591,7 +610,7 @@ func (e *Engine) StaleJoin(ctx context.Context) (bool, error) {
 	if err != nil || cfg.Joining == nil {
 		return false, err
 	}
-	expired := e.now().After(cfg.Joining.RequestedAt.Add(InviteLifetime))
+	expired := e.now().After(cfg.Joining.expires())
 	if moved, err := e.movedTo(ctx, cfg); err == nil && moved != nil {
 		return true, nil // the group moved: an invite of the new one is needed
 	}

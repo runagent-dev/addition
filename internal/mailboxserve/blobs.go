@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
 
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
@@ -74,6 +75,9 @@ type joinBlob struct {
 }
 
 var errShape = errors.New("not a blob of the sync protocol")
+
+// inviteIDPattern is an invite id: 16 bytes in hex.
+var inviteIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // sealedOverhead is the vault wire format's iv and tag around a body: base64(iv[12] || tag[16] || ciphertext).
 const sealedOverhead = 12 + 16
@@ -147,7 +151,9 @@ func inspect(group string, res *membership.Resolution, data []byte) (blobInfo, e
 			return blobInfo{}, errShape
 		}
 		r := b.Request
-		if r.Group != group || !membership.ValidDeviceID(r.Device) || len(r.Keys.Exchange) != 32 || len(r.Keys.Signing) != ed25519.PublicKeySize {
+		if r.Group != group || !membership.ValidDeviceID(r.Device) || len(r.Keys.Exchange) != 32 || len(r.Keys.Signing) != ed25519.PublicKeySize ||
+			!inviteIDPattern.MatchString(r.Invite) || len(b.MAC) != 32 || len(b.Sig) != ed25519.SignatureSize ||
+			(r.Replaces == "") != (len(b.FormerSig) == 0) || r.Replaces != "" && (!membership.ValidDeviceID(r.Replaces) || len(b.FormerSig) != ed25519.SignatureSize) {
 			return blobInfo{}, errShape
 		}
 		reqJSON, _ := json.Marshal(r)

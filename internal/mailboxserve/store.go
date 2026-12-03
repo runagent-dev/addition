@@ -73,7 +73,9 @@ type group struct {
 	// bySigner counts what each read-only signer stored, for its quota.
 	bySigner map[string]int
 	bytes    int64
-	modTime  time.Time
+	// changeBytes is the part of bytes that membership changes take, which has its own cap.
+	changeBytes int64
+	modTime     time.Time
 }
 
 func blobKind(data []byte) string {
@@ -183,6 +185,7 @@ func (g *group) add(name, kind, signer string, size int64, idKey string) {
 	g.bytes += size
 	if kind == kindChange {
 		g.changeNames = append(g.changeNames, name)
+		g.changeBytes += size
 	}
 	if idKey != "" && idKey != "-" {
 		if _, seen := g.identities[idKey]; !seen {
@@ -343,6 +346,9 @@ func (d *disk) loadData(ctx context.Context, g *group) error {
 		}
 		if len(fields) >= 5 && kind != kindChange {
 			size, err := strconv.ParseInt(fields[3], 10, 64)
+			if _, statErr := os.Stat(path.Join(d.dir, g.id, name)); errors.Is(statErr, fs.ErrNotExist) {
+				continue // indexed, then the blob never landed: nothing to count
+			}
 			if err == nil {
 				g.add(name, kind, signer, size, fields[4])
 				continue
@@ -445,36 +451,65 @@ func (d *disk) reconcile(ctx context.Context, g *group) error {
 	if err != nil {
 		return err
 	}
+	var signers map[string]string
 	for _, n := range names {
 		if g.has(n) {
 			continue
+		}
+		if signers == nil {
+			if signers, err = d.indexedSigners(g.id); err != nil {
+				return err
+			}
 		}
 		data, err := d.readBlob(ctx, g.id, n)
 		if err != nil || blobKind(data) == "" {
 			continue
 		}
-		if err := d.appendIndex(g.id, n, blobKind(data), "-", int64(len(data)), identityKey(identityOf(data))); err != nil {
-			return err
+		signer, indexed := signers[n]
+		if !indexed {
+			signer = "-"
+			if err := d.appendIndex(g.id, n, blobKind(data), signer, int64(len(data)), identityKey(identityOf(data))); err != nil {
+				return err
+			}
 		}
-		d.take(g, n, "-", data)
+		d.take(g, n, signer, data)
 	}
 	return nil
 }
 
+// indexedSigners is who the index says stored each blob.
+func (d *disk) indexedSigners(id string) (map[string]string, error) {
+	raw, err := os.ReadFile(path.Join(d.dir, id, indexFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	out := map[string]string{}
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		if fields := strings.Fields(sc.Text()); len(fields) >= 3 {
+			out[fields[0]] = fields[2]
+		}
+	}
+	return out, nil
+}
+
 // store writes a blob durably (the folder mailbox's rules), then records its place in the order, who stored
 // it ("-" for a member with full access), its size and identity; a change also updates the chain record.
+// The index line, with the signer, goes first: a blob never lands without it, however the request ends, so a
+// reader's quota is never bypassed; a line whose blob never landed is skipped when the index is read.
 func (d *disk) store(ctx context.Context, g *group, kind, signer, identity string, data []byte) (string, error) {
-	if err := d.failAt("blob"); err != nil {
-		return "", err
-	}
-	name, err := d.folder.Put(ctx, g.id, data)
-	if err != nil {
-		return "", err
-	}
+	ctx = context.WithoutCancel(ctx) // once started, the write finishes: a cancelled request leaves no half
+	name := mailbox.Name(data)
 	if err := d.failAt("index"); err != nil {
 		return "", err
 	}
 	if err := d.appendIndex(g.id, name, kind, signer, int64(len(data)), identityKey(identity)); err != nil {
+		return "", err
+	}
+	if err := d.failAt("blob"); err != nil {
+		return "", err
+	}
+	if _, err := d.folder.Put(ctx, g.id, data); err != nil {
 		return "", err
 	}
 	g.add(name, kind, signer, int64(len(data)), identityKey(identity))

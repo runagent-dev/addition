@@ -377,7 +377,7 @@ func TestAnInviteIsSpentBeforeItsSubmissionIsStored(t *testing.T) {
 	}
 	joiner := newDevice(t)
 	j := h.client(mailbox.Credentials{Device: joiner.id, DeviceKey: joiner.sign, Invite: token}, "")
-	join := c.join(joiner, "invite-one")
+	join := c.join(joiner, inviteOne)
 	mailboxserve.SetFailpoint(h.srv, func(step string) error {
 		if step == "blob" {
 			return errors.New("disk full")
@@ -388,7 +388,7 @@ func TestAnInviteIsSpentBeforeItsSubmissionIsStored(t *testing.T) {
 		t.Fatal("a join whose blob failed to store succeeded")
 	}
 	mailboxserve.SetFailpoint(h.srv, nil)
-	if _, err := j.Put(ctx, c.group(), c.join(newDevice(t), "invite-one")); !errors.Is(err, mailbox.ErrDenied) {
+	if _, err := j.Put(ctx, c.group(), c.join(newDevice(t), inviteOne)); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("another join on the invite spent by the failed one = %v", err)
 	}
 	if _, err := j.Put(ctx, c.group(), join); err != nil {

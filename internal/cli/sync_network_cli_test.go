@@ -392,3 +392,96 @@ func TestAJoinPendingWhenTheGroupMovedIsCheckedWhereItWasMade(t *testing.T) {
 		t.Fatal("the new group got no join request")
 	}
 }
+
+func credentialsFile(t *testing.T, token string) string {
+	t.Helper()
+	file := filepath.Join(privateTempDir(t), "credentials")
+	body := "[default]\naws_access_key_id = " + s3TestKeyID + "\naws_secret_access_key = " + s3TestSecret + "\n"
+	if token != "" {
+		body += "aws_session_token = " + token + "\n"
+	}
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func TestAbandoningABucketMoveTakesTheCredentialsGivenNow(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	bucket := &fakeBucket{objects: map[string][]byte{}}
+	ts := httptest.NewServer(bucket)
+	t.Cleanup(ts.Close)
+	s.secrets = append(s.secrets, s3TestSecret, "env-secret-WRONG-0004")
+	lookup := s.deps.env.LookupEnv
+	s.deps.env.LookupEnv = func(key string) (string, bool) {
+		switch key {
+		case "AWS_ACCESS_KEY_ID":
+			return "AKIDWRONGENV0004", true
+		case "AWS_SECRET_ACCESS_KEY":
+			return "env-secret-WRONG-0004", true
+		}
+		return lookup(key)
+	}
+	location := "s3://bucket/moved?endpoint=" + url.QueryEscape(ts.URL) + "&region=us-east-1"
+	s.tty.Reset()
+	s.atTerminal()
+	if r := s.run("sync", "move", location); r.code == ExitOK {
+		t.Fatal("a move with refused bucket credentials succeeded")
+	}
+	s.secrets = append(s.secrets, recoveryKeyText.FindString(s.tty.String()))
+	s.deps.env.LookupEnv = lookup
+	s.atTerminal()
+	r := s.run("sync", "move", "--abandon", "--s3-credentials", credentialsFile(t, ""))
+	if r.code != ExitOK || state(t, r) != "abandoned" {
+		t.Fatalf("abandon with the credentials given now: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestContinuingABucketJoinTakesTheCredentialsGivenNow(t *testing.T) {
+	s := newSyncHarness(t)
+	bucket := &fakeBucket{objects: map[string][]byte{}, expired: map[string]bool{}}
+	ts := httptest.NewServer(bucket)
+	t.Cleanup(ts.Close)
+	s.secrets = append(s.secrets, s3TestSecret, "token-old-0005", "token-new-0005")
+	lookup := s.deps.env.LookupEnv
+	withEnv := true
+	s.deps.env.LookupEnv = func(key string) (string, bool) {
+		if withEnv {
+			switch key {
+			case "AWS_ACCESS_KEY_ID":
+				return s3TestKeyID, true
+			case "AWS_SECRET_ACCESS_KEY":
+				return s3TestSecret, true
+			case "AWS_SESSION_TOKEN":
+				return "token-old-0005", true
+			}
+		}
+		return lookup(key)
+	}
+	s.initSyncAt("s3://bucket/sync?endpoint=" + url.QueryEscape(ts.URL) + "&region=us-east-1")
+	s.tty.Reset()
+	s.atTerminal()
+	s.mustRun("sync", "invite")
+	code := inviteCodeText.FindString(s.tty.String())
+	s.secrets = append(s.secrets, code)
+	s.atTerminal(code)
+	if r := s.runAt(s.other, "sync", "join", "--key-file"); r.code != ExitOK || state(t, r) != "waiting-for-approval" {
+		t.Fatalf("join: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	bucket.mu.Lock()
+	bucket.expired["token-old-0005"] = true
+	bucket.mu.Unlock()
+	withEnv = false
+	s.atTerminal()
+	r := s.runAt(s.other, "sync", "join", "--s3-credentials", credentialsFile(t, "token-new-0005"))
+	if r.code != ExitOK || state(t, r) != "waiting-for-approval" {
+		t.Fatalf("continuing the join with renewed credentials: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestAMailboxNobodyAnswersIsExitFive(t *testing.T) {
+	s := newSyncHarness(t)
+	s.atTerminal("SOME-SETUP-CODE")
+	s.wantError(s.run("sync", "init", "--mailbox", "http://127.0.0.1:1"), ExitUpstreamServer, "mailbox-unreachable")
+}

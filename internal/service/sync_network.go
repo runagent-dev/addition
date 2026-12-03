@@ -287,6 +287,11 @@ func (s *Service) finishMove(ctx context.Context, tty io.Writer, ss *syncSession
 	if !found {
 		return nil, syncError(syncengine.ErrNoMove)
 	}
+	if mailbox.KindOf(location) == mailbox.KindS3 && o.S3Credentials != "" { // a file given now wins, and is kept
+		if _, err := s.prepareMailbox(ctx, tty, ss.store, o.MailboxOptions, location, false); err != nil {
+			return nil, err
+		}
+	}
 	to, err := s.openMailbox(ctx, ss.store, location, "")
 	if err != nil {
 		return nil, syncError(err)
