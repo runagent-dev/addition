@@ -62,6 +62,9 @@ type adversary struct {
 	failGets bool
 	// onPut runs before each Put; an error fails it.
 	onPut func(blob []byte) error
+	// failGet fails the Get of these names; gets counts every Get.
+	failGet map[string]bool
+	gets    int
 }
 
 func (a *adversary) List(ctx context.Context, group, cursor string) ([]string, string, error) {
@@ -81,7 +84,8 @@ func (a *adversary) List(ctx context.Context, group, cursor string) ([]string, s
 func (a *adversary) Get(ctx context.Context, group, name string) ([]byte, error) {
 	a.mu.Lock()
 	hidden := a.hidden[name] || a.hideAll
-	failing := a.failGets
+	failing := a.failGets || a.failGet[name]
+	a.gets++
 	a.mu.Unlock()
 	if failing {
 		return nil, errors.New("the mailbox stopped answering")

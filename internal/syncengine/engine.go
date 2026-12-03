@@ -120,20 +120,21 @@ type Joining struct {
 }
 
 const (
-	keyConfig     = "config"
-	keyChanges    = "changes"
-	keyHead       = "head"
-	keyInvites    = "invites"
-	keyProofs     = "proofs"
-	keyExposed    = "exposed"
-	keyHeard      = "heard"
-	keyObserved   = "observed"
-	keyRepublish  = "republished"
-	keyRefused    = "refused"
-	keyClaim      = "claim"
-	keyMove       = "move"
-	keyMoveLock   = "move-lock"
-	keyLeftBehind = "left-behind"
+	keyConfig      = "config"
+	keyChanges     = "changes"
+	keyHead        = "head"
+	keyInvites     = "invites"
+	keyProofs      = "proofs"
+	keyExposed     = "exposed"
+	keyHeard       = "heard"
+	keyObserved    = "observed"
+	keyRepublish   = "republished"
+	keyRefused     = "refused"
+	keyClaim       = "claim"
+	keyMove        = "move"
+	keyMoveLock    = "move-lock"
+	keyLeftBehind  = "left-behind"
+	keyJoinPending = "join-pending"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
@@ -259,6 +260,7 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 		return nil, nil, err
 	}
 	var out []membership.Change
+	incomplete := 0
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
@@ -266,11 +268,11 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 			}
 			continue
 		}
-		data, err := e.box.Get(ctx, group, name)
+		data, ok, err := e.fetch(ctx, group, name, &incomplete)
 		if err != nil {
-			continue
+			return nil, nil, err
 		}
-		if blobKind(data) != blobChange {
+		if !ok || blobKind(data) != blobChange {
 			continue
 		}
 		var b changeBlob
@@ -281,7 +283,29 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 			out = append(out, c)
 		}
 	}
+	if incomplete > 0 {
+		return nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
+	}
 	return out, names, nil
+}
+
+// ErrIncomplete is a read of the mailbox that left out blobs it listed: nothing is judged on a partial view.
+var ErrIncomplete = errors.New("the mailbox listed blobs it did not hand over; run `addition sync` again")
+
+// fetch gets a listed blob. One that fails to arrive counts in incomplete, never silently away; one whose
+// content does not match its name is bad in itself and skipped.
+func (e *Engine) fetch(ctx context.Context, group, name string, incomplete *int) ([]byte, bool, error) {
+	data, err := e.box.Get(ctx, group, name)
+	switch {
+	case err == nil:
+		return data, true, nil
+	case ctx.Err() != nil:
+		return nil, false, ctx.Err()
+	case errors.Is(err, mailbox.ErrCorrupt):
+		return nil, false, nil
+	}
+	*incomplete++
+	return nil, false, nil
 }
 
 // refreshChain merges the mailbox's changes into the stored chain, follows the resolved line and enforces

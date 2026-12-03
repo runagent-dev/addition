@@ -13,3 +13,13 @@ func InFlight(s *Server) int {
 	}
 	return n
 }
+
+// Reads is how many blobs the server read from disk.
+func Reads(s *Server) int64 { return s.disk.reads.Load() }
+
+// Listed is how many names list requests went through.
+func Listed(s *Server) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listed
+}

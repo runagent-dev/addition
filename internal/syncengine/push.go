@@ -3,7 +3,11 @@ package syncengine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/mailbox"
 
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -59,8 +63,8 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 			return err
 		}
 		head := res.Head()
-		if !head.Confirmed(me) {
-			return nil
+		if !head.Confirmed(me) || head.Moved != nil {
+			return nil // a group that moved takes no op sealed on its move: they wait for the rejoin
 		}
 		gk, ok := e.groupKeys(res, id)[head.Epoch]
 		if !ok {
@@ -156,15 +160,40 @@ func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error)
 	}
 	sent := 0
 	for _, entry := range pending {
-		if _, err := e.box.Put(ctx, cfg.Group, entry.Blob); err != nil {
+		if err := e.putPatiently(ctx, cfg.Group, entry.Blob); err != nil {
 			return sent, err
 		}
 		if err := e.store.MarkUploaded(ctx, cfg.Group, me, entry.Seq); err != nil {
 			return sent, err
 		}
+		if err := e.store.MarkBlobSeen(ctx, entry.Name); err != nil { // its own op: never fetched back
+			return sent, err
+		}
 		sent++
 	}
 	return sent, nil
+}
+
+// busyBackoff is the first wait after a mailbox says it is limiting this device; each next one doubles.
+var busyBackoff = 250 * time.Millisecond
+
+// putPatiently uploads a blob, waiting out a mailbox's rate limit a few times within ctx.
+func (e *Engine) putPatiently(ctx context.Context, group string, blob []byte) error {
+	wait := busyBackoff
+	for attempt := 0; ; attempt++ {
+		_, err := e.box.Put(ctx, group, blob)
+		if !errors.Is(err, mailbox.ErrBusy) || attempt == 3 {
+			return err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		wait *= 2
+	}
 }
 
 // Unpushed counts this device's ops not yet acknowledged by the mailbox.

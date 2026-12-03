@@ -97,6 +97,9 @@ type Config struct {
 	Limits Limits
 	// AllowHosts are the names, besides loopback and the listen address, clients may use to reach it.
 	AllowHosts []string
+	// ClientIPHeader names a header a reverse proxy in front sets to the client's address (its last value is
+	// taken); empty, the default, uses the connection's address and trusts no header.
+	ClientIPHeader string
 }
 
 type setupCode struct {
@@ -130,6 +133,8 @@ type Server struct {
 	flightMu sync.Mutex
 	inFlight int64
 	perIP    map[string]int
+	// listed counts the names list requests went through, for tests.
+	listed int
 }
 
 func New(cfg Config) (*Server, error) {
@@ -157,6 +162,13 @@ func New(cfg Config) (*Server, error) {
 		s.hosts[strings.ToLower(strings.TrimSuffix(h, "."))] = true
 	}
 	return s, nil
+}
+
+// Close releases the storage directory.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.disk.close()
 }
 
 func (s *Server) allowHost(h string) {
@@ -226,9 +238,11 @@ type call struct {
 	method, path, query string
 	group, name, route  string
 	body                []byte
-	date                int64
-	nonce               string
-	signer              string
+	// bodyHash is what the signatures cover: the declared hash until the body is read, then checked against it.
+	bodyHash string
+	date     int64
+	nonce    string
+	signer   string
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +264,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if c.body == nil && r.ContentLength != 0 {
+		w.Header().Set("Connection", "close") // refused before its body was read: never drain it
+	}
 	w.WriteHeader(status)
 	_, _ = w.Write(out)
 }
@@ -290,12 +307,22 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	default:
 		c.route = "list"
 	}
-	addr := clientAddr(r)
+	addr := s.clientAddr(r)
 	s.mu.Lock()
 	allowed := s.take(addr, 1)
+	var err error
+	if allowed {
+		err = s.preauth(r, c) // before any body is read or a place held for one
+		if errors.Is(err, errUnauthorized) {
+			s.take(addr, authFailureCost)
+		}
+	}
 	s.mu.Unlock()
 	if !allowed {
 		return 0, nil, errBusy
+	}
+	if err != nil {
+		return 0, nil, err
 	}
 	limit := int64(4 << 10)
 	if r.Method == http.MethodPut {
@@ -320,14 +347,56 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	if int64(len(body)) > limit {
 		return 0, nil, errTooLarge
 	}
-	c.body = body
+	if c.bodyHash != "" && mailbox.BodyHash(body) != c.bodyHash {
+		return 0, nil, errUnauthorized // not the body that was signed
+	}
+	c.body, c.bodyHash = body, mailbox.BodyHash(body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	status, out, err := s.serve(r, c)
 	if errors.Is(err, errUnauthorized) {
-		s.take(clientAddr(r), authFailureCost)
+		s.take(addr, authFailureCost)
 	}
 	return status, out, err
+}
+
+// preauth judges a request on its headers alone, with the declared body hash its signatures cover: the
+// group's membership is in memory or two small files away, so a stranger costs no blob read and no body.
+func (s *Server) preauth(r *http.Request, c *call) error {
+	device, recovery, inviteHex, setup := r.Header.Get(mailbox.HeaderDevice), r.Header.Get(mailbox.HeaderRecovery),
+		r.Header.Get(mailbox.HeaderInvite), r.Header.Get(mailbox.HeaderSetup)
+	if device == "" && recovery == "" && inviteHex == "" && setup == "" {
+		return errUnauthorized
+	}
+	c.bodyHash = r.Header.Get(mailbox.HeaderBodyHash)
+	if c.bodyHash != "" && !hashPattern.MatchString(c.bodyHash) {
+		return errUnauthorized
+	}
+	if err := s.freshness(r, c); err != nil {
+		return err
+	}
+	g, err := s.membershipOf(r.Context(), c.group)
+	if err != nil {
+		return err
+	}
+	if g == nil {
+		if c.route == "blob" && c.method == http.MethodPut {
+			if !s.setupMatches(setup) {
+				return errUnauthorized
+			}
+			return nil
+		}
+		return errNotFound
+	}
+	res, ok := g.resolution()
+	if !ok {
+		return errStorage
+	}
+	if a := s.authorize(g, res, c, device, recovery, inviteHex); !a.any() {
+		return errUnauthorized
+	}
+	c.signer = "-"
+	return nil
 }
 
 // admit holds a place for one request's body: one of its address's concurrent slots and reserve bytes of
@@ -360,7 +429,17 @@ func (s *Server) hostAllowed(host string) bool {
 	return s.hosts[host]
 }
 
-func clientAddr(r *http.Request) string {
+// clientAddr is who a request counts against: the connection's address, or, only when configured, the last
+// address the reverse proxy in front put in its header.
+func (s *Server) clientAddr(r *http.Request) string {
+	if s.cfg.ClientIPHeader != "" {
+		if values := r.Header.Values(s.cfg.ClientIPHeader); len(values) > 0 {
+			parts := strings.Split(values[len(values)-1], ",")
+			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+				return ip.String()
+			}
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -437,7 +516,7 @@ func (s *Server) remember(c *call) error {
 
 func (s *Server) signed(c *call, signer string) mailbox.Request {
 	return mailbox.Request{V: 1, Method: c.method, Path: c.path, Query: c.query, Date: c.date, Nonce: c.nonce,
-		Body: mailbox.BodyHash(c.body), Signer: signer}
+		Body: c.bodyHash, Signer: signer}
 }
 
 // access is what a request's credentials allow in one group.
@@ -454,17 +533,15 @@ type access struct {
 
 func (a access) any() bool { return a.full || a.reader }
 
-func (s *Server) group(ctx context.Context, id string) (*group, error) {
+// membershipOf is a group's membership, cached: nil for a group the server does not hold.
+func (s *Server) membershipOf(ctx context.Context, id string) (*group, error) {
 	if g, ok := s.groups[id]; ok {
-		if err := s.disk.reconcile(ctx, g); err != nil {
-			return nil, err
-		}
 		return g, nil
 	}
 	if !s.disk.exists(id) {
 		return nil, nil
 	}
-	g, err := s.disk.load(ctx, id)
+	g, err := s.disk.loadMembership(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +559,7 @@ func (s *Server) serve(r *http.Request, c *call) (int, []byte, error) {
 		return 0, nil, err
 	}
 	ctx := r.Context()
-	g, err := s.group(ctx, c.group)
+	g, err := s.membershipOf(ctx, c.group)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -502,6 +579,11 @@ func (s *Server) serve(r *http.Request, c *call) (int, []byte, error) {
 	}
 	if err := s.remember(c); err != nil {
 		return 0, nil, err
+	}
+	if c.route != "invites" {
+		if err := s.disk.loadData(ctx, g); err != nil {
+			return 0, nil, err
+		}
 	}
 	switch c.route {
 	case "list":
@@ -625,12 +707,14 @@ func (s *Server) create(ctx context.Context, c *call, setup string) (int, []byte
 	if len(ids) >= s.limits.Groups {
 		return 0, nil, errFull
 	}
-	g, err := s.disk.create(c.group, c.body)
+	g, committed, err := s.disk.create(c.group, info.change, c.body)
+	if committed { // renamed into place, the group exists whatever failed after: the code is spent with it
+		s.setup.used = true
+		s.groups[g.id] = g
+	}
 	if err != nil {
 		return 0, nil, err
 	}
-	s.setup.used = true // in the same step as the group: a crash before it forgets the code with the process
-	s.groups[g.id] = g
 	return http.StatusCreated, nil, nil
 }
 
@@ -639,12 +723,7 @@ func (s *Server) create(ctx context.Context, c *call, setup string) (int, []byte
 func (s *Server) list(g *group, a access, c *call) (int, []byte, error) {
 	view := g.names
 	if !a.full {
-		view = nil
-		for _, n := range g.names {
-			if g.kinds[n] == kindChange {
-				view = append(view, n)
-			}
-		}
+		view = g.changeNames
 	}
 	after := 0
 	if c.query != "" {
@@ -657,6 +736,7 @@ func (s *Server) list(g *group, a access, c *call) (int, []byte, error) {
 		}
 	}
 	end := min(len(view), after+listPage)
+	s.listed += end - after
 	names := append([]string{}, view[after:end]...)
 	out, _ := json.Marshal(map[string]any{"names": names, "next": strconv.Itoa(end), "more": end < len(view)})
 	return http.StatusOK, out, nil
@@ -696,7 +776,7 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 	if err != nil {
 		return 0, nil, errBadRequest
 	}
-	if _, stored := g.identities[info.identity]; stored {
+	if _, stored := g.identities[identityKey(info.identity)]; stored {
 		return http.StatusOK, nil, nil // the same change or op in other wrapping: one copy is kept
 	}
 	spendsInvite := false
@@ -740,16 +820,19 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 		return 0, nil, errFull
 	}
 	if spendsInvite { // spent durably first: a crash after it leaves a retry of these same bytes possible, nothing else
+		spent := slices.Clone(g.invites)
+		i := slices.IndexFunc(spent, func(inv invite) bool { return inv.Hash == a.invite.Hash })
 		if info.kind == kindJoin {
-			a.invite.Join = c.name
+			spent[i].Join = c.name
 		} else {
-			a.invite.Accept = c.name
+			spent[i].Accept = c.name
 		}
-		if err := s.disk.saveInvites(g); err != nil {
+		if err := s.disk.saveInvites(g.id, spent); err != nil {
 			return 0, nil, err
 		}
+		g.invites = spent
 	}
-	if _, err := s.disk.store(ctx, g, info.kind, signer, c.body); err != nil {
+	if _, err := s.disk.store(ctx, g, info.kind, signer, info.identity, c.body); err != nil {
 		return 0, nil, err
 	}
 	return http.StatusCreated, nil, nil
@@ -774,16 +857,17 @@ func (s *Server) registerInvite(g *group, a access, c *call) (int, []byte, error
 	if !req.ExpiresAt.After(now) || req.ExpiresAt.After(now.Add(MaxInviteLifetime)) {
 		return 0, nil, errBadRequest
 	}
-	g.liveInvites(now)
-	if slices.ContainsFunc(g.invites, func(i invite) bool { return i.Hash == req.TokenHash }) {
+	live := g.liveInvites(now)
+	if slices.ContainsFunc(live, func(i invite) bool { return i.Hash == req.TokenHash }) {
 		return http.StatusOK, nil, nil
 	}
-	if len(g.invites) >= s.limits.Invites {
+	if len(live) >= s.limits.Invites {
 		return 0, nil, errFull
 	}
-	g.invites = append(g.invites, invite{Hash: req.TokenHash, Expires: req.ExpiresAt.UTC()})
-	if err := s.disk.saveInvites(g); err != nil {
+	live = append(live, invite{Hash: req.TokenHash, Expires: req.ExpiresAt.UTC()})
+	if err := s.disk.saveInvites(g.id, live); err != nil { // live only once it is on disk
 		return 0, nil, err
 	}
+	g.invites = live
 	return http.StatusCreated, nil, nil
 }

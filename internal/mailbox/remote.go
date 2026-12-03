@@ -336,6 +336,7 @@ func (r *Remote) request(ctx context.Context, method, path, query string, body [
 	signed := Request{V: 1, Method: method, Path: path, Query: query, Date: r.now().UnixMilli(), Nonce: hex.EncodeToString(nonce), Body: BodyHash(body)}
 	req.Header.Set(HeaderDate, strconv.FormatInt(signed.Date, 10))
 	req.Header.Set(HeaderNonce, signed.Nonce)
+	req.Header.Set(HeaderBodyHash, signed.Body)
 	if creds.Device != "" && creds.DeviceKey != nil {
 		signed.Signer = creds.Device
 		req.Header.Set(HeaderDevice, creds.Device+" "+base64.StdEncoding.EncodeToString(SignRequest(creds.DeviceKey, signed)))

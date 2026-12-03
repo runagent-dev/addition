@@ -763,7 +763,8 @@ token and a SigV4 vector, made independently of the Go code.
   mailbox or a bucket, so `sync join` needs no `--mailbox` there.
 - **Requests:** every request carries `Addition-Date` (unix ms) and `Addition-Nonce` (16 random bytes, hex), and any
   of: `Addition-Device: <id> <base64 sig>`, `Addition-Recovery: <base64 sig>`, `Addition-Invite: <hex token>`,
-  `Addition-Setup: <code>`. A signature is Ed25519 over `"addition-mailbox-request/v1"` NUL the compact JSON of
+  `Addition-Setup: <code>`, and `Addition-Body-Hash` (the body's hex SHA-256, which the signatures cover, so a request
+  is judged on its headers before its body is read or a place held for it; the body must then match). A signature is Ed25519 over `"addition-mailbox-request/v1"` NUL the compact JSON of
   `{v, method, path, query, date, nonce, body, signer}`: the API path from `/v1` on (a proxy's prefix is not part of
   it), the raw query, the hex SHA-256 of the body, and the device id or `recovery`. The server takes a request
   only within 5 minutes of its clock and with a nonce it has not seen; the nonce is kept only once a credential
@@ -776,8 +777,9 @@ token and a SigV4 vector, made independently of the Go code.
   requests of its rate), 403 a credential that may not do this, 404 an unknown group or blob, 413 a blob over 1 MiB,
   429 the rate limit, 507 a full group or server. The client maps 401 and 403 to `mailbox-denied`.
 - **Who may do what**, decided per request from the group's own chain (resolved by the server, never trusted from a
-  client; a device's signature is checked only with the key the winning line lists for it, never one a losing branch
-  gave it): a confirmed member on the head, or the recovery key, reads and writes everything; a device any valid change
+  client, from the head it accepted and persisted in `<group>/.chain` with the rules devices use: it never moves
+  back, and past a fork it takes nothing more, so a removed former primary cannot fork its way back in; a device's
+  signature is checked only with the key the winning line lists for it, never one a losing branch gave it): a confirmed member on the head, or the recovery key, reads and writes everything; a device any valid change
   ever listed (pending, removed) lists and reads the membership changes only, and a pending one may post its own signed
   acceptance; a live invite token lists and reads the changes and posts one join request and one acceptance; only the
   head's primary registers an invite (expiry at most an hour ahead, 32 live per group) or deletes the group (the
@@ -786,7 +788,8 @@ token and a SigV4 vector, made independently of the Go code.
   valid is refused, and the same bytes again are always a 200, so a retry after a lost answer never fails or
   duplicates. Each blob is checked as far as a server without the group key can: an op's header is well formed, of
   this group, its body hash matches, and both its signatures verify with the key the winning line lists for its
-  device; an op sealed on a *move* change is refused; an acceptance and a join request carry valid signatures.
+  device; its body is in the sealed wire format (base64 of at least the 28-byte iv and tag), never plaintext; an op
+  sealed on a *move* change is refused; an acceptance and a join request carry valid signatures.
   One copy is kept per change (its hash), op (its header hash), join (device and invite) or acceptance, however
   it is wrapped: another wrapping is a 200 that stores nothing. A read-only signer (a removed or pending device,
   an invite) stores at most 16 blobs in a group. A restricted listing counts, and pages over, only the changes it
@@ -801,11 +804,16 @@ token and a SigV4 vector, made independently of the Go code.
   sealed with its join request (sync state) until it is enrolled, after which its own key reads the chain. The
   server spends an invite durably before it stores the join or acceptance, so a crash between leaves only a retry of
   those same bytes possible. A join whose invite expired is stale on the joining device without asking the mailbox.
-- **Storage:** the folder layout under `--dir` (`<group>/<blob>`, written with the folder mailbox's durability rules),
-  plus `<group>/.index` (each blob's name and kind in arrival order, appended and synced after the blob) and
-  `<group>/.invites` (replaced by a synced rename). A blob on disk the index lacks (a crash between the two, a blob
+- **Storage:** one server per `--dir` (an exclusive OS lock on `<dir>/.lock`; a second one refuses to start); the folder layout under `--dir` (`<group>/<blob>`, written with the folder mailbox's durability rules),
+  plus `<group>/.index` (each blob's name, kind, signer, size and identity hash in arrival order, appended and
+  synced after the blob), `<group>/.chain` (the valid changes and the accepted head) and `<group>/.invites` (both
+  replaced by a synced rename; an invite is live only once its file is). A request is judged from `.chain` and
+  `.invites` alone, so a stranger costs no blob read; the index is read once a request is let in, and a restricted
+  listing pages over the index's membership changes alone. A group renamed into place is committed: a failure
+  after the rename still spends the setup code. A blob on disk the index lacks (a crash between the two, a blob
   restored by hand) is checked against its name and indexed on the next access. Limits: 1 MiB a blob, 256 MiB a
-  group, a token bucket of 20 requests a second with a burst of 600 per client address, 8 requests in flight per
+  group, a token bucket of 20 requests a second with a burst of 600 per client address (the connection's, or the
+  last address in a header a reverse proxy sets, named with `--client-ip-header` and trusted only then), 8 requests in flight per
   address and 32 MiB of bodies in flight in all (a body's declared length, or the most its route takes, is
   reserved before it is read), so memory stays bounded without spooling bodies to disk.
 - **Log:** one line per request: time, method, the route with group and blob ids cut to 8 characters, status, and
@@ -823,11 +831,15 @@ token and a SigV4 vector, made independently of the Go code.
   library only), listed with ListObjectsV2 (by name, so a bucket has no cursor and lists everything, like a folder;
   a truncated page without a continuation token is an error). A put first asks `HEAD` and, when the object is there,
   reads it back to check it; otherwise it writes with `If-None-Match: *` and a 412 is checked the same way, so a
-  versioned bucket never keeps a second copy. The query is parsed strictly (one value per known key; anything
+  versioned bucket never keeps a second copy. Every attempt asks `HEAD` again, and a store that refuses
+  `If-None-Match` (Backblaze B2: 400 or 501) is written with the HEAD check alone. Listings ask for
+  `encoding-type=url` and decode the keys. Deleting a group (an abandoned move) deletes every version and delete
+  marker by version id; a bucket that will not list versions keeps old ones, and the command says so. The query is parsed strictly (one value per known key; anything
   malformed is `invalid-mailbox`); a dotted bucket on AWS's endpoint is addressed path-style.
   Each device's credentials come from `--s3-credentials <file>` (an AWS shared-credentials file, `--s3-profile`),
   `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`), or the terminal, and are kept sealed in its
-  vault's sync state by location: device-local, never in an op, never printed. An error never repeats the bucket's
+  vault's sync state by location: device-local, never in an op, never printed. On every later command the
+  environment, when it sets them, wins over the sealed copy and replaces it, so a renewed session token takes over. An error never repeats the bucket's
   answer, which can echo the access key.
 - **Recovery** with a network mailbox signs with the recovery key; a mailbox that refuses it is `wrong-recovery-key`.
 - **Moving:** a *move* change (signed by the primary; `moved: {group, mailbox}`, its subject the new group id) ends
@@ -842,7 +854,13 @@ token and a SigV4 vector, made independently of the Go code.
   finishes from any step; `--abandon` is refused once the moved change is in the old mailbox, decided only from
   a read of the old mailbox that succeeded (a listing that names the change and a fetch of it, or a listing and
   chain without it), and otherwise deletes the new group there. A sealed device-local move lock, taken under the
-  writer lock, lets one move, resume or abandon run at a time (`move-in-progress`); it lapses after 15 minutes. A device that reads a move stops pushing to the old mailbox (its writes wait),
+  writer lock, lets one move, resume or abandon run at a time (`move-in-progress`); it lapses after 15 minutes.
+  A move runs only on a complete pull of the old group: a pull that could not fetch a blob the mailbox listed fails
+  with `mailbox-incomplete` rather than judging a partial view. A plan whose moved change a takeover went ahead of
+  is cleared when it is resumed (`membership-moved`), and its unannounced group deleted. The seed upload marks each
+  acknowledged blob seen, so a resume never fetches it back, and waits out a mailbox's rate limit. A push that finds
+  the move under the writer lock seals nothing. A joining device keeps the exact join request (and the identity it
+  names) before sending it, so a retry after a lost answer resends the same bytes. A device that reads a move stops pushing to the old mailbox (its writes wait),
   shows `role: moved` and the new location, and its `sync join` with an invite of the new group rejoins under a new id
   and re-publishes its own ops once confirmed; a device whose join was still pending is told its join is stale and
   asks for a new invite. A device joining a group other than the one its stored chain belongs to always does so
@@ -850,7 +868,7 @@ token and a SigV4 vector, made independently of the Go code.
   (enforcement, gossip and a removal's `seen` look only at headers of the current group); once confirmed, it takes
   every other device's old-group op out of its log: what the new group carries (the seed) is what counts, and what
   it does not is kept sealed aside and counted as `left_behind` in `sync status`, until its writer rejoins and
-  re-publishes it. Exposure and removal lists compare epochs only within one group. The old group's ops sealed on
+  re-publishes it: every pull forgets what the log carries again. Exposure and removal lists compare epochs only within one group. The old group's ops sealed on
   its move change are refused by every device and by `mailbox serve`.
 - **Limit:** the confirm of a device rejoining after a move records no former id (the new chain never listed it), so a
   rotating account whose home was another device shows `refresh-owned-elsewhere` naming the old id until `sync home`

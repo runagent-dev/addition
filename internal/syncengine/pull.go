@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -137,6 +138,7 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 	}
 	var changes []membership.Change
 	var ops []incomingOp
+	incomplete := 0
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
@@ -144,11 +146,11 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 			}
 			continue
 		}
-		data, err := e.box.Get(ctx, cfg.Group, name)
+		data, ok, err := e.fetch(ctx, cfg.Group, name, &incomplete)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, nil, nil, ctx.Err()
-			}
+			return nil, nil, nil, err
+		}
+		if !ok {
 			continue
 		}
 		switch blobKind(data) {
@@ -172,6 +174,9 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 				return nil, nil, nil, err
 			}
 		}
+	}
+	if incomplete > 0 {
+		return nil, nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
 	}
 	return names, changes, ops, nil
 }

@@ -36,7 +36,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `access-denied`, `authorization-error` | 4 | Cancelled or refused; ask, then retry `connect` |
 | `token-exchange-rejected`, `identity-rejected`, `revoke-rejected`, `refresh-rejected` | 4 or 5 | Provider refused; check the OAuth client, reconnect |
 | `upstream-error`, `unsupported-encoding` | 4 or 5 | Read the body on stdout; a compressed response is withheld |
-| `network`, `credential-echo`, `mailbox-busy`, `mailbox-full` | 5 | Retry later |
+| `network`, `credential-echo`, `mailbox-busy`, `mailbox-full`, `mailbox-incomplete` | 5 | Retry later |
 | `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
 | `log-unavailable` | 1 | Nothing was sent; retry |
 | `ui-unavailable` | 1 | `addition ui` could not start or reach its server; the user retries it |

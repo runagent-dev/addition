@@ -30,7 +30,7 @@ func startMailboxNet(t *testing.T, dir string, now func() time.Time) *mailboxNet
 		t.Fatal(err)
 	}
 	m := &mailboxNet{srv: srv, http: httptest.NewServer(srv), now: now}
-	t.Cleanup(m.http.Close)
+	t.Cleanup(func() { m.http.Close(); _ = srv.Close() })
 	if m.setup, err = srv.NewSetupCode(); err != nil {
 		t.Fatal(err)
 	}

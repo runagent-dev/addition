@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -152,7 +153,13 @@ type S3 struct {
 	creds  S3Credentials
 	client *http.Client
 	now    func() time.Time
+	// unconditional is set once the store refused If-None-Match (Backblaze B2 does): a HEAD alone guards puts.
+	unconditional atomic.Bool
 }
+
+// ErrOldVersionsRemain is a group deleted from a versioned bucket that would not let this device list or
+// delete the old versions: the objects are gone, earlier versions of them are not.
+var ErrOldVersionsRemain = errors.New("mailbox: the bucket keeps old versions of the deleted group this device may not remove; delete them in the bucket's console")
 
 type S3Options struct {
 	// Client sends the requests; nil uses one that honours HTTPS_PROXY and NO_PROXY like provider calls.
@@ -221,21 +228,51 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 	name := Name(blob)
 	target := s.target(s.key(group, name), "")
 	// A blob is named by its content, so one already there is this one: checked, never written again, which
-	// on a versioned bucket would keep a second copy. If-None-Match covers a write racing this check.
-	if status, _, err := s.do(ctx, http.MethodHead, target, nil, 0, nil); err == nil && status == http.StatusOK {
-		return s.present(ctx, group, name)
+	// on a versioned bucket would keep a second copy. Every attempt asks again, since a write whose answer
+	// was lost may have landed; If-None-Match covers a write racing the check where the store supports it.
+	var lastErr error
+	for attempt := range remoteAttempts {
+		if attempt > 0 {
+			if err := pause(ctx, time.Duration(100<<attempt)*time.Millisecond); err != nil {
+				return "", err
+			}
+		}
+		status, _, err := s.once(ctx, http.MethodHead, target, nil, 0, nil)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		if status == http.StatusOK {
+			return s.present(ctx, group, name)
+		}
+		var conditional http.Header
+		if !s.unconditional.Load() {
+			conditional = http.Header{"If-None-Match": {"*"}}
+		}
+		status, _, err = s.once(ctx, http.MethodPut, target, blob, 4<<10, conditional)
+		switch {
+		case err != nil:
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = err
+		case status == http.StatusOK:
+			return name, nil
+		case status == http.StatusPreconditionFailed:
+			return s.present(ctx, group, name)
+		case conditional != nil && (status == http.StatusNotImplemented || status == http.StatusBadRequest):
+			s.unconditional.Store(true) // the store does not do conditional writes: the HEAD guards alone
+			lastErr = s3Error(status)
+		case retryable(status):
+			lastErr = s3Error(status)
+		default:
+			return "", s3Error(status)
+		}
 	}
-	status, _, err := s.do(ctx, http.MethodPut, target, blob, 4<<10, http.Header{"If-None-Match": {"*"}})
-	if err != nil {
-		return "", err
-	}
-	switch status {
-	case http.StatusOK:
-		return name, nil
-	case http.StatusPreconditionFailed:
-		return s.present(ctx, group, name)
-	}
-	return "", s3Error(status)
+	return "", lastErr
 }
 
 // present confirms the object under a blob's name holds that blob.
@@ -264,7 +301,7 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 	var names []string
 	token := ""
 	for range maxListPages {
-		q := map[string]string{"list-type": "2", "prefix": prefix}
+		q := map[string]string{"list-type": "2", "prefix": prefix, "encoding-type": "url"}
 		if token != "" {
 			q["continuation-token"] = token
 		}
@@ -280,7 +317,11 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 			return nil, "", errors.New("mailbox: a malformed bucket listing")
 		}
 		for _, c := range page.Contents {
-			if name := strings.TrimPrefix(c.Key, prefix); ValidName(name) {
+			key, err := url.QueryUnescape(c.Key)
+			if err != nil {
+				return nil, "", errors.New("mailbox: a malformed bucket listing")
+			}
+			if name := strings.TrimPrefix(key, prefix); ValidName(name) {
 				names = append(names, name)
 			}
 		}
@@ -313,8 +354,100 @@ func (s *S3) Get(ctx context.Context, group, name string) ([]byte, error) {
 	return data, nil
 }
 
-// DeleteGroup deletes every object of the group.
+type s3Versions struct {
+	XMLName  xml.Name    `xml:"ListVersionsResult"`
+	Versions []s3Version `xml:"Version"`
+	Markers  []s3Version `xml:"DeleteMarker"`
+	// IsTruncated with the markers says where the next page starts.
+	IsTruncated         bool   `xml:"IsTruncated"`
+	NextKeyMarker       string `xml:"NextKeyMarker"`
+	NextVersionIDMarker string `xml:"NextVersionIdMarker"`
+}
+
+type s3Version struct {
+	Key       string `xml:"Key"`
+	VersionID string `xml:"VersionId"`
+}
+
+// DeleteGroup deletes every object of the group with every version of it, so a versioned bucket keeps
+// nothing of a group no device should ever read; deleting by version leaves no delete marker behind.
+// Where the bucket refuses version listing, the objects are deleted and ErrOldVersionsRemain says so.
 func (s *S3) DeleteGroup(ctx context.Context, group string) error {
+	versions, err := s.versions(ctx, group)
+	if errors.Is(err, ErrDenied) || errors.Is(err, errNoVersionAPI) {
+		if err := s.deleteCurrent(ctx, group); err != nil {
+			return err
+		}
+		return ErrOldVersionsRemain
+	}
+	if err != nil {
+		return err
+	}
+	for _, v := range versions {
+		q := ""
+		if v.VersionID != "" {
+			q = awsQuery(map[string]string{"versionId": v.VersionID})
+		}
+		status, _, err := s.do(ctx, http.MethodDelete, s.target(v.Key, q), nil, 4<<10, nil)
+		if err != nil {
+			return err
+		}
+		switch status {
+		case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
+		case http.StatusForbidden:
+			return ErrOldVersionsRemain
+		default:
+			return s3Error(status)
+		}
+	}
+	return nil
+}
+
+var errNoVersionAPI = errors.New("mailbox: the bucket lists no versions")
+
+// versions lists every version and delete marker under the group's prefix.
+func (s *S3) versions(ctx context.Context, group string) ([]s3Version, error) {
+	prefix := s.key(group, "") + "/"
+	var out []s3Version
+	keyMarker, versionMarker := "", ""
+	for range maxListPages {
+		q := map[string]string{"versions": "", "prefix": prefix, "encoding-type": "url"}
+		if keyMarker != "" {
+			q["key-marker"], q["version-id-marker"] = keyMarker, versionMarker
+		}
+		status, data, err := s.do(ctx, http.MethodGet, s.target("", awsQuery(q)), nil, 16<<20, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status == http.StatusNotImplemented || status == http.StatusBadRequest {
+			return nil, errNoVersionAPI
+		}
+		if status != http.StatusOK {
+			return nil, s3Error(status)
+		}
+		var page s3Versions
+		if err := xml.Unmarshal(data, &page); err != nil {
+			return nil, errors.New("mailbox: a malformed version listing")
+		}
+		for _, v := range append(page.Versions, page.Markers...) {
+			key, err := url.QueryUnescape(v.Key)
+			if err != nil || !strings.HasPrefix(key, prefix) {
+				return nil, errors.New("mailbox: a malformed version listing")
+			}
+			out = append(out, s3Version{Key: key, VersionID: v.VersionID})
+		}
+		if !page.IsTruncated {
+			return out, nil
+		}
+		if page.NextKeyMarker == "" {
+			return nil, errors.New("mailbox: the bucket cut its version listing short without saying where it goes on")
+		}
+		keyMarker, versionMarker = page.NextKeyMarker, page.NextVersionIDMarker
+	}
+	return nil, errors.New("mailbox: the version listing did not end")
+}
+
+func (s *S3) deleteCurrent(ctx context.Context, group string) error {
 	names, _, err := s.List(ctx, group, "")
 	if err != nil {
 		return err
@@ -346,6 +479,7 @@ func s3Error(status int) error {
 	return fmt.Errorf("mailbox: the bucket answered HTTP %d", status)
 }
 
+// do sends a request, again on a network error or a 5xx, signed afresh each time; a put does its own retries.
 func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, limit int64, extra http.Header) (int, []byte, error) {
 	var lastErr error
 	for attempt := range remoteAttempts {
@@ -354,37 +488,45 @@ func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, lim
 				return 0, nil, err
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
-		if err != nil {
-			return 0, nil, err
-		}
-		req.URL = u
-		nonReplayable(req, body)
-		for k, vs := range extra {
-			req.Header[k] = vs
-		}
-		SignS3Request(req, BodyHash(body), s.creds, s.loc.Region, s.now())
-		resp, err := s.client.Do(req)
+		status, data, err := s.once(ctx, method, u, body, limit, extra)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
 			}
-			lastErr = transportError(err)
+			lastErr = err
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-		_ = resp.Body.Close()
-		if err != nil {
-			lastErr = transportError(err)
+		if retryable(status) {
+			lastErr = s3Error(status)
 			continue
 		}
-		if retryable(resp.StatusCode) {
-			lastErr = s3Error(resp.StatusCode)
-			continue
-		}
-		return resp.StatusCode, data, nil
+		return status, data, nil
 	}
 	return 0, nil, lastErr
+}
+
+// once sends one signed request.
+func (s *S3) once(ctx context.Context, method string, u *url.URL, body []byte, limit int64, extra http.Header) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.URL = u
+	nonReplayable(req, body)
+	for k, vs := range extra {
+		req.Header[k] = vs
+	}
+	SignS3Request(req, BodyHash(body), s.creds, s.loc.Region, s.now())
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, nil, transportError(err)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	_ = resp.Body.Close()
+	if err != nil {
+		return 0, nil, transportError(err)
+	}
+	return resp.StatusCode, data, nil
 }
 
 // SignS3Request signs req with AWS Signature Version 4 for S3: every header req carries is signed, with

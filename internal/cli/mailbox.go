@@ -23,8 +23,9 @@ func newMailboxCmd(s *service.Service, d deps) *cobra.Command {
 }
 
 type mailboxServeOptions struct {
-	dir    string
-	listen mailboxserve.ListenOptions
+	dir            string
+	listen         mailboxserve.ListenOptions
+	clientIPHeader string
 }
 
 func newMailboxServeCmd(s *service.Service, d deps) *cobra.Command {
@@ -51,6 +52,7 @@ func newMailboxServeCmd(s *service.Service, d deps) *cobra.Command {
 	flags.StringVar(&o.listen.TLSCert, "tls-cert", "", "a PEM certificate to serve HTTPS with")
 	flags.StringVar(&o.listen.TLSKey, "tls-key", "", "the certificate's PEM private key")
 	flags.BoolVar(&o.listen.PlainHTTP, "plain-http", false, "serve plain HTTP off loopback, behind a TLS proxy or on an encrypted network")
+	flags.StringVar(&o.clientIPHeader, "client-ip-header", "", "a header the reverse proxy in front sets to the client address, for per-client limits (default: trust none)")
 	return cmd
 }
 
@@ -64,10 +66,11 @@ func runMailboxServe(cmd *cobra.Command, s *service.Service, d deps, o mailboxSe
 	if err := s.CheckMailboxDir(o.dir); err != nil {
 		return err
 	}
-	srv, err := mailboxserve.New(mailboxserve.Config{Dir: o.dir, Now: d.env.Now, Log: cmd.ErrOrStderr(), AllowHosts: o.listen.AllowHosts})
+	srv, err := mailboxserve.New(mailboxserve.Config{Dir: o.dir, Now: d.env.Now, Log: cmd.ErrOrStderr(), AllowHosts: o.listen.AllowHosts, ClientIPHeader: o.clientIPHeader})
 	if err != nil {
 		return &Error{Code: "internal", Exit: ExitInternal, Message: "mailbox serve cannot start: " + err.Error()}
 	}
+	defer srv.Close()
 	code, err := srv.NewSetupCode()
 	if err != nil {
 		return err

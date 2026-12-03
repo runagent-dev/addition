@@ -221,8 +221,18 @@ func (e *Engine) ResumeMove(ctx context.Context, to mailbox.Mailbox) (Moved, err
 		if _, err := e.Pull(ctx); err != nil { // what the old group took meanwhile goes into the seed
 			return Moved{}, err
 		}
+		if superseded, err := e.moveSuperseded(ctx, plan); err != nil || superseded {
+			if err == nil {
+				err = e.dropSupersededMove(ctx, to, plan)
+			}
+			return Moved{}, err
+		}
 	}
-	return e.finishMove(ctx, to, plan)
+	moved, err := e.finishMove(ctx, to, plan)
+	if errors.Is(err, ErrMoveSuperseded) {
+		err = e.dropSupersededMove(ctx, to, plan)
+	}
+	return moved, err
 }
 
 // AbandonMove undoes a move whose moved change is not out: the new group is deleted from its mailbox and
@@ -252,12 +262,54 @@ func (e *Engine) AbandonMove(ctx context.Context, to mailbox.Mailbox) error {
 	if a, ok := to.(mailbox.Authenticated); ok {
 		a.UseCredentials(plan.credentials)
 	}
+	var remains error
 	if d, ok := to.(mailbox.Deleter); ok {
-		if err := d.DeleteGroup(ctx, plan.Group); err != nil && !errors.Is(err, mailbox.ErrNotFound) {
+		err := d.DeleteGroup(ctx, plan.Group)
+		switch {
+		case errors.Is(err, mailbox.ErrOldVersionsRemain):
+			remains = err // the group is gone; the bucket keeps old versions it would not let this device delete
+		case err != nil && !errors.Is(err, mailbox.ErrNotFound):
 			return err
 		}
 	}
-	return e.store.DeleteSyncValue(ctx, keyMove)
+	if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
+		return err
+	}
+	return remains
+}
+
+// moveSuperseded reports whether the old group's line, as this device holds it, went on without the move:
+// a takeover won over the head the moved change was signed on.
+func (e *Engine) moveSuperseded(ctx context.Context, plan movePlan) (bool, error) {
+	moved, err := membership.Parse(plan.Moved)
+	if err != nil {
+		return false, err
+	}
+	cfg, err := e.config(ctx)
+	if err != nil {
+		return false, err
+	}
+	res, err := e.resolution(ctx, cfg)
+	if err != nil {
+		return false, err
+	}
+	head := res.Head().Head
+	return head != moved.Parent && head != moved.Hash(), nil
+}
+
+// dropSupersededMove clears a move the old group's line went on without: the new group, never announced,
+// is deleted where it can be, and membership is no longer held back for it.
+func (e *Engine) dropSupersededMove(ctx context.Context, to mailbox.Mailbox, plan movePlan) error {
+	if a, ok := to.(mailbox.Authenticated); ok {
+		a.UseCredentials(plan.credentials)
+	}
+	if d, ok := to.(mailbox.Deleter); ok {
+		_ = d.DeleteGroup(ctx, plan.Group)
+	}
+	if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
+		return err
+	}
+	return ErrMoveSuperseded
 }
 
 // moveIsOut reads the old mailbox for the moved change: published only once a fetch of it succeeded, unknown
@@ -438,6 +490,31 @@ type leftBehind struct {
 	Body   vault.OpBody `json:"body"`
 }
 
+// reconcileLeftBehind forgets every left-behind op the log now carries: its writer rejoined and re-published it.
+func reconcileLeftBehind(ctx context.Context, tx *vault.Tx) error {
+	var left []leftBehind
+	if found, err := getJSON(ctx, tx, keyLeftBehind, &left); err != nil || !found || len(left) == 0 {
+		return err
+	}
+	ops, err := tx.Ops(ctx)
+	if err != nil {
+		return err
+	}
+	carried := map[string]bool{}
+	for _, op := range ops {
+		key, _ := json.Marshal(op.Body)
+		carried[string(key)] = true
+	}
+	kept := slices.DeleteFunc(slices.Clone(left), func(l leftBehind) bool {
+		key, _ := json.Marshal(l.Body)
+		return carried[string(key)]
+	})
+	if len(kept) == len(left) {
+		return nil
+	}
+	return putJSON(ctx, tx, keyLeftBehind, kept)
+}
+
 // retireLeftGroups, once this device is a confirmed member, takes out of the log every op other devices
 // wrote in a group it moved from: the new group's own ops (the seed included) are what counts now. Those
 // the new group does not carry are kept aside, and status counts them.
@@ -450,6 +527,9 @@ func (e *Engine) retireLeftGroups(ctx context.Context, res membership.Resolution
 		}
 		me, err := tx.DeviceID(ctx)
 		if err != nil || !head.Confirmed(me) {
+			return err
+		}
+		if err := reconcileLeftBehind(ctx, tx); err != nil {
 			return err
 		}
 		latest, err := tx.LatestSyncHeaders(ctx)

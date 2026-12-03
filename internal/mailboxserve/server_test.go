@@ -180,6 +180,9 @@ func newHarness(t *testing.T, limits mailboxserve.Limits) *harness {
 }
 
 func (h *harness) start(limits mailboxserve.Limits) {
+	if h.srv != nil {
+		_ = h.srv.Close()
+	}
 	srv, err := mailboxserve.New(mailboxserve.Config{Dir: h.dir, Now: h.clock.Now, Log: &lockedWriter{w: h.log}, Limits: limits})
 	if err != nil {
 		h.t.Fatal(err)
@@ -187,6 +190,7 @@ func (h *harness) start(limits mailboxserve.Limits) {
 	h.srv = srv
 	h.http = httptest.NewServer(srv)
 	h.t.Cleanup(h.http.Close)
+	h.t.Cleanup(func() { _ = srv.Close() })
 }
 
 type lockedWriter struct {
@@ -310,6 +314,7 @@ func (h *harness) send(r rawRequest) int {
 			Body: mailbox.BodyHash(signed), Signer: r.device}
 		req.Header.Set(mailbox.HeaderDate, strconv.FormatInt(m.Date, 10))
 		req.Header.Set(mailbox.HeaderNonce, r.nonce)
+		req.Header.Set(mailbox.HeaderBodyHash, m.Body)
 		req.Header.Set(mailbox.HeaderDevice, r.device+" "+base64.StdEncoding.EncodeToString(mailbox.SignRequest(r.sign, m)))
 	}
 	resp, err := h.http.Client().Do(req)
@@ -370,6 +375,7 @@ func (h *harness) sendSignedFor(r rawRequest, otherQuery bool) int {
 	m := mailbox.Request{V: 1, Method: r.method, Path: r.path, Query: "after=1", Date: r.date.UnixMilli(), Nonce: r.nonce, Body: mailbox.BodyHash(nil), Signer: r.device}
 	req.Header.Set(mailbox.HeaderDate, strconv.FormatInt(m.Date, 10))
 	req.Header.Set(mailbox.HeaderNonce, r.nonce)
+	req.Header.Set(mailbox.HeaderBodyHash, m.Body)
 	req.Header.Set(mailbox.HeaderDevice, r.device+" "+base64.StdEncoding.EncodeToString(mailbox.SignRequest(r.sign, m)))
 	resp, err := h.http.Client().Do(req)
 	if err != nil {

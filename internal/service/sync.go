@@ -90,6 +90,7 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrMovePublished, "move-published", ExitUsage},
 	{syncengine.ErrMoveSuperseded, "membership-moved", ExitUsage},
 	{syncengine.ErrMoveBusy, "move-in-progress", ExitUsage},
+	{syncengine.ErrIncomplete, "mailbox-incomplete", ExitUpstreamServer},
 }
 
 func syncError(err error) *Error {

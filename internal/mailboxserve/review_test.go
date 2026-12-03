@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,11 +114,10 @@ func TestARewrappedChangeOrOpIsStoredOnceAndReadersHaveAQuota(t *testing.T) {
 }
 
 // slowPut opens a PUT whose body never finishes until the returned func runs.
-func (h *harness) slowPut(group string, length int64) func() {
+func (h *harness) slowPut(c *chain, length int64) func() {
 	h.t.Helper()
 	pr, pw := io.Pipe()
-	req, _ := http.NewRequest(http.MethodPut, h.http.URL+"/v1/groups/"+group+"/blobs/"+strings.Repeat("c", 64), pr)
-	req.ContentLength = length
+	req := h.slowRequest(c, pr, length, true)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -129,6 +132,104 @@ func (h *harness) slowPut(group string, length int64) func() {
 		<-done
 		h.waitInFlight(0)
 	}
+}
+
+var slowNonce atomic.Int64
+
+// slowRequest is a PUT whose body comes from body, signed by c's primary over a declared hash when signed.
+func (h *harness) slowRequest(c *chain, body io.Reader, length int64, signed bool) *http.Request {
+	path := "/v1/groups/" + c.group() + "/blobs/" + strings.Repeat("c", 64)
+	req, _ := http.NewRequest(http.MethodPut, h.http.URL+path, body)
+	req.ContentLength = length
+	nonce := fmt.Sprintf("%032x", slowNonce.Add(1))
+	m := mailbox.Request{V: 1, Method: http.MethodPut, Path: path, Date: h.clock.Now().UnixMilli(), Nonce: nonce,
+		Body: mailbox.BodyHash(bytes.Repeat([]byte("x"), int(length))), Signer: c.primary.id}
+	req.Header.Set(mailbox.HeaderDate, strconv.FormatInt(m.Date, 10))
+	req.Header.Set(mailbox.HeaderNonce, nonce)
+	req.Header.Set(mailbox.HeaderBodyHash, m.Body)
+	sig := mailbox.SignRequest(c.primary.sign, m)
+	if !signed {
+		sig = mailbox.SignRequest(newDevice(h.t).sign, m)
+	}
+	req.Header.Set(mailbox.HeaderDevice, c.primary.id+" "+base64.StdEncoding.EncodeToString(sig))
+	return req
+}
+
+func TestAnUnauthenticatedRequestHoldsNoPlaceForItsBody(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := newHarness(t, mailboxserve.Limits{PerIPConcurrent: 1})
+	c := newChain(t)
+	p := h.created(c)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	answered := make(chan int, 1)
+	go func() {
+		resp, err := h.http.Client().Do(h.slowRequest(c, pr, 3000, false))
+		if err != nil {
+			answered <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		answered <- resp.StatusCode
+	}()
+	_, _ = pw.Write([]byte("x"))
+	select {
+	case code := <-answered:
+		if code != http.StatusUnauthorized {
+			t.Fatalf("a forged slow request = %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server read a forged request's body before judging it")
+	}
+	if _, _, err := p.List(ctx, c.group(), ""); err != nil {
+		t.Fatalf("a signed request beside the forged one = %v", err)
+	}
+}
+
+func TestTheClientAddressComesFromAProxyHeaderOnlyWhenConfigured(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, header := range []string{"", "X-Forwarded-For"} {
+		dir := t.TempDir()
+		clk := &clock{t: time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)}
+		srv, err := mailboxserve.New(mailboxserve.Config{Dir: dir, Now: clk.Now, Log: io.Discard, ClientIPHeader: header,
+			Limits: mailboxserve.Limits{Burst: 3, PerSecond: 0.001}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv)
+		code, _ := srv.NewSetupCode()
+		c := newChain(t)
+		busy := 0
+		for i := range 6 {
+			client := &http.Client{Transport: forwarding{base: ts.Client().Transport, ip: fmt.Sprintf("192.0.2.%d", i)}}
+			r, _ := mailbox.OpenRemote(ts.URL, mailbox.RemoteOptions{Client: client, Setup: code, Now: clk.Now})
+			r.UseCredentials(func(context.Context) (mailbox.Credentials, error) { return as(c.primary), nil })
+			if _, _, err := r.List(ctx, c.group(), ""); errors.Is(err, mailbox.ErrBusy) {
+				busy++
+			}
+		}
+		ts.Close()
+		_ = srv.Close()
+		if header == "" && busy == 0 {
+			t.Error("a forwarded header was trusted without being configured")
+		}
+		if header != "" && busy != 0 {
+			t.Errorf("with the header configured, %d distinct clients were limited as one", busy)
+		}
+	}
+}
+
+type forwarding struct {
+	base http.RoundTripper
+	ip   string
+}
+
+func (f forwarding) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("X-Forwarded-For", f.ip)
+	return f.base.RoundTrip(r)
 }
 
 // waitInFlight waits until n requests hold a place for their body.
@@ -154,7 +255,7 @@ func TestBodiesInFlightAreCappedPerClientAndInAll(t *testing.T) {
 			h := newHarness(t, limits)
 			c := newChain(t)
 			p := h.created(c)
-			release := h.slowPut(c.group(), 3000)
+			release := h.slowPut(c, 3000)
 			_, err := p.Put(ctx, c.group(), c.op(c.primary, 1, bytes.Repeat([]byte("z"), 2000)...))
 			release()
 			if !errors.Is(err, mailbox.ErrBusy) {

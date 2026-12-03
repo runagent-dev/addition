@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -74,6 +75,9 @@ type joinBlob struct {
 
 var errShape = errors.New("not a blob of the sync protocol")
 
+// sealedOverhead is the vault wire format's iv and tag around a body: base64(iv[12] || tag[16] || ciphertext).
+const sealedOverhead = 12 + 16
+
 func decodeStrict(data []byte, into any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -122,6 +126,9 @@ func inspect(group string, res *membership.Resolution, data []byte) (blobInfo, e
 		key, ok := lineKey(*res, h.Device)
 		if !ok || hex.EncodeToString(sum[:]) != h.BodyHash || !syncrypto.Verify(key, headerDomain, h.marshal(), b.Header.Sig) {
 			return blobInfo{}, errShape
+		}
+		if sealed, err := base64.StdEncoding.DecodeString(b.Body); err != nil || len(sealed) < sealedOverhead {
+			return blobInfo{}, errShape // the body is sealed in the vault wire format, never plaintext
 		}
 		if b.Gossip == nil {
 			b.Gossip = []signedHeader{}

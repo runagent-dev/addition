@@ -220,6 +220,12 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	}
 	req := JoinRequest{Group: invite.group, Invite: inviteID(invite.secret)}
 	var formerKey ed25519.PrivateKey
+	var pending pendingJoin
+	if found, err := getJSON(ctx, e.store, keyJoinPending, &pending); err != nil {
+		return err
+	} else if found && pending.Group == invite.group && pending.Invite == req.Invite {
+		return e.sendJoin(ctx, invite, location, otherGroup, res, pending.Blob) // the very request a lost answer may have spent the invite on
+	}
 	fresh, err := e.needsNewID(ctx, res, id.device.ID)
 	if err != nil {
 		return err
@@ -243,7 +249,23 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if formerKey != nil {
 		blob.FormerSig = syncrypto.Sign(formerKey, formerDomain, req.marshal())
 	}
-	name, err := e.box.Put(ctx, invite.group, encode(blob))
+	data := encode(blob)
+	if err := putJSON(ctx, e.store, keyJoinPending, pendingJoin{Group: invite.group, Invite: req.Invite, Blob: data}); err != nil {
+		return err
+	}
+	return e.sendJoin(ctx, invite, location, otherGroup, res, data)
+}
+
+// pendingJoin is a join request built and kept before it is sent, with the identity it names already this
+// device's: a retry sends these same bytes, which the mailbox takes again whatever the invite allows.
+type pendingJoin struct {
+	Group  string `json:"group"`
+	Invite string `json:"invite"`
+	Blob   []byte `json:"blob"`
+}
+
+func (e *Engine) sendJoin(ctx context.Context, invite inviteCode, location string, otherGroup bool, res membership.Resolution, data []byte) error {
+	name, err := e.box.Put(ctx, invite.group, data)
 	if err != nil {
 		return err
 	}
@@ -258,6 +280,9 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 			}
 		}
 		if err := putJSON(ctx, tx, keyConfig, joining); err != nil {
+			return err
+		}
+		if err := tx.DeleteSyncValue(ctx, keyJoinPending); err != nil {
 			return err
 		}
 		_, _, err := e.storeHead(ctx, tx, invite.group, res.Valid(), nil)
@@ -592,5 +617,8 @@ func (e *Engine) StaleJoin(ctx context.Context) (bool, error) {
 
 // AbandonJoin forgets this device's join request, keeping the chain it read, so a new invite code can be used.
 func (e *Engine) AbandonJoin(ctx context.Context) error {
+	if err := e.store.DeleteSyncValue(ctx, keyJoinPending); err != nil {
+		return err
+	}
 	return e.store.DeleteSyncValue(ctx, keyConfig)
 }

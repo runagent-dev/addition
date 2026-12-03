@@ -61,13 +61,40 @@ func (s *Service) openMailbox(ctx context.Context, st *vault.Store, location, se
 	case mailbox.KindServe:
 		return mailbox.OpenRemote(location, mailbox.RemoteOptions{Setup: setup, Now: s.now})
 	case mailbox.KindS3:
-		creds, err := syncengine.MailboxCredentials(ctx, st, location)
+		creds, err := s.currentBucketCredentials(ctx, st, location)
 		if err != nil {
 			return nil, err
 		}
 		return mailbox.OpenS3(location, creds, mailbox.S3Options{Now: s.now})
 	}
 	return nil, mailbox.ErrBadLocation
+}
+
+// currentBucketCredentials are this device's bucket credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+// (with AWS_SESSION_TOKEN) when the environment sets them, which also replace the sealed copy so a renewed
+// session token outlives this command; otherwise the sealed copy.
+func (s *Service) currentBucketCredentials(ctx context.Context, st *vault.Store, location string) (mailbox.S3Credentials, error) {
+	if env, ok := s.environmentBucketCredentials(); ok {
+		if stored, err := syncengine.MailboxCredentials(ctx, st, location); err != nil || stored != env {
+			if err := syncengine.SaveMailboxCredentials(ctx, st, location, env); err != nil {
+				return env, err
+			}
+		}
+		return env, nil
+	}
+	return syncengine.MailboxCredentials(ctx, st, location)
+}
+
+func (s *Service) environmentBucketCredentials() (mailbox.S3Credentials, bool) {
+	lookup := s.d.Env.LookupEnv
+	if lookup == nil {
+		return mailbox.S3Credentials{}, false
+	}
+	id, _ := lookup("AWS_ACCESS_KEY_ID")
+	secret, _ := lookup("AWS_SECRET_ACCESS_KEY")
+	session, _ := lookup("AWS_SESSION_TOKEN")
+	creds := mailbox.S3Credentials{AccessKeyID: id, SecretAccessKey: secret, SessionToken: session}
+	return creds, creds.Valid()
 }
 
 // prepareMailbox gets what this device needs to reach a mailbox before it is first used: a bucket's
@@ -105,14 +132,8 @@ func (s *Service) bucketCredentials(tty io.Writer, o MailboxOptions) (mailbox.S3
 		}
 		return creds, nil
 	}
-	lookup := s.d.Env.LookupEnv
-	if lookup != nil {
-		id, _ := lookup("AWS_ACCESS_KEY_ID")
-		secret, _ := lookup("AWS_SECRET_ACCESS_KEY")
-		if id != "" && secret != "" {
-			session, _ := lookup("AWS_SESSION_TOKEN")
-			return mailbox.S3Credentials{AccessKeyID: id, SecretAccessKey: secret, SessionToken: session}, nil
-		}
+	if creds, ok := s.environmentBucketCredentials(); ok {
+		return creds, nil
 	}
 	_, _ = fmt.Fprint(tty, "This device's access key id for the bucket: ")
 	id, err := s.readLine()
@@ -265,7 +286,11 @@ func (s *Service) finishMove(ctx context.Context, tty io.Writer, ss *syncSession
 		return nil, syncError(err)
 	}
 	if o.Abandon {
-		if err := ss.engine.AbandonMove(ctx, to); err != nil {
+		err := ss.engine.AbandonMove(ctx, to)
+		if errors.Is(err, mailbox.ErrOldVersionsRemain) {
+			return &MoveResult{State: "abandoned", Mailbox: ss.config.Location, Next: err.Error()}, nil
+		}
+		if err != nil {
 			return nil, syncError(err)
 		}
 		return &MoveResult{State: "abandoned", Mailbox: ss.config.Location}, nil

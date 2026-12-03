@@ -19,6 +19,9 @@ const (
 	HeaderRecovery = "Addition-Recovery"
 	HeaderInvite   = "Addition-Invite"
 	HeaderSetup    = "Addition-Setup"
+	// HeaderBodyHash declares the body's hash, which the signatures cover, so a request is judged before its
+	// body is read.
+	HeaderBodyHash = "Addition-Body-Hash"
 )
 
 const (
