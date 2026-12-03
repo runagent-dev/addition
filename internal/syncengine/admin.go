@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -36,7 +37,7 @@ func (e *Engine) Init(ctx context.Context, location string, rk syncrypto.Recover
 	if err != nil {
 		return Created{}, err
 	}
-	create, _, err := membership.NewCreate(e.random, id.member(), id.keys.Ed25519, rk, MailboxFolder)
+	create, _, err := membership.NewCreate(e.random, id.member(), id.keys.Ed25519, rk, Label(location))
 	if err != nil {
 		return Created{}, err
 	}
@@ -251,12 +252,19 @@ func (e *Engine) lastAccepted(ctx context.Context, device string) (membership.Po
 }
 
 func (e *Engine) seen(ctx context.Context) ([]membership.Position, error) {
+	cfg, err := e.config(ctx)
+	if err != nil {
+		return nil, err
+	}
 	latest, err := e.store.LatestSyncHeaders(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var out []membership.Position
 	for _, h := range latest {
+		if signed, err := parseStoredHeader(h); err != nil || signed.Header.Group != cfg.Group {
+			continue
+		}
 		out = append(out, membership.Position{Device: h.Device, Seq: h.Seq, Hash: h.Hash})
 	}
 	return out, nil
@@ -300,6 +308,7 @@ func (e *Engine) Take(ctx context.Context, rk syncrypto.RecoveryKey) error {
 }
 
 func (e *Engine) takeOnce(ctx context.Context, rk syncrypto.RecoveryKey) error {
+	defer e.withRecovery(rk.Signer())()
 	cfg, res, _, err := e.current(ctx)
 	if err != nil {
 		return err
@@ -402,8 +411,12 @@ func (e *Engine) Recover(ctx context.Context, rk syncrypto.RecoveryKey, group, l
 	}
 	e.recovering = true
 	defer func() { e.recovering = false }()
+	defer e.withRecovery(rk.Signer())()
 	if claim != "" { // a fresh recovery; with no claim, an interrupted one resumes
 		changes, _, err := e.readChanges(ctx, group)
+		if errors.Is(err, mailbox.ErrDenied) {
+			return ErrWrongRecoveryKey // a network mailbox lets only this group's recovery key in
+		}
 		if err != nil {
 			return err
 		}

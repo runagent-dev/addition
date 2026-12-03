@@ -13,7 +13,10 @@ import (
 
 // threeWithKey is threeDevices plus the recovery key.
 func threeWithKey(t *testing.T) (*world, *node, *node, *node, syncrypto.RecoveryKey) {
-	w := newWorld(t)
+	return threeWithKeyIn(newWorld(t))
+}
+
+func threeWithKeyIn(w *world) (*world, *node, *node, *node, syncrypto.RecoveryKey) {
 	a, b, c := w.node("a"), w.node("b"), w.node("c")
 	a.connect("github", "base", vault.Credential{AccessToken: githubToken})
 	rk := a.init()
@@ -114,8 +117,12 @@ func mustConfig(t *testing.T, n *node) Config {
 }
 
 func TestAReInvitedDeviceRepublishesItsChangesWithoutEquivocation(t *testing.T) {
+	forEachBackend(t, reInvitedDeviceRepublishes)
+}
+
+func reInvitedDeviceRepublishes(t *testing.T, w *world) {
 	ctx := context.Background()
-	w, a, b, c, rk := threeWithKey(t)
+	w, a, b, c, rk := threeWithKeyIn(w)
 	a.box.hideAll = true
 	a.connect("github", "lonely", vault.Credential{AccessToken: githubToken})
 	a.sync() // uploaded, but past any cutoff b will record
@@ -216,21 +223,25 @@ func TestTwoChangesByOnePrimaryOnOneParentHaltMembershipButDataKeepsSyncing(t *t
 }
 
 func TestRecoveryWithEveryDeviceGone(t *testing.T) {
+	forEachBackend(t, recoveryWithEveryDeviceGone)
+}
+
+func recoveryWithEveryDeviceGone(t *testing.T, w *world) {
 	ctx := context.Background()
-	w, a, b, _, rk := threeWithKey(t)
+	w, a, b, _, rk := threeWithKeyIn(w)
 	a.connect("clickup", "main", vault.Credential{Kind: vault.KindAPIKey, AccessToken: clickupToken})
 	a.connect("slack", "team", vault.Credential{AccessToken: slackAccess, RefreshToken: slackRefresh})
 	a.sync()
 	group := w.group(a)
 	r := w.node("r")
-	if err := r.eng.Recover(ctx, rk, strings64("0"), w.folder); !errors.Is(err, ErrNoChain) {
+	if err := r.eng.Recover(ctx, rk, strings64("0"), w.location()); !errors.Is(err, ErrNoChain) {
 		t.Errorf("recovery under the wrong group: %v", err)
 	}
 	other, _ := syncrypto.NewRecoveryKey(randReader())
-	if err := r.eng.Recover(ctx, other, group, w.folder); !errors.Is(err, ErrWrongRecoveryKey) {
+	if err := r.eng.Recover(ctx, other, group, w.location()); !errors.Is(err, ErrWrongRecoveryKey) {
 		t.Errorf("recovery with another key: %v", err)
 	}
-	r.must(r.eng.Recover(ctx, rk, group, w.folder))
+	r.must(r.eng.Recover(ctx, rk, group, w.location()))
 	st := r.status()
 	if st.Role != RolePrimary || len(st.Devices) != 1 || !slices.Contains(st.Removed, a.id()) || st.NewestSeen == nil {
 		t.Errorf("r status = %+v", st)

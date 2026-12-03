@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -38,26 +39,60 @@ func (o ops) ensureDevice(ctx context.Context) error {
 	if _, err := getMeta(ctx, o.q, metaDeviceID); !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	exchange, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return fmt.Errorf("generate device key: %w", err)
-	}
-	signPublic, signPrivate, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return fmt.Errorf("generate device key: %w", err)
-	}
-	sealedExchange, err := o.seal(deviceKeySlot(metaDeviceX25519Key), base64.StdEncoding.EncodeToString(exchange.Bytes()))
+	dev, keys, err := NewDeviceIdentity()
 	if err != nil {
 		return err
 	}
-	sealedSign, err := o.seal(deviceKeySlot(metaDeviceEdKey), base64.StdEncoding.EncodeToString(signPrivate.Seed()))
+	return o.writeDevice(ctx, dev, keys)
+}
+
+// NewDeviceIdentity makes a device id and keypairs in memory; nothing is stored.
+func NewDeviceIdentity() (Device, DeviceKeys, error) {
+	exchange, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return Device{}, DeviceKeys{}, fmt.Errorf("generate device key: %w", err)
+	}
+	signPublic, signPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return Device{}, DeviceKeys{}, fmt.Errorf("generate device key: %w", err)
+	}
+	return Device{ID: newUUID(), X25519Public: exchange.PublicKey().Bytes(), Ed25519Public: signPublic},
+		DeviceKeys{X25519: exchange, Ed25519: signPrivate}, nil
+}
+
+// AdoptDevice makes dev, made by NewDeviceIdentity, this vault's identity; the old id stays one of its own.
+func (t *Tx) AdoptDevice(ctx context.Context, dev Device, keys DeviceKeys) error {
+	old, err := t.deviceID(ctx)
+	if err != nil {
+		return err
+	}
+	former, err := t.FormerDeviceIDs(ctx)
+	if err != nil {
+		return err
+	}
+	data, _ := json.Marshal(append(former, old))
+	if err := setMeta(ctx, t.q, metaFormerDeviceIDs, string(data)); err != nil {
+		return err
+	}
+	return t.writeDevice(ctx, dev, keys)
+}
+
+// Ops is the op log in the order this vault appended it, read inside the transaction.
+func (t *Tx) Ops(ctx context.Context) ([]Op, error) { return t.loadOps(ctx) }
+
+func (o ops) writeDevice(ctx context.Context, dev Device, keys DeviceKeys) error {
+	sealedExchange, err := o.seal(deviceKeySlot(metaDeviceX25519Key), base64.StdEncoding.EncodeToString(keys.X25519.Bytes()))
+	if err != nil {
+		return err
+	}
+	sealedSign, err := o.seal(deviceKeySlot(metaDeviceEdKey), base64.StdEncoding.EncodeToString(keys.Ed25519.Seed()))
 	if err != nil {
 		return err
 	}
 	for key, value := range map[string]string{
-		metaDeviceID:        newUUID(),
-		metaDeviceX25519:    base64.StdEncoding.EncodeToString(exchange.PublicKey().Bytes()),
-		metaDeviceEd25519:   base64.StdEncoding.EncodeToString(signPublic),
+		metaDeviceID:        dev.ID,
+		metaDeviceX25519:    base64.StdEncoding.EncodeToString(dev.X25519Public),
+		metaDeviceEd25519:   base64.StdEncoding.EncodeToString(dev.Ed25519Public),
 		metaDeviceX25519Key: sealedExchange,
 		metaDeviceEdKey:     sealedSign,
 	} {

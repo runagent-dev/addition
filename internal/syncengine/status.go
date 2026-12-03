@@ -2,10 +2,12 @@ package syncengine
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/syncrypto"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
@@ -19,6 +21,8 @@ const (
 	RolePending = "pending"
 	RoleJoining = "joining"
 	RoleRemoved = "removed"
+	// RoleMoved is a device of a group that moved to another mailbox: it rejoins there.
+	RoleMoved = "moved"
 )
 
 type DeviceStatus struct {
@@ -55,6 +59,15 @@ type Status struct {
 	Refused     int        `json:"refused_ops"`
 	// Removals are the changes on the line that removed devices (removes and takeovers), oldest first.
 	Removals []Removal `json:"removals"`
+	// Moved is where the group moved, once it did.
+	Moved *membership.Moved `json:"moved,omitempty"`
+	// LeftBehind counts ops of other devices from a group this vault moved from that the new group does not
+	// carry: kept on this device, no longer applied.
+	LeftBehind int `json:"left_behind,omitempty"`
+	// PastRemovals are removals of groups this vault moved from: what their devices could read still needs rotating.
+	PastRemovals []PastRemoval `json:"past_removals,omitempty"`
+	// MovePending is a mailbox move this device left unfinished.
+	MovePending string `json:"move_pending,omitempty"`
 }
 
 // Removal is one change that removed devices that held the group key: the rotation list is taken per removal.
@@ -95,6 +108,23 @@ type Readable struct {
 	Connections map[string]string
 	// Clients maps root NUL client id to every such op that set it.
 	Clients map[string][]OpRef
+	// ClientSecrets maps root NUL client id to the fingerprint of every secret those ops set: what a rotation
+	// item compares, so it outlives the ops themselves.
+	ClientSecrets map[string][]string
+}
+
+// ClientFingerprint names a client secret without holding it.
+func ClientFingerprint(clientID, secret string) string {
+	return syncrypto.Hash("addition-client-secret/v1", []byte(clientID+"\x00"+secret))
+}
+
+// PastRemoval is a removal of a group this vault moved from, with what its devices could read, kept when the
+// vault switched groups so the rotation list still has it.
+type PastRemoval struct {
+	Group    string   `json:"group"`
+	Change   string   `json:"change"`
+	Devices  []string `json:"devices"`
+	Readable Readable `json:"readable"`
 }
 
 // OpRef names an op in the log.
@@ -106,13 +136,13 @@ type OpRef struct {
 // Readable computes what r's removed devices could read from the ops this device holds. Ops sealed only
 // after the removal, under a newer epoch, never count, however late this device learns of them.
 func (e *Engine) Readable(ctx context.Context, r Removal) (Readable, error) {
-	out := Readable{Connections: map[string]string{}, Clients: map[string][]OpRef{}}
+	out := Readable{Connections: map[string]string{}, Clients: map[string][]OpRef{}, ClientSecrets: map[string][]string{}}
 	held, err := heldCandidates(ctx, e.store)
 	if err != nil {
 		return out, err
 	}
 	for _, c := range held {
-		if c.header.Epoch > r.Held && !slices.Contains(r.Devices, c.header.Device) {
+		if c.header.Group != r.change.Group || c.header.Epoch > r.Held && !slices.Contains(r.Devices, c.header.Device) {
 			continue
 		}
 		switch {
@@ -121,6 +151,16 @@ func (e *Engine) Readable(ctx context.Context, r Removal) (Readable, error) {
 		case c.Kind == string(vault.OpClient):
 			key := c.Provider + "\x00" + c.ClientID
 			out.Clients[key] = append(out.Clients[key], OpRef{Author: c.header.Device, Seq: c.header.Seq})
+			op, found, err := e.store.OpAt(ctx, c.header.Device, c.header.Seq)
+			if err != nil {
+				return out, err
+			}
+			var f vault.ClientFields
+			if found && json.Unmarshal(op.Body.Fields, &f) == nil {
+				if fp := ClientFingerprint(f.ClientID, f.ClientSecret); !slices.Contains(out.ClientSecrets[key], fp) {
+					out.ClientSecrets[key] = append(out.ClientSecrets[key], fp)
+				}
+			}
 		}
 	}
 	return out, nil
@@ -143,6 +183,20 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st := Status{Group: cfg.Group, Device: id.device.ID, Mailbox: cfg.Location, Membership: head.Seq, Epoch: head.Epoch,
 		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removalsOf(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
+	st.Moved = head.Moved
+	var left []leftBehind
+	if _, err := getJSON(ctx, e.store, keyLeftBehind, &left); err != nil {
+		return st, err
+	}
+	st.LeftBehind = len(left)
+	if _, err := getJSON(ctx, e.store, keyPastRemovals, &st.PastRemovals); err != nil {
+		return st, err
+	}
+	if plan, found, err := loadMovePlan(ctx, e.store); err != nil {
+		return st, err
+	} else if found {
+		st.MovePending = plan.Location
+	}
 	if !cfg.LastPull.IsZero() {
 		t := cfg.LastPull
 		st.LastPull = &t
@@ -201,6 +255,8 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 func roleOf(head membership.State, me string, cfg Config) string {
 	m, member := head.Member(me)
 	switch {
+	case head.Moved != nil && cfg.Joining == nil:
+		return RoleMoved
 	case member && head.Primary == me:
 		return RolePrimary
 	case member && m.Status == membership.Confirmed:

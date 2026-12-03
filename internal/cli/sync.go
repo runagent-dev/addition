@@ -22,11 +22,12 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 		Use:   "sync",
 		Short: "Push this device's changes and pull everyone else's, now",
 		Long: "Encrypted sync between your own devices through a mailbox they share: a folder that Syncthing,\n" +
-			"Dropbox or a shared disk moves between them. The mailbox holds only signed, sealed blobs and never\n" +
+			"Dropbox or a shared disk moves between them, `addition mailbox serve` on one of your machines\n" +
+			"(https://…), or an S3-compatible bucket (s3://…). The mailbox holds only signed, sealed blobs and never\n" +
 			"sees a token, an account or a provider. `addition sync` with no subcommand pushes and pulls now;\n" +
 			"other commands do it on their own (push after a write, pull before reading accounts).\n\n" +
 			"Setting up and changing membership needs a person at a terminal: sync init, invite, join, approve,\n" +
-			"remove, primary, pick and rotate. Status, devices and conflicts print JSON.",
+			"remove, primary, pick, rotate and move. Status, devices and conflicts print JSON.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			report, err := s.SyncNow(cmd.Context())
@@ -37,25 +38,64 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newSyncInitCmd(s), newSyncInviteCmd(s), newSyncJoinCmd(s), newSyncApproveCmd(s), newSyncRemoveCmd(s),
-		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s), newSyncRotateCmd(s))
+		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s), newSyncRotateCmd(s), newSyncMoveCmd(s))
 	return cmd
 }
 
 func newSyncInitCmd(s *service.Service) *cobra.Command {
-	var location string
+	var o service.MailboxOptions
 	cmd := &cobra.Command{
-		Use:   "init --mailbox <folder>",
+		Use:   "init --mailbox <folder | https://… | s3://bucket/prefix?region=…>",
 		Short: "Turn sync on with this device as the primary; shows the recovery kit once (human only)",
-		Args:  noArgs,
+		Long: "The mailbox is a folder your machines share, `addition mailbox serve` on one of your machines (it asks\n" +
+			"for the setup code that command printed), or an S3-compatible bucket: s3://bucket[/prefix]?region=…, with\n" +
+			"&endpoint=https://… for MinIO, R2 or B2 and &style=path|virtual. A bucket's credentials are this device's\n" +
+			"own: from --s3-credentials, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or the terminal. They are kept\n" +
+			"sealed in the vault and never sync.",
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			out, err := s.SyncInit(cmd.Context(), location)
+			out, err := s.SyncInit(cmd.Context(), o)
 			if err != nil {
 				return err
 			}
 			return writeJSON(cmd.OutOrStdout(), out)
 		},
 	}
-	cmd.Flags().StringVar(&location, "mailbox", "", "a folder your machines share (Syncthing, Dropbox, a shared disk)")
+	cmd.Flags().StringVar(&o.Mailbox, "mailbox", "", "a shared folder, an https:// mailbox serve, or an s3:// bucket")
+	addBucketFlags(cmd, &o)
+	return cmd
+}
+
+func addBucketFlags(cmd *cobra.Command, o *service.MailboxOptions) {
+	cmd.Flags().StringVar(&o.S3Credentials, "s3-credentials", "", "an AWS shared-credentials file with this device's bucket credentials")
+	cmd.Flags().StringVar(&o.S3Profile, "s3-profile", "", "the profile to read from --s3-credentials (default: default)")
+}
+
+func newSyncMoveCmd(s *service.Service) *cobra.Command {
+	var o service.MoveOptions
+	cmd := &cobra.Command{
+		Use:   "move <new mailbox> | --resume | --abandon",
+		Short: "Move the group to another mailbox; shows a new recovery kit once (primary, human only)",
+		Long: "Pulls the old mailbox, creates a new group in the new one from this device's copy (a new group id,\n" +
+			"this device as primary and only member, a new recovery kit), then ends the old group with a signed\n" +
+			"moved change. Every other device then rejoins with `addition sync invite`/`approve` here and\n" +
+			"`addition sync join` there, and re-publishes what it wrote meanwhile. A move interrupted before the\n" +
+			"moved change is finished with --resume or undone with --abandon.",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 {
+				o.Mailbox = args[0]
+			}
+			out, err := s.SyncMove(cmd.Context(), o)
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), out)
+		},
+	}
+	cmd.Flags().BoolVar(&o.Resume, "resume", false, "finish a move an earlier run left unfinished")
+	cmd.Flags().BoolVar(&o.Abandon, "abandon", false, "undo a move whose moved change is not published yet")
+	addBucketFlags(cmd, &o.MailboxOptions)
 	return cmd
 }
 
@@ -77,11 +117,12 @@ func newSyncInviteCmd(s *service.Service) *cobra.Command {
 func newSyncJoinCmd(s *service.Service) *cobra.Command {
 	var o service.JoinOptions
 	cmd := &cobra.Command{
-		Use:   "join --mailbox <folder> [--recovery] [--key-file]",
+		Use:   "join [--mailbox <where>] [--recovery] [--key-file]",
 		Short: "Join a sync group with an invite code, or take it back with the recovery kit (human only)",
 		Long: "Asks for the invite code at the terminal, posts a join request, and waits for the primary's\n" +
 			"`addition sync approve`; both screens then show the same words. Run it again to continue a join\n" +
 			"that is still waiting. --recovery asks for the recovery kit instead, for when no device is left.\n" +
+			"An invite for a network mailbox or a bucket carries its address; a folder needs this machine's path to it.\n" +
 			"A machine with no vault gets one first, as `addition init` makes (--key-file likewise).",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -92,7 +133,8 @@ func newSyncJoinCmd(s *service.Service) *cobra.Command {
 			return writeJSON(cmd.OutOrStdout(), out)
 		},
 	}
-	cmd.Flags().StringVar(&o.Mailbox, "mailbox", "", "this machine's path to the shared mailbox folder")
+	cmd.Flags().StringVar(&o.Mailbox, "mailbox", "", "this machine's path to the shared mailbox folder (or the mailbox address)")
+	addBucketFlags(cmd, &o.MailboxOptions)
 	cmd.Flags().BoolVar(&o.Recovery, "recovery", false, "take the group over with the recovery kit")
 	cmd.Flags().BoolVar(&o.KeyFile, "key-file", false, "when this creates the vault, keep its master key in a 0600 file")
 	return cmd

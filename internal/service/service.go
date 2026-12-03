@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -102,6 +103,9 @@ type Service struct {
 	syncOn atomic.Bool
 	// syncFailed records that a sync step around this command could not reach the mailbox.
 	syncFailed atomic.Bool
+	// givenBucket is the bucket credentials this command was given explicitly (--s3-credentials), by location:
+	// for this command they win over the environment.
+	givenBucket sync.Map
 }
 
 // New returns a Service over d, filling unset limits with their defaults.

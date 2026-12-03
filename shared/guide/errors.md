@@ -36,17 +36,17 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `access-denied`, `authorization-error` | 4 | Cancelled or refused; ask, then retry `connect` |
 | `token-exchange-rejected`, `identity-rejected`, `revoke-rejected`, `refresh-rejected` | 4 or 5 | Provider refused; check the OAuth client, reconnect |
 | `upstream-error`, `unsupported-encoding` | 4 or 5 | Read the body on stdout; a compressed response is withheld |
-| `network`, `credential-echo` | 5 | Retry later |
+| `network`, `credential-echo`, `mailbox-busy`, `mailbox-full`, `mailbox-incomplete`, `mailbox-unreachable`, `mailbox-error` | 5 | Retry later |
 | `interrupted`, `output`, `internal`, `catalog`, `guide`, `vault`, `bundle` | 1 | A `call` was cancelled, stdout was unwritable, or a bug: reinstall; `addition doctor` shows what is wrong |
 | `log-unavailable` | 1 | Nothing was sent; retry |
 | `ui-unavailable` | 1 | `addition ui` could not start or reach its server; the user retries it |
 | `vault-busy` | 1 | Another process holds the vault. A request may already have gone out (a renewal after a 401 can hit this): ask the user to check `addition log` before retrying a write |
 | `log-tampered` | 1 | The call log was changed outside addition: tell the user |
 | `not-initialized` | 2 | `addition init` |
-| `sync-not-configured`, `sync-configured`, `no-mailbox`, `no-chain`, `invalid-invite`, `invalid-recovery-key`, `not-pending`, `not-accepted`, `unknown-device`, `unknown-record`, `already-home`, `membership-moved`, `mailbox-in-data-dir` | 2 | `addition sync status` |
+| `sync-not-configured`, `sync-configured`, `no-mailbox`, `no-chain`, `invalid-invite`, `invalid-recovery-key`, `not-pending`, `not-accepted`, `unknown-device`, `unknown-record`, `already-home`, `membership-moved`, `mailbox-in-data-dir`, `invalid-mailbox`, `no-mailbox-credentials`, `no-move`, `move-in-progress`, `move-published` | 2 | `addition sync status` |
 | `mailbox-timeout`, `sync` | 5, 1 | Retry `addition sync` |
 | `revoke-failed`, `revocation-in-progress`, `rotate-in-progress` | 5, 2, 2 | The user's `sync rotate` is not done; retry |
-| `human-only`, `no-terminal`, `pairing-changed`, `not-primary`, `membership-halted`, `not-a-member`, `wrong-recovery-key`, `words-mismatch` | 6 | Only a person at a terminal may run this: give the user the command |
+| `human-only`, `no-terminal`, `pairing-changed`, `not-primary`, `membership-halted`, `not-a-member`, `wrong-recovery-key`, `words-mismatch`, `mailbox-denied` | 6 | Only a person at a terminal may run this: give the user the command |
 | `wrong-passphrase`, `bad-bundle`, `weak-passphrase`, `passphrase-mismatch`, `no-passphrase`, `bundle-too-large` | 2 | `addition guide vault` |
 | `import-conflict` | 2 | `--skip-existing` or `--replace` (`addition guide vault`) |
 | `unknown-account`, `unknown-call` | 2 | No such account or logged call |

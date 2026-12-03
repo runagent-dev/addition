@@ -30,6 +30,8 @@ const (
 	Remove   Kind = "remove"
 	Handover Kind = "handover"
 	Takeover Kind = "takeover"
+	// Move is the last change of a group: it names the group that continues it in another mailbox.
+	Move Kind = "move"
 )
 
 const (
@@ -85,6 +87,12 @@ type EpochKeys struct {
 	Envelopes  []Envelope `json:"envelopes"`
 }
 
+// Moved is where a group moved: the new group's id and its mailbox location.
+type Moved struct {
+	Group   string `json:"group"`
+	Mailbox string `json:"mailbox"`
+}
+
 // AcceptRef is the pending device's acceptance a confirm requires: its hash and signature.
 type AcceptRef struct {
 	Hash      string `json:"hash"`
@@ -113,6 +121,7 @@ type Change struct {
 	Seen      []Position `json:"seen,omitempty"`
 	Keys      *EpochKeys `json:"keys,omitempty"`
 	Envelopes []Envelope `json:"envelopes,omitempty"`
+	Moved     *Moved     `json:"moved,omitempty"`
 	Signer    string     `json:"signer"`
 	Signature []byte     `json:"sig,omitempty"`
 	// RecoverySignature is the recovery key's, on the create only.

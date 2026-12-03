@@ -77,6 +77,24 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrHeadMoved, "membership-moved", ExitUsage},
 	{syncengine.ErrPairingChanged, "pairing-changed", ExitPolicyDenied},
 	{mailbox.ErrNoFolder, "no-mailbox", ExitUsage},
+	{mailbox.ErrDenied, "mailbox-denied", ExitPolicyDenied},
+	{mailbox.ErrBusy, "mailbox-busy", ExitUpstreamServer},
+	{mailbox.ErrFull, "mailbox-full", ExitUpstreamServer},
+	{mailbox.ErrInsecureMailbox, "invalid-mailbox", ExitUsage},
+	{mailbox.ErrBadLocation, "invalid-mailbox", ExitUsage},
+	{mailbox.ErrBadS3Location, "invalid-mailbox", ExitUsage},
+	{mailbox.ErrNoS3Credentials, "no-mailbox-credentials", ExitUsage},
+	{syncengine.ErrNoMailboxCredentials, "no-mailbox-credentials", ExitUsage},
+	{syncengine.ErrMoveInProgress, "move-in-progress", ExitUsage},
+	{syncengine.ErrNoMove, "no-move", ExitUsage},
+	{syncengine.ErrMovePublished, "move-published", ExitUsage},
+	{syncengine.ErrMoveSuperseded, "membership-moved", ExitUsage},
+	{syncengine.ErrMoveBusy, "move-in-progress", ExitUsage},
+	{syncengine.ErrMoveTakenOver, "membership-moved", ExitUsage},
+	{syncengine.ErrMoveOverruled, "membership-moved", ExitUsage},
+	{mailbox.ErrUnreachable, "mailbox-unreachable", ExitUpstreamServer},
+	{mailbox.ErrUpstream, "mailbox-error", ExitUpstreamServer},
+	{syncengine.ErrIncomplete, "mailbox-incomplete", ExitUpstreamServer},
 }
 
 func syncError(err error) *Error {
@@ -108,13 +126,12 @@ type syncSession struct {
 func (ss *syncSession) Close() { _ = ss.store.Close() }
 
 func (s *Service) newEngine(ctx context.Context, c *catalog.Catalog, st *vault.Store, location string) (*syncengine.Engine, error) {
-	open := s.d.OpenMailbox
-	if open == nil {
-		open = func(ctx context.Context, location string) (mailbox.Mailbox, error) {
-			return mailbox.OpenFolderContext(ctx, location)
-		}
-	}
-	box, err := open(ctx, location)
+	return s.newEngineWith(ctx, c, st, location, "")
+}
+
+// newEngineWith is newEngine with a `mailbox serve` setup code, for creating a group there.
+func (s *Service) newEngineWith(ctx context.Context, c *catalog.Catalog, st *vault.Store, location, setup string) (*syncengine.Engine, error) {
+	box, err := s.openMailbox(ctx, st, location, setup)
 	if err != nil {
 		return nil, err
 	}
@@ -269,11 +286,14 @@ type SyncInitResult struct {
 
 // SyncInit creates a sync group with this device as its primary, for a person at a terminal: the
 // recovery kit is shown there once, before anything is written.
-func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResult, error) {
+func (s *Service) SyncInit(ctx context.Context, o MailboxOptions) (*SyncInitResult, error) {
 	if err := s.RequireHuman("sync init"); err != nil {
 		return nil, err
 	}
-	location, err := s.mailboxFolder(ctx, location)
+	if o.Mailbox == "" {
+		return nil, usageError("name the mailbox with --mailbox <where>: a folder your machines share, an https:// `mailbox serve`, or s3://bucket")
+	}
+	location, err := s.mailboxLocation(ctx, o.Mailbox)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +319,11 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 		}
 		return nil, syncError(err)
 	}
-	eng, err := s.newEngine(ctx, c, st, location)
+	setup, err := s.prepareMailbox(ctx, tty, st, o, location, true)
+	if err != nil {
+		return nil, err
+	}
+	eng, err := s.newEngineWith(ctx, c, st, location, setup)
 	if err != nil {
 		return nil, syncError(err)
 	}
@@ -309,9 +333,9 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 	}
 	showKit := func(group string) error {
 		if _, err := fmt.Fprintf(tty, "Sync is on. Your recovery kit, shown once; keep it apart from your machines:\n\n"+
-			"    Recovery key:  %s\n    Group id:      %s\n    Mailbox:       folder %s\n\n"+
+			"    Recovery key:  %s\n    Group id:      %s\n    Mailbox:       %s\n\n"+
 			"With it, `addition sync primary --take` (or `addition sync join --recovery` on a new machine) brings the group back.\n",
-			rk.Text(), group, location); err != nil {
+			rk.Text(), group, mailboxText(location)); err != nil {
 			return &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the recovery kit on the terminal; sync was not turned on"}
 		}
 		return nil
@@ -328,6 +352,17 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 
 // mailboxFolder resolves the mailbox folder and refuses one that nests with the data dir either way, symlinks
 // resolved: the folder tool would carry the vault, or the vault would hold the shared folder.
+// mailboxText is how a location is shown to a person.
+func mailboxText(location string) string {
+	if location == syncengine.MailboxFolder {
+		return "a shared folder"
+	}
+	if mailbox.KindOf(location) == mailbox.KindFolder {
+		return "folder " + location
+	}
+	return location
+}
+
 func (s *Service) mailboxFolder(ctx context.Context, location string) (string, error) {
 	if location == "" {
 		return "", usageError("name the mailbox folder with --mailbox <path>: a folder your machines share")
@@ -404,8 +439,12 @@ func (s *Service) SyncInvite(ctx context.Context) (*InviteResult, error) {
 	if err != nil {
 		return nil, syncError(err)
 	}
-	if _, err := fmt.Fprintf(tty, "Invite code (one use, valid until %s):\n\n    %s\n\nOn the new device run `addition sync join --mailbox <its path to the folder>` and type it there.\n",
-		inv.Expires.Local().Format(time.Kitchen), inv.Code); err != nil {
+	join := "`addition sync join`"
+	if mailbox.KindOf(ss.config.Location) == mailbox.KindFolder {
+		join = "`addition sync join --mailbox <its path to the folder>`"
+	}
+	if _, err := fmt.Fprintf(tty, "Invite code (one use, valid until %s):\n\n    %s\n\nOn the new device run %s and type it there.\n",
+		inv.Expires.Local().Format(time.Kitchen), inv.Code, join); err != nil {
 		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not show the invite code on the terminal"}
 	}
 	return &InviteResult{ExpiresAt: inv.Expires}, nil
@@ -413,7 +452,7 @@ func (s *Service) SyncInvite(ctx context.Context) (*InviteResult, error) {
 
 // JoinOptions are `sync join`'s flags.
 type JoinOptions struct {
-	Mailbox  string
+	MailboxOptions
 	Recovery bool
 	KeyFile  bool
 }
@@ -443,9 +482,14 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 	if err := s.RequireHuman("sync join"); err != nil {
 		return nil, err
 	}
-	location, err := s.mailboxFolder(ctx, o.Mailbox)
-	if err != nil {
-		return nil, err
+	location := ""
+	if o.Mailbox != "" {
+		var err error
+		if location, err = s.mailboxLocation(ctx, o.Mailbox); err != nil {
+			return nil, err
+		}
+	} else if o.Recovery {
+		return nil, usageError("name the mailbox with --mailbox <where>: the recovery kit shows it")
 	}
 	tty, closeTTY, err := s.terminal()
 	if err != nil {
@@ -466,11 +510,14 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 	defer st.Close()
 	ctx, cancel := s.commandContext(ctx, true)
 	defer cancel()
-	eng, err := s.newEngine(ctx, c, st, location)
-	if err != nil {
-		return nil, syncError(err)
-	}
 	if o.Recovery {
+		if _, err := s.prepareMailbox(ctx, tty, st, o.MailboxOptions, location, false); err != nil {
+			return nil, err
+		}
+		eng, err := s.newEngine(ctx, c, st, location)
+		if err != nil {
+			return nil, syncError(err)
+		}
 		return s.recoverJoin(ctx, tty, eng, location)
 	}
 	cfg, found, err := syncengine.LoadConfig(ctx, st)
@@ -478,42 +525,78 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, syncError(err)
 	}
 	if found && cfg.Joining != nil {
+		givenHere := location == "" || location == cfg.Location                                   // credentials go only to the mailbox they were given for
+		if mailbox.KindOf(cfg.Location) == mailbox.KindS3 && o.S3Credentials != "" && givenHere { // a file given now wins, and is kept
+			if _, err := s.prepareMailbox(ctx, tty, st, o.MailboxOptions, cfg.Location, false); err != nil {
+				return nil, err
+			}
+		}
+		// The waiting join is judged where it was made: its invite token goes to no other mailbox.
+		eng, err := s.newEngine(ctx, c, st, cfg.Location)
+		if err != nil {
+			return nil, syncError(err)
+		}
 		stale, err := eng.StaleJoin(ctx)
 		if err != nil {
 			return nil, syncError(err)
 		}
-		if stale {
-			_, _ = fmt.Fprintln(tty, "The earlier join request expired or was cancelled; type a new invite code.")
-			if err := eng.AbandonJoin(ctx); err != nil {
-				return nil, syncError(err)
+		if !stale {
+			if location != "" && location != cfg.Location {
+				return nil, &Error{Code: "usage", Exit: ExitUsage, Message: "this device's join is waiting on " + mailboxText(cfg.Location) +
+					"; run `addition sync join` without --mailbox to continue it there"}
 			}
-			found = false
+			return s.continueJoin(ctx, tty, eng)
 		}
-	}
-	if !found || cfg.Joining == nil {
-		if found {
-			if _, err := eng.Pull(ctx); err != nil { // the mailbox, not the cached chain, says whether this device was removed
-				return nil, syncError(err)
-			}
-			if role, err := roleOf(ctx, eng); err != nil || role != syncengine.RoleRemoved {
-				return nil, syncError(syncengine.ErrConfigured)
-			}
-		}
-		_, _ = fmt.Fprint(tty, "Invite code: ")
-		code, err := s.d.Prompter.ReadSecret()
-		if err != nil {
-			return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not read the invite code"}
-		}
-		if err := eng.RequestJoin(ctx, code, location); err != nil {
+		_, _ = fmt.Fprintln(tty, "The earlier join request expired or was cancelled, or the group moved; type a new invite code from the primary.")
+		if err := eng.AbandonJoin(ctx); err != nil {
 			return nil, syncError(err)
 		}
+		found = false
+		if o.Mailbox == "" {
+			location = ""
+		}
+	}
+	if found {
+		eng, err := s.newEngine(ctx, c, st, cfg.Location)
+		if err != nil {
+			return nil, syncError(err)
+		}
+		ready, err := eng.ReadyToRejoin(ctx)
+		if err != nil {
+			return nil, syncError(err)
+		}
+		if !ready {
+			return nil, syncError(syncengine.ErrConfigured)
+		}
+	}
+	_, _ = fmt.Fprint(tty, "Invite code: ")
+	code, err := s.d.Prompter.ReadSecret()
+	if err != nil {
+		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not read the invite code"}
+	}
+	if location == "" {
+		named, err := syncengine.InviteLocation(code)
+		if err != nil {
+			return nil, syncError(err)
+		}
+		if named == "" {
+			return nil, usageError("this invite is for a folder mailbox: run `addition sync join --mailbox <this machine's path to the folder>`")
+		}
+		if location, err = s.mailboxLocation(ctx, named); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := s.prepareMailbox(ctx, tty, st, o.MailboxOptions, location, false); err != nil {
+		return nil, err
+	}
+	eng, err := s.newEngine(ctx, c, st, location)
+	if err != nil {
+		return nil, syncError(err)
+	}
+	if err := eng.RequestJoin(ctx, code, location); err != nil {
+		return nil, syncError(err)
 	}
 	return s.continueJoin(ctx, tty, eng)
-}
-
-func roleOf(ctx context.Context, eng *syncengine.Engine) (string, error) {
-	st, err := eng.Status(ctx)
-	return st.Role, err
 }
 
 func (s *Service) continueJoin(ctx context.Context, tty io.Writer, eng *syncengine.Engine) (*PairingState, error) {
@@ -962,6 +1045,12 @@ func statusWarnings(st syncengine.Status, out *SyncStatusResult) []string {
 	}
 	if st.Role == syncengine.RoleRemoved {
 		w = append(w, "this device was removed from the group; ask the primary for an invite and run `addition sync join`")
+	}
+	if st.Role == syncengine.RoleMoved && st.Moved != nil {
+		w = append(w, "the group moved to "+mailboxText(st.Moved.Mailbox)+"; ask the primary for an invite and run `addition sync join` (changes made here since wait for that)")
+	}
+	if st.MovePending != "" {
+		w = append(w, "a move to "+mailboxText(st.MovePending)+" is unfinished; run `addition sync move --resume`, or `--abandon` to undo it")
 	}
 	for _, d := range st.Devices {
 		if d.Stale {

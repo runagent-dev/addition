@@ -3,7 +3,11 @@ package syncengine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/mailbox"
 
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -32,11 +36,12 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !res.Head().Confirmed(id.device.ID) {
-		return 0, nil
+	if !res.Head().Confirmed(id.device.ID) || res.Head().Moved != nil {
+		return 0, nil // a group that moved takes no more writes: they wait for the rejoin
 	}
-	if err := e.sealNewOps(ctx, cfg, id); err != nil {
-		return 0, err
+	moved, err := e.sealNewOps(ctx, cfg, id)
+	if err != nil || moved {
+		return 0, err // a move found under the lock: nothing more goes to the old mailbox, sealed before or not
 	}
 	if err := e.noteExposure(ctx, res); err != nil { // before the upload, whatever becomes of it
 		return 0, err
@@ -44,12 +49,13 @@ func (e *Engine) Push(ctx context.Context) (int, error) {
 	return e.upload(ctx, cfg, id.device.ID)
 }
 
-func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error {
+// sealNewOps seals this device's new ops; moved reports that the head, read under the writer lock, is a move.
+func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) (moved bool, err error) {
 	me := id.device.ID
 	if e.beforeSeal != nil {
 		e.beforeSeal()
 	}
-	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+	err = e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		c, err := loadChain(ctx, tx)
 		if err != nil {
 			return err
@@ -59,8 +65,9 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 			return err
 		}
 		head := res.Head()
-		if !head.Confirmed(me) {
-			return nil
+		moved = head.Moved != nil
+		if !head.Confirmed(me) || moved {
+			return nil // a group that moved takes no op sealed on its move: they wait for the rejoin
 		}
 		gk, ok := e.groupKeys(res, id)[head.Epoch]
 		if !ok {
@@ -74,7 +81,7 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 		if err != nil {
 			return err
 		}
-		gossip, err := gossipOf(ctx, tx, me)
+		gossip, err := gossipOf(ctx, tx, cfg.Group, me)
 		if err != nil {
 			return err
 		}
@@ -112,10 +119,11 @@ func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error 
 		}
 		return nil
 	})
+	return moved, err
 }
 
 // gossipOf is the newest accepted header of every other device, each signed by its own device.
-func gossipOf(ctx context.Context, tx *vault.Tx, me string) ([]SignedHeader, error) {
+func gossipOf(ctx context.Context, tx *vault.Tx, group, me string) ([]SignedHeader, error) {
 	latest, err := tx.LatestSyncHeaders(ctx)
 	if err != nil {
 		return nil, err
@@ -129,7 +137,9 @@ func gossipOf(ctx context.Context, tx *vault.Tx, me string) ([]SignedHeader, err
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, signed)
+		if signed.Header.Group == group { // a group this vault left before a move is nobody's business here
+			out = append(out, signed)
+		}
 	}
 	return out, nil
 }
@@ -154,15 +164,40 @@ func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error)
 	}
 	sent := 0
 	for _, entry := range pending {
-		if _, err := e.box.Put(ctx, cfg.Group, entry.Blob); err != nil {
+		if err := e.putPatiently(ctx, cfg.Group, entry.Blob); err != nil {
 			return sent, err
 		}
 		if err := e.store.MarkUploaded(ctx, cfg.Group, me, entry.Seq); err != nil {
 			return sent, err
 		}
+		if err := e.store.MarkBlobSeen(ctx, entry.Name); err != nil { // its own op: never fetched back
+			return sent, err
+		}
 		sent++
 	}
 	return sent, nil
+}
+
+// busyBackoff is the first wait after a mailbox says it is limiting this device; each next one doubles.
+var busyBackoff = 250 * time.Millisecond
+
+// putPatiently uploads a blob, waiting out a mailbox's rate limit a few times within ctx.
+func (e *Engine) putPatiently(ctx context.Context, group string, blob []byte) error {
+	wait := busyBackoff
+	for attempt := 0; ; attempt++ {
+		_, err := e.box.Put(ctx, group, blob)
+		if !errors.Is(err, mailbox.ErrBusy) || attempt == 3 {
+			return err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		wait *= 2
+	}
 }
 
 // Unpushed counts this device's ops not yet acknowledged by the mailbox.

@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base32"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -19,7 +22,8 @@ import (
 // InviteLifetime is how long an invite code works.
 const InviteLifetime = 15 * time.Minute
 
-const inviteVersion = 1
+// inviteVersion is the invite code format written; version 1 had no expiry and is still read.
+const inviteVersion = 2
 
 // Invite is a one-time code the primary shows only on its terminal.
 type Invite struct {
@@ -37,7 +41,9 @@ type storedInvite struct {
 type inviteCode struct {
 	group, head string
 	secret      []byte
-	location    string
+	// expires is when the invite stops working; zero for a version 1 code, which does not say.
+	expires  time.Time
+	location string
 }
 
 var codeText = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -48,6 +54,7 @@ func (c inviteCode) text() string {
 	raw := append([]byte{inviteVersion}, group...)
 	raw = append(raw, head...)
 	raw = append(raw, c.secret...)
+	raw = binary.BigEndian.AppendUint64(raw, uint64(c.expires.Unix()))
 	raw = append(raw, c.location...)
 	encoded := codeText.EncodeToString(raw)
 	var b strings.Builder
@@ -63,10 +70,23 @@ func (c inviteCode) text() string {
 func parseInvite(typed string) (inviteCode, error) {
 	clean := strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\n", "", "\r", "", "\t", "").Replace(typed))
 	raw, err := codeText.DecodeString(clean)
-	if err != nil || len(raw) < 81 || raw[0] != inviteVersion {
+	if err != nil || len(raw) < 81 {
 		return inviteCode{}, ErrInvite
 	}
-	return inviteCode{group: hex.EncodeToString(raw[1:33]), head: hex.EncodeToString(raw[33:65]), secret: raw[65:81], location: string(raw[81:])}, nil
+	code := inviteCode{group: hex.EncodeToString(raw[1:33]), head: hex.EncodeToString(raw[33:65]), secret: raw[65:81]}
+	switch raw[0] {
+	case 1:
+		code.location = string(raw[81:])
+	case 2:
+		if len(raw) < 89 {
+			return inviteCode{}, ErrInvite
+		}
+		code.expires = time.Unix(int64(binary.BigEndian.Uint64(raw[81:89])), 0).UTC()
+		code.location = string(raw[89:])
+	default:
+		return inviteCode{}, ErrInvite
+	}
+	return code, nil
 }
 
 func inviteID(secret []byte) string {
@@ -114,6 +134,12 @@ func (e *Engine) asPrimary(ctx context.Context) (Config, membership.Resolution, 
 	if res.Halt != nil {
 		return cfg, res, id, ErrHalted
 	}
+	if pending, err := movePending(ctx, e.store); err != nil || pending {
+		if err == nil {
+			err = ErrMoveInProgress
+		}
+		return cfg, res, id, err
+	}
 	return cfg, res, id, nil
 }
 
@@ -139,7 +165,15 @@ func (e *Engine) Invite(ctx context.Context) (Invite, error) {
 	if err != nil {
 		return Invite{}, err
 	}
-	code := inviteCode{group: cfg.Group, head: res.Head().Head, secret: secret}
+	if r, ok := e.box.(mailbox.InviteRegistrar); ok {
+		if err := r.RegisterInvite(ctx, cfg.Group, mailbox.TokenHash(mailbox.InviteToken(secret)), stored.Expires); err != nil {
+			return Invite{}, err
+		}
+	}
+	code := inviteCode{group: cfg.Group, head: res.Head().Head, secret: secret, expires: stored.Expires}
+	if label := res.Head().Mailbox; label != MailboxFolder {
+		code.location = label
+	}
 	return Invite{Code: code.text(), Expires: stored.Expires}, nil
 }
 
@@ -169,14 +203,32 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if err != nil {
 		return err
 	}
+	stored, _ := loadChain(ctx, e.store)
 	if found && cfg.Group != invite.group {
-		return ErrConfigured
+		// A group that moved, once or more since this device last read it, takes it to whichever group a person
+		// pairs it with now: the words compared on both screens are what binds the two.
+		if moved, err := e.movedTo(ctx, cfg); err != nil || moved == nil {
+			return ErrConfigured
+		}
 	}
+	// A chain of another group (one this device moved from, or a join it gave up) says nothing about this one,
+	// and the keys it listed this device under stay there: the device joins under a new id.
+	otherGroup := len(stored.changes) > 0 && stored.changes[0].Hash() != invite.group
+	var past []PastRemoval
+	if otherGroup {
+		if found { // what the group this device leaves removed, with what its devices could read, stays listed
+			if past, err = e.pastRemovals(ctx); err != nil {
+				return err
+			}
+		}
+		stored = chain{}
+	}
+	e.inviteToken = mailbox.InviteToken(invite.secret)
+	defer func() { e.inviteToken = nil }()
 	changes, _, err := e.readChanges(ctx, invite.group)
 	if err != nil {
 		return err
 	}
-	stored, _ := loadChain(ctx, e.store)
 	res, err := membership.Resolve(invite.group, append(stored.changes, changes...), stored.head)
 	if err != nil {
 		return ErrNoChain
@@ -194,11 +246,17 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	}
 	req := JoinRequest{Group: invite.group, Invite: inviteID(invite.secret)}
 	var formerKey ed25519.PrivateKey
+	var pending pendingJoin
+	if found, err := getJSON(ctx, e.store, keyJoinPending, &pending); err != nil {
+		return err
+	} else if found && pending.Group == invite.group && pending.Invite == req.Invite {
+		return e.sendJoin(ctx, invite, location, otherGroup, res, pending.Blob, past) // the very request a lost answer may have spent the invite on
+	}
 	fresh, err := e.needsNewID(ctx, res, id.device.ID)
 	if err != nil {
 		return err
 	}
-	if fresh {
+	if fresh || otherGroup {
 		old, oldKeys, err := e.store.RotateDevice(ctx)
 		if err != nil {
 			return err
@@ -217,7 +275,23 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if formerKey != nil {
 		blob.FormerSig = syncrypto.Sign(formerKey, formerDomain, req.marshal())
 	}
-	name, err := e.box.Put(ctx, invite.group, encode(blob))
+	data := encode(blob)
+	if err := putJSON(ctx, e.store, keyJoinPending, pendingJoin{Group: invite.group, Invite: req.Invite, Blob: data}); err != nil {
+		return err
+	}
+	return e.sendJoin(ctx, invite, location, otherGroup, res, data, past)
+}
+
+// pendingJoin is a join request built and kept before it is sent, with the identity it names already this
+// device's: a retry sends these same bytes, which the mailbox takes again whatever the invite allows.
+type pendingJoin struct {
+	Group  string `json:"group"`
+	Invite string `json:"invite"`
+	Blob   []byte `json:"blob"`
+}
+
+func (e *Engine) sendJoin(ctx context.Context, invite inviteCode, location string, otherGroup bool, res membership.Resolution, data []byte, past []PastRemoval) error {
+	name, err := e.box.Put(ctx, invite.group, data)
 	if err != nil {
 		return err
 	}
@@ -225,8 +299,26 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 		e.beforeHeadStore()
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		cfg := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC()}}
-		if err := putJSON(ctx, tx, keyConfig, cfg); err != nil {
+		joining := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC(),
+			InviteExpires: invite.expires, Token: e.inviteToken}}
+		if otherGroup {
+			if len(past) > 0 {
+				var kept []PastRemoval
+				if _, err := getJSON(ctx, tx, keyPastRemovals, &kept); err != nil {
+					return err
+				}
+				if err := putJSON(ctx, tx, keyPastRemovals, append(kept, past...)); err != nil {
+					return err
+				}
+			}
+			if err := saveChain(ctx, tx, nil, ""); err != nil {
+				return err
+			}
+		}
+		if err := putJSON(ctx, tx, keyConfig, joining); err != nil {
+			return err
+		}
+		if err := tx.DeleteSyncValue(ctx, keyJoinPending); err != nil {
 			return err
 		}
 		_, _, err := e.storeHead(ctx, tx, invite.group, res.Valid(), nil)
@@ -535,19 +627,39 @@ func (e *Engine) StaleJoin(ctx context.Context) (bool, error) {
 	if err != nil || cfg.Joining == nil {
 		return false, err
 	}
+	expired := e.now().After(cfg.Joining.expires())
+	if moved, err := e.movedTo(ctx, cfg); err == nil && moved != nil {
+		return true, nil // the group moved: an invite of the new one is needed
+	}
+	if expired {
+		if st, err := e.Status(ctx); err == nil && st.Role == RoleJoining {
+			return true, nil // never enrolled and its invite lapsed: settled here, whatever the mailbox says
+		}
+	}
 	pairing, enrolled, err := e.MyPairing(ctx)
-	if err != nil || enrolled && !pairing.Confirmed {
+	if errors.Is(err, mailbox.ErrDenied) && expired {
+		return true, nil // a network mailbox lets an invite go when it expires
+	}
+	if err != nil {
 		return false, err
+	}
+	if moved, err := e.movedTo(ctx, cfg); err != nil || moved != nil {
+		return moved != nil, err
+	}
+	if enrolled && !pairing.Confirmed {
+		return false, nil
 	}
 	st, err := e.Status(ctx)
 	if err != nil {
 		return false, err
 	}
-	expired := !enrolled && e.now().After(cfg.Joining.RequestedAt.Add(InviteLifetime))
-	return st.Role == RoleRemoved || expired, nil
+	return st.Role == RoleRemoved || !enrolled && expired, nil
 }
 
 // AbandonJoin forgets this device's join request, keeping the chain it read, so a new invite code can be used.
 func (e *Engine) AbandonJoin(ctx context.Context) error {
+	if err := e.store.DeleteSyncValue(ctx, keyJoinPending); err != nil {
+		return err
+	}
 	return e.store.DeleteSyncValue(ctx, keyConfig)
 }

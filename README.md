@@ -99,9 +99,10 @@ Another machine, or a reinstall: `addition vault export -o vault.addb` seals the
 tokens (a ClickUp or GitHub token shown only once included) into one file under a passphrase shown once on your
 terminal; `addition vault import vault.addb` loads it there. Both need you at a terminal, never an agent.
 
-Several machines of your own: sync keeps one vault on each, end-to-end encrypted, through a mailbox folder they
-share (Syncthing, Dropbox, iCloud or a shared disk move it). The folder holds only signed, sealed blobs and never sees
-a token, account or provider name; nothing of ours is involved.
+Several machines of your own: sync keeps one vault on each, end-to-end encrypted, through a mailbox they share: a
+folder (Syncthing, Dropbox, iCloud or a shared disk move it), `addition mailbox serve` on one of your machines, or an
+S3-compatible bucket (S3, R2, B2, MinIO). The mailbox holds only signed, sealed blobs and never sees a token, account
+or provider name; nothing of ours is involved.
 
 ```bash
 addition sync init --mailbox ~/Sync/addition   # first machine: shows a recovery kit once; keep it offline
@@ -112,6 +113,25 @@ addition sync status                           # JSON: devices, unpushed changes
 addition sync remove <device>                  # a lost or retired machine: cuts it off, lists what it could read
 addition sync rotate                           # then revokes, rotates and reconnects each of those, step by step
 ```
+
+A network mailbox instead of a folder:
+
+```bash
+addition mailbox serve --dir /srv/addition-mailbox   # on an always-on machine: prints a one-time setup code
+addition sync init --mailbox https://box.tailnet.ts.net   # asks for that setup code; https, or http on loopback
+addition sync init --mailbox 's3://my-bucket/addition?region=eu-central-1'   # this device's own bucket keys,
+                                                     # from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or asked for
+addition sync join                                   # on a new machine: the invite code carries the address
+addition sync move https://box.tailnet.ts.net        # move the group; each other device then rejoins
+```
+
+`mailbox serve` listens on loopback; off it, it needs `--allow-host <name>` and TLS (`--tls-cert`/`--tls-key`, or
+`--plain-http` behind `tailscale serve`). Only the setup code creates a group there; after that every request is
+signed by a device of the group, and a removed device can only read that it was removed. A bucket's credentials stay
+sealed in each device's vault and never sync; when `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (and
+`AWS_SESSION_TOKEN`) are set, they win and replace the sealed copy, so a renewed session token takes over; a
+`--s3-credentials <file>` given to a command wins over both for that command. Keep the mailbox off your only machine: after a loss it may be the
+last copy.
 
 Commands push and pull on their own; `addition sync` does it now. Removing a device cannot take back what it already
 read, so `sync rotate` walks you through each credential: it revokes by API where the provider allows (the whole

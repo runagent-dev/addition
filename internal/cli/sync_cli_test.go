@@ -20,6 +20,16 @@ type syncHarness struct {
 	*bundleHarness
 	folder string
 	other  string
+	// codeNamesMailbox says the invite code carries the mailbox, so `sync join` is not told where it is.
+	codeNamesMailbox bool
+}
+
+// joinMailbox is what `sync join` is told about the mailbox.
+func (s *syncHarness) joinMailbox() []string {
+	if s.codeNamesMailbox {
+		return nil
+	}
+	return []string{"--mailbox", s.folder}
 }
 
 // newSyncHarness runs its test in parallel with the others like it: its environment is injected, never set.
@@ -93,7 +103,7 @@ func (s *syncHarness) pairAt(home string) {
 	s.secrets = append(s.secrets, code)
 
 	s.atTerminal(code)
-	if r := s.runAt(home, "sync", "join", "--mailbox", s.folder, "--key-file"); r.code != ExitOK || state(s.t, r) != "waiting-for-approval" {
+	if r := s.runAt(home, append(append([]string{"sync", "join"}, s.joinMailbox()...), "--key-file")...); r.code != ExitOK || state(s.t, r) != "waiting-for-approval" {
 		s.t.Fatalf("join: exit %d %s %s", r.code, r.stdout, r.stderr)
 	}
 	s.tty.Reset()
@@ -104,7 +114,7 @@ func (s *syncHarness) pairAt(home string) {
 	primaryWords := s.words()
 	s.tty.Reset()
 	s.atTerminal("yes")
-	if r := s.runAt(home, "sync", "join", "--mailbox", s.folder); r.code != ExitOK || state(s.t, r) != "waiting-for-confirm" {
+	if r := s.runAt(home, append([]string{"sync", "join"}, s.joinMailbox()...)...); r.code != ExitOK || state(s.t, r) != "waiting-for-confirm" {
 		s.t.Fatalf("join after enroll: exit %d %s %s", r.code, r.stdout, r.stderr)
 	}
 	if got := s.words(); got != primaryWords {

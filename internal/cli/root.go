@@ -89,7 +89,7 @@ func newRootFor(d deps, s *service.Service) *cobra.Command {
 		newVersionCmd(), newProvidersCmd(s), newToolsCmd(s), newInitCmd(s),
 		newClientCmd(s), newConnectCmd(s, d), newAccountsCmd(s), newAuthCmd(s), newCallCmd(s), newDoctorCmd(s),
 	)
-	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s), newUICmd(s, d), newSyncCmd(s))
+	root.AddCommand(newGuideCmd(s), newSearchCmd(s), newDescribeCmd(s), newVaultCmd(s), newLogCmd(s), newUICmd(s, d), newSyncCmd(s), newMailboxCmd(s, d))
 	for _, c := range root.Commands() {
 		switch c.Name() {
 		case "connect", "accounts", "auth", "client", "call", "tools", "vault":

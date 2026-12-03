@@ -300,3 +300,23 @@ func writeSynced(r *os.Root, name string, data []byte) error {
 	}
 	return file.Close()
 }
+
+// DeleteGroup removes a group's directory and every blob in it.
+func (f *Folder) DeleteGroup(ctx context.Context, group string) error {
+	dir, err := f.groupDir(group)
+	if err != nil {
+		return err
+	}
+	_, err = within(ctx, func() (struct{}, error) {
+		r, err := os.OpenRoot(f.root)
+		if err != nil {
+			return struct{}{}, err
+		}
+		defer r.Close()
+		if err := r.RemoveAll(dir); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, fsyncDir(r, ".")
+	})
+	return err
+}

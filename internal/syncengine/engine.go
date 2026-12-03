@@ -5,6 +5,7 @@ package syncengine
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,11 @@ type Engine struct {
 	afterHead func() error
 	// recovering lets Recover's own steps use a group whose recovery has not finished.
 	recovering bool
+	// recoverySigner and inviteToken go with requests to a network mailbox while a recovery or a join needs them.
+	recoverySigner ed25519.PrivateKey
+	inviteToken    []byte
+	// afterMovedPublished runs once a move's moved change is out, before this device switches groups.
+	afterMovedPublished func() error
 }
 
 type Options struct {
@@ -86,7 +92,11 @@ func New(o Options) *Engine {
 	if o.Random == nil {
 		o.Random = rand.Reader
 	}
-	return &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
+	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random}
+	if a, ok := o.Mailbox.(mailbox.Authenticated); ok {
+		a.UseCredentials(e.credentials)
+	}
+	return e
 }
 
 // Config is the device-local sync setup: the group and where this device reaches its mailbox.
@@ -105,20 +115,38 @@ type Joining struct {
 	Request     string    `json:"request"`
 	RequestedAt time.Time `json:"requested_at"`
 	Accepted    string    `json:"accepted,omitempty"`
+	// Token is the invite's access token, which a network mailbox asks for until the device is enrolled.
+	Token []byte `json:"token,omitempty"`
+	// InviteExpires is when the invite stops working, as its code says.
+	InviteExpires time.Time `json:"invite_expires,omitzero"`
+}
+
+// expires is when the join's invite stops working: as its code said, or, for a code that did not say, the
+// longest an invite lives from the request.
+func (j Joining) expires() time.Time {
+	if !j.InviteExpires.IsZero() {
+		return j.InviteExpires
+	}
+	return j.RequestedAt.Add(InviteLifetime)
 }
 
 const (
-	keyConfig    = "config"
-	keyChanges   = "changes"
-	keyHead      = "head"
-	keyInvites   = "invites"
-	keyProofs    = "proofs"
-	keyExposed   = "exposed"
-	keyHeard     = "heard"
-	keyObserved  = "observed"
-	keyRepublish = "republished"
-	keyRefused   = "refused"
-	keyClaim     = "claim"
+	keyConfig       = "config"
+	keyChanges      = "changes"
+	keyHead         = "head"
+	keyInvites      = "invites"
+	keyProofs       = "proofs"
+	keyExposed      = "exposed"
+	keyHeard        = "heard"
+	keyObserved     = "observed"
+	keyRepublish    = "republished"
+	keyRefused      = "refused"
+	keyClaim        = "claim"
+	keyMove         = "move"
+	keyMoveLock     = "move-lock"
+	keyLeftBehind   = "left-behind"
+	keyJoinPending  = "join-pending"
+	keyPastRemovals = "past-removals"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
@@ -240,10 +268,14 @@ func (e *Engine) groupKeys(res membership.Resolution, id identity) map[int64]syn
 // readChanges reads every membership change in the mailbox.
 func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Change, []string, error) {
 	names, _, err := e.box.List(ctx, group, "")
+	if errors.Is(err, mailbox.ErrNotFound) {
+		return nil, nil, ErrNoChain
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 	var out []membership.Change
+	incomplete := 0
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
@@ -251,11 +283,11 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 			}
 			continue
 		}
-		data, err := e.box.Get(ctx, group, name)
+		data, ok, err := e.fetch(ctx, group, name, &incomplete)
 		if err != nil {
-			continue
+			return nil, nil, err
 		}
-		if blobKind(data) != blobChange {
+		if !ok || blobKind(data) != blobChange {
 			continue
 		}
 		var b changeBlob
@@ -266,7 +298,29 @@ func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Ch
 			out = append(out, c)
 		}
 	}
+	if incomplete > 0 {
+		return nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
+	}
 	return out, names, nil
+}
+
+// ErrIncomplete is a read of the mailbox that left out blobs it listed: nothing is judged on a partial view.
+var ErrIncomplete = errors.New("the mailbox listed blobs it did not hand over; run `addition sync` again")
+
+// fetch gets a listed blob. One that fails to arrive counts in incomplete, never silently away; one whose
+// content does not match its name is bad in itself and skipped.
+func (e *Engine) fetch(ctx context.Context, group, name string, incomplete *int) ([]byte, bool, error) {
+	data, err := e.box.Get(ctx, group, name)
+	switch {
+	case err == nil:
+		return data, true, nil
+	case ctx.Err() != nil:
+		return nil, false, ctx.Err()
+	case errors.Is(err, mailbox.ErrCorrupt):
+		return nil, false, nil
+	}
+	*incomplete++
+	return nil, false, nil
 }
 
 // refreshChain merges the mailbox's changes into the stored chain, follows the resolved line and enforces
@@ -326,6 +380,12 @@ func (e *Engine) publishChanges(ctx context.Context, cfg Config, res membership.
 func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membership.Resolution) (membership.Change, error)) (membership.Change, error) {
 	var made membership.Change
 	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if pending, err := movePending(ctx, tx); err != nil || pending {
+			if err == nil {
+				err = ErrMoveInProgress
+			}
+			return err
+		}
 		c, err := loadChain(ctx, tx)
 		if err != nil {
 			return err

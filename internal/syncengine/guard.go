@@ -266,6 +266,9 @@ func (e *Engine) firstRefused(ctx context.Context, r stateReader, res membership
 		if err != nil {
 			return 0, err
 		}
+		if h.Header.Group != head.Group {
+			continue // accepted in a group this vault moved from: judged there, kept here
+		}
 		if _, onLine := res.At(h.Header.MHash); !onLine {
 			earlier(s.Seq)
 			break
@@ -531,6 +534,9 @@ func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution
 	changed := false
 	for _, cand := range candidates {
 		h := cand.header
+		if h.Group != res.Head().Group {
+			continue // epochs are numbered per group: another group's say nothing here
+		}
 		for _, r := range removals {
 			// A removed device's own op past its cutoff is refused, but the device wrote it, so it knows what it holds.
 			ownLate := slices.Contains(r.devices, h.Device) && h.Seq > r.cutoff[h.Device]

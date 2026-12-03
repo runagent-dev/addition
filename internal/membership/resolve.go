@@ -23,6 +23,34 @@ type Resolution struct {
 	// Halt is set when the primary signed two changes on one parent: membership stops there until a takeover.
 	Halt  *Fork
 	valid []Change
+	// after is the state every valid change leaves, by its hash.
+	after map[string]State
+}
+
+// Extend is the resolution with c added, when c follows the head of an unhalted line: the line grows by
+// one, exactly as resolving every change again would make it. Anything else reports false.
+func (r Resolution) Extend(c Change) (Resolution, bool) {
+	if r.Halt != nil || len(r.states) == 0 || c.Parent != r.Head().Head || r.Head().check(c) != nil {
+		return Resolution{}, false
+	}
+	next := r.Head().after(c)
+	out := Resolution{Line: append(slices.Clone(r.Line), c), states: append(slices.Clone(r.states), next),
+		valid: append(slices.Clone(r.valid), c), after: make(map[string]State, len(r.after)+1)}
+	for h, st := range r.after {
+		out.after[h] = st
+	}
+	out.after[c.Hash()] = next
+	return out, true
+}
+
+// Accepts checks c against the state its parent leaves, as Resolve checks it: nil when c is a valid child of
+// a valid change. It judges one change without resolving the whole chain again.
+func (r Resolution) Accepts(c Change) error {
+	st, ok := r.after[c.Parent]
+	if !ok {
+		return invalid("its parent is not a valid change")
+	}
+	return st.check(c)
 }
 
 // Valid is every change that checked out against its parent, on the line or not: what a device keeps,
@@ -120,7 +148,10 @@ func Resolve(group string, changes []Change, trusted string) (Resolution, error)
 			path = ancestry(nodes, trusted) // past the fork already: stay, and take nothing more
 		}
 	}
-	r := Resolution{Halt: halt}
+	r := Resolution{Halt: halt, after: map[string]State{}}
+	for h, n := range nodes {
+		r.after[h] = n.state
+	}
 	for _, h := range validOrder(nodes, group) {
 		r.valid = append(r.valid, nodes[h].change)
 	}

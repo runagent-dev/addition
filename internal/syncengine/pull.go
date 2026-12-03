@@ -5,10 +5,12 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -93,6 +95,9 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 	if err := e.republishFormer(ctx, res); err != nil {
 		return report, err
 	}
+	if err := e.retireLeftGroups(ctx, res); err != nil {
+		return report, err
+	}
 	if err := e.noteExposure(ctx, res, seenCandidates(res, keysFor(res), ops)...); err != nil {
 		return report, err
 	}
@@ -129,11 +134,15 @@ const maxEnforceRounds = 4
 // scan reads every blob this device has not handled for good: membership changes and ops.
 func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.Change, []incomingOp, error) {
 	names, _, err := e.box.List(ctx, cfg.Group, "")
+	if errors.Is(err, mailbox.ErrNotFound) {
+		return nil, nil, nil, ErrNoChain
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var changes []membership.Change
 	var ops []incomingOp
+	incomplete := 0
 	for _, name := range names {
 		if seen, err := e.store.BlobSeen(ctx, name); err != nil || seen {
 			if err != nil {
@@ -141,11 +150,11 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 			}
 			continue
 		}
-		data, err := e.box.Get(ctx, cfg.Group, name)
+		data, ok, err := e.fetch(ctx, cfg.Group, name, &incomplete)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, nil, nil, ctx.Err()
-			}
+			return nil, nil, nil, err
+		}
+		if !ok {
 			continue
 		}
 		switch blobKind(data) {
@@ -169,6 +178,9 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 				return nil, nil, nil, err
 			}
 		}
+	}
+	if incomplete > 0 {
+		return nil, nil, nil, fmt.Errorf("%w (%d blobs)", ErrIncomplete, incomplete)
 	}
 	return names, changes, ops, nil
 }
@@ -320,8 +332,8 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 		}
 		return wait, nil
 	}
-	if st.Seq != h.MSeq || st.Epoch != h.Epoch || !st.Confirmed(h.Device) {
-		return refuse, nil
+	if st.Seq != h.MSeq || st.Epoch != h.Epoch || !st.Confirmed(h.Device) || st.Moved != nil {
+		return refuse, nil // a group that moved takes no op sealed on its move
 	}
 	gk, ok := keys[h.Epoch]
 	if !ok {
