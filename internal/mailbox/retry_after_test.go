@@ -128,3 +128,68 @@ func limitedFor(f *fakeS3, seconds string) {
 	f.retryAfter = seconds
 	f.mu.Unlock()
 }
+
+// stalledBody answers 429 with its Retry-After at once, then never finishes the body.
+func stalledBody(t *testing.T) *httptest.Server {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "9")
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	return srv
+}
+
+func TestARateLimitIsReadFromItsHeadersEvenWhenItsBodyStalls(t *testing.T) {
+	srv := stalledBody(t)
+	remote, err := mailbox.OpenRemote(srv.URL, mailbox.RemoteOptions{Client: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	for name, box := range map[string]mailbox.Mailbox{"mailbox serve": remote, "bucket": bucket} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		started := time.Now()
+		_, _, err := box.List(ctx, group, "")
+		cancel()
+		if wait, ok := mailbox.RetryAfter(err); !ok || wait != 9*time.Second {
+			t.Errorf("%s: a 429 with a stalled body = %v", name, err)
+		}
+		if time.Since(started) > 2*time.Second {
+			t.Errorf("%s: the client waited for the body of a 429", name)
+		}
+	}
+}
+
+func TestS3FallbackDeleteWaitsOutARateLimitedCheck(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.forbidVersionDelete = true
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	if _, err := box.Put(ctx, group, []byte("kept-version")); err != nil {
+		t.Fatal(err)
+	}
+	limited := 1
+	fake.mu.Lock()
+	fake.fail = func(r *http.Request) int {
+		if r.Method == http.MethodHead && limited > 0 {
+			limited--
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	fake.mu.Unlock()
+	if err := box.DeleteGroup(ctx, group); !errors.Is(err, mailbox.ErrOldVersionsRemain) {
+		t.Fatalf("DeleteGroup after a rate-limited check = %v", err)
+	}
+	if names, _, err := box.List(ctx, group, ""); err != nil || len(names) != 0 {
+		t.Fatalf("the current objects remain: %v, %v", names, err)
+	}
+}

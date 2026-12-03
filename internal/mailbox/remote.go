@@ -302,11 +302,21 @@ func (r *Remote) do(ctx context.Context, method, path, query string, body []byte
 			lastErr = transportError(err)
 			continue
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// Its headers say it all, and asking again at once only spends more of the rate.
+			_ = resp.Body.Close()
+			return 0, nil, busyFrom(resp.Header, r.now())
+		}
+		if resp.StatusCode >= 400 {
+			_ = resp.Body.Close() // an error is judged on its status alone
+			if retryable(resp.StatusCode) {
+				lastErr = statusError(resp.StatusCode)
+				continue
+			}
+			return resp.StatusCode, nil, nil
+		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusTooManyRequests {
-			return 0, nil, busyFrom(resp.Header, r.now()) // asking again at once only spends more of the rate
-		}
 		if err != nil {
 			lastErr = transportError(err)
 			continue

@@ -169,6 +169,8 @@ type Store struct {
 	db *sql.DB
 	// home is the data dir as Open resolved and checked it.
 	home string
+	// guard runs under the writer lock before every write; see Guarded.
+	guard func(context.Context, *Tx) error
 }
 
 func notInitializedAt(home string) error {

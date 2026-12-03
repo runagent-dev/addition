@@ -110,8 +110,8 @@ func gated[T any](ctx context.Context, gate *Gate, call func() (T, error)) (T, e
 	}
 	done := make(chan result, 1)
 	go func() {
-		defer gate.busy.Store(false)
 		v, err := call()
+		gate.busy.Store(false) // before the answer, so the caller's next call finds the gate open
 		done <- result{v, err}
 	}()
 	select {

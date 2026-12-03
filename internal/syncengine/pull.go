@@ -54,6 +54,7 @@ func (e *Engine) Pull(ctx context.Context) (Report, error) {
 }
 
 func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.Resolution) map[int64]syncrypto.GroupKey) (Report, error) {
+	e.rateLimited = nil
 	names, changes, ops, err := e.scan(ctx, cfg)
 	if err != nil {
 		return Report{}, err
@@ -100,6 +101,9 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 	}
 	if err := e.noteExposure(ctx, res, seenCandidates(res, keysFor(res), ops)...); err != nil {
 		return report, err
+	}
+	if e.rateLimited != nil { // a partial read: what it held is applied, the rest comes after the wait
+		return report, e.rateLimited
 	}
 	return report, e.finishPull(ctx, res)
 }
@@ -151,6 +155,10 @@ func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.C
 			continue
 		}
 		data, ok, err := e.fetch(ctx, cfg.Group, name, &incomplete)
+		if err != nil && e.pin != nil && isRateLimit(err) {
+			e.rateLimited = err // a watch step applies what it has, then waits as asked
+			break
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}

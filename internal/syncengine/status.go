@@ -39,13 +39,15 @@ type DeviceStatus struct {
 
 // Status is the device's view of its group. It names devices, never an account.
 type Status struct {
-	Group      string         `json:"group"`
-	Device     string         `json:"device"`
-	Role       string         `json:"role"`
-	Mailbox    string         `json:"mailbox"`
-	Membership int64          `json:"membership_version"`
-	Epoch      int64          `json:"epoch"`
-	Takeovers  int64          `json:"takeovers"`
+	Group      string `json:"group"`
+	Device     string `json:"device"`
+	Role       string `json:"role"`
+	Mailbox    string `json:"mailbox"`
+	Membership int64  `json:"membership_version"`
+	Epoch      int64  `json:"epoch"`
+	Takeovers  int64  `json:"takeovers"`
+	// Takeover is the hash of the newest takeover on the line, so a different winner with the same number shows.
+	Takeover   string         `json:"takeover,omitempty"`
 	Halted     bool           `json:"halted"`
 	Unpushed   int            `json:"unpushed"`
 	LastPull   *time.Time     `json:"last_pull,omitempty"`
@@ -183,6 +185,11 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st := Status{Group: cfg.Group, Device: id.device.ID, Mailbox: cfg.Location, Membership: head.Seq, Epoch: head.Epoch,
 		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removalsOf(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
+	for _, c := range res.Line {
+		if c.Kind == membership.Takeover {
+			st.Takeover = c.Hash()
+		}
+	}
 	st.Moved = head.Moved
 	var left []leftBehind
 	if _, err := getJSON(ctx, e.store, keyLeftBehind, &left); err != nil {

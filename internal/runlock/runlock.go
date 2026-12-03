@@ -4,6 +4,7 @@ package runlock
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"strconv"
@@ -13,9 +14,10 @@ import (
 // ErrLocked is a lock another process (or another holder in this one) has.
 var ErrLocked = errors.New("locked")
 
-// TryLock takes an exclusive lock on name without waiting.
+// TryLock takes an exclusive lock on name without waiting. name is never followed if it is a symlink, so
+// give it in a directory whose own path is already resolved.
 func TryLock(name string) (*os.File, error) {
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := openNoFollow(name, os.O_RDWR|os.O_CREATE)
 	if err != nil {
 		return nil, err
 	}
@@ -29,7 +31,7 @@ func TryLock(name string) (*os.File, error) {
 // Held reports whether someone holds the lock on name. It probes with a shared lock it drops at once, so it
 // never keeps a holder out for longer than the probe.
 func Held(name string) (bool, error) {
-	f, err := os.Open(name)
+	f, err := openNoFollow(name, os.O_RDONLY)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -64,7 +66,12 @@ func WriteOwner(f *os.File, pid int) error {
 
 // Owner is the process id the holder of the lock on name recorded, if any.
 func Owner(name string) (int, bool) {
-	data, err := os.ReadFile(name)
+	f, err := openNoFollow(name, os.O_RDONLY)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 32))
 	if err != nil {
 		return 0, false
 	}

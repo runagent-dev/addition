@@ -14,8 +14,8 @@ func TestAMovedMailboxIsShownOnlyByKindAndHost(t *testing.T) {
 		"/home/someone/Sync\nInjected: line": "another mailbox",
 		"gopher://elsewhere":                 "another mailbox",
 	} {
-		if got := movedText(raw); got != want {
-			t.Errorf("movedText(%q) = %q, want %q", raw, got, want)
+		if got := locationText(raw); got != want {
+			t.Errorf("locationText(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }

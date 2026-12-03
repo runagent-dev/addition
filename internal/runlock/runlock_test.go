@@ -2,6 +2,7 @@ package runlock_test
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -37,5 +38,29 @@ func TestOneHolderAtATimeAndAProbeNeverTakesIt(t *testing.T) {
 func TestAProbeOfAMissingDirectoryIsNotHeld(t *testing.T) {
 	if held, err := runlock.Held(filepath.Join(t.TempDir(), "absent", "x.lock")); err != nil || held {
 		t.Fatalf("held = %v, %v", held, err)
+	}
+}
+
+// A symlink planted at the lock's name is never followed: taking the lock or writing the owner leaves its
+// target alone.
+func TestALockNeverFollowsASymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "addition.db")
+	if err := os.WriteFile(target, []byte("the vault"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "sync-watch.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := runlock.TryLock(filepath.Join(dir, "sync-watch.lock")); err == nil {
+		_ = runlock.WriteOwner(f, 4242)
+		runlock.Unlock(f)
+		t.Error("a symlink at the lock's name was taken as the lock")
+	}
+	if pid, ok := runlock.Owner(filepath.Join(dir, "sync-watch.lock")); ok {
+		t.Errorf("an owner %d was read through a symlink", pid)
+	}
+	if data, _ := os.ReadFile(target); string(data) != "the vault" {
+		t.Errorf("the symlink's target now holds %q", data)
 	}
 }

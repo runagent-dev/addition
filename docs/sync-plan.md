@@ -926,7 +926,8 @@ S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runl
   `--interval` is from 10 seconds to 24 hours (default 5 minutes); anything else, 0 included, is `usage`.
 - **One per vault:** an exclusive OS lock on `sync-watch.lock` in the data dir as the vault opened it (symlinks
   resolved then, so retargeting a link later moves nothing), dropped by the OS if the process dies; a second watch
-  fails with `sync-watch-running` (exit 2). The holder writes its pid into the lock file (on Windows the locked byte
+  fails with `sync-watch-running` (exit 2). The lock file is opened without following a symlink at its name. The
+  holder writes its pid into the lock file (on Windows the locked byte
   lies past it), then `sync-watch.json` (replaced by a rename) with the pid, start and last activity, no secret.
   `sync status` reads the vault alone, never the mailbox, and reports `watcher: {running, pid, started_at,
   last_activity}`: running only while a shared-lock probe (dropped at once; the watch tries its lock three times, so a
@@ -939,18 +940,27 @@ S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runl
   (`syncengine.Options.Pinned`): every mailbox request first checks the stored config is still that one, and every
   upload checks it again under the writer lock, so a move or rejoin landing mid-step ends the step
   (`ErrConfigChanged`, no backoff) and the next round works on the new config. Nothing of a new group, and no invite
-  token, goes to the old mailbox.
+  token, goes to the old mailbox. The pin also holds whether the group's head was a move: every write the step
+  makes (uploads, chain stores, cleanup, the last pull's time) runs through a store that checks config and head
+  under the writer lock first (`vault.Store.Guarded`), so once any process records a move, or switches this vault
+  to another group, the old group's step neither sends nor applies anything more.
 - **Failures:** a failed step waits 5 s, doubling to at most 10 minutes, spread the same way, and longer when the
   mailbox asked: a 429's `Retry-After` (seconds or an HTTP date, capped at 15 minutes) reaches the engine as
-  `mailbox.BusyError`; a pull meeting one stops fetching at once (never `mailbox-incomplete`), and an upload whose
+  `mailbox.BusyError`, read from the headers alone (an error's body is never read, so a stalled one cannot hide it);
+  a watch's pull meeting one stops fetching, applies what it fetched and returns the wait, so a backlog larger than
+  the burst catches up over several steps (a bucket that kept answering 503 is not a rate limit: that read stays
+  `mailbox-incomplete`); a config change met while fetching is that, not an incomplete read; and an upload whose
   wait outlasts its step hands the wait back instead of sitting out its deadline. `mailbox serve` sends
-  `Retry-After: 1`. A bucket put's existence check still waits out a 429 a few times for direct callers. A success
+  `Retry-After: 1`. A bucket put's existence check, and a fallback delete's, still wait out a 429 a few times for
+  direct callers. A success
   resets the backoff. Acknowledged uploads and a finished pull are reported even when the rest of the step failed.
 - **Connections:** the watch keeps one HTTP client per mailbox location (idle connections close after 90 s, and all
   of them when the location changes) and one gate per folder location: while a file-system call it started is still
-  stuck, the next one fails at once as `mailbox-timeout` instead of piling up beside it.
+  stuck, the next one fails at once as `mailbox-timeout` instead of piling up beside it (the gate opens before the
+  call's answer is handed back).
 - **Bucket credentials:** the watch uses the sealed copy, which explicit commands keep current (a renewed session
-  token reaches it), and its own environment only when there is no sealed copy; it never stores credentials.
+  token reaches it), and its own environment when there is no sealed copy, or once more when the bucket refused the
+  sealed copy; it never stores credentials.
 - **Locks and deadlines:** each step is the engine's push or pull, which holds the vault writer lock only inside its
   own short transactions and never across a mailbox request, bounded like an explicit sync command (a minute); agent
   commands keep their own 2-second sync deadline beside it.
@@ -964,11 +974,13 @@ S1e adds `addition sync watch` (`internal/service/sync_watch.go`, `internal/runl
   `halted` (membership halted; accounts keep syncing), `misbehaving` (devices proven to equivocate), `rotation`
   (steps left when the list grew; `sync rotate` is the person's), `moved` (only the new mailbox's kind and host, or
   that it is a folder: the change is another device's text; it keeps watching the old group and follows once the
-  person rejoins: a `joined` event names the new group), `waiting` (a join this device has not finished), `removed`
+  person rejoins: a `joined` event names the new group; `started`, `joined` and `moved` show a location the same
+  way, a folder by its last path element), `waiting` (a join this device has not finished), `removed`
   (with the way back), `dropped`, `stopped`. Each membership event is told once per group; the takeover count's
-  baseline is read from the vault before the first pull.
+  baseline (the hash of the newest takeover on the line, `sync status`'s `takeover`, so a different winner under the
+  same number counts) is read from the vault before the first pull.
 - **Removal** (by a remove or a takeover, and ahead of a later move): read from the vault after every step and at
-  start, even when the mailbox could not be opened: `removed`, then the error envelope `device-removed` on stderr,
+  start, on a context of its own, even when the mailbox could not be opened or timed out: `removed`, then the error envelope `device-removed` on stderr,
   exit 6.
 
 ## 6. S2 — the broker

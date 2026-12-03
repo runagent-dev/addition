@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/runagent-dev/addition/internal/catalog"
 	"github.com/runagent-dev/addition/internal/mailbox"
@@ -38,8 +39,10 @@ const (
 	watchRecordFile  = "sync-watch.json"
 	// watchFlushWait bounds how long a round waits for stdout to take its events; past it they queue, and
 	// past the queue they are dropped and counted.
-	watchFlushWait  = time.Second
-	watchQueuedMost = 64
+	watchFlushWait = time.Second
+	// watchCheckTimeout bounds reading the device's membership from the vault after a step.
+	watchCheckTimeout = 30 * time.Second
+	watchQueuedMost   = 64
 )
 
 // WatchOptions are `sync watch`'s: how often it pulls, and where its JSON lines go.
@@ -216,7 +219,7 @@ type watch struct {
 
 	// What the device last reported, so each membership event is told once.
 	group       string
-	takeovers   int64
+	takeover    string
 	halted      bool
 	misbehaving []string
 	movedGroup  string
@@ -297,10 +300,11 @@ func (w *watch) schedulePush(now time.Time) {
 func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.Engine) (bool, error)) error {
 	stepCtx, cancel := w.s.commandContext(ctx, false)
 	defer cancel()
-	cfg, found, err := syncengine.LoadConfig(stepCtx, w.store)
-	if err == nil && !found {
+	pin, err := syncengine.PinNow(stepCtx, w.store)
+	if err == nil && pin.Config.Recovering {
 		err = syncengine.ErrNotConfigured
 	}
+	cfg := pin.Config
 	if err == nil && cfg.Joining != nil {
 		w.pushDue, w.nextPull = time.Time{}, w.s.now().Add(w.interval)
 		return w.waitForJoin()
@@ -308,9 +312,9 @@ func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.E
 	w.waiting = false
 	acted := true
 	if err == nil {
-		var eng *syncengine.Engine
-		if eng, err = w.engine(stepCtx, cfg); err == nil {
-			acted, err = do(stepCtx, eng)
+		acted, err = w.run1(stepCtx, pin, do, false)
+		if errors.Is(err, mailbox.ErrDenied) && w.s.hasEnvironmentFallback(pin.Config.Location) {
+			acted, err = w.run1(stepCtx, pin, do, true) // the sealed copy was refused: once more on this process's own
 		}
 	}
 	if ctx.Err() != nil {
@@ -330,25 +334,43 @@ func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.E
 	if !acted && err == nil {
 		return nil
 	}
-	return w.checkLocally(stepCtx)
+	checkCtx, cancelCheck := context.WithTimeout(ctx, watchCheckTimeout) // the step's own may have run out
+	defer cancelCheck()
+	return w.checkLocally(checkCtx)
+}
+
+// run1 opens the step's engine and runs do on it; fromEnvironment opens a bucket with this process's own
+// credentials instead of the sealed copy.
+func (w *watch) run1(ctx context.Context, pin syncengine.Pin, do func(context.Context, *syncengine.Engine) (bool, error), fromEnvironment bool) (bool, error) {
+	eng, err := w.engine(ctx, pin, fromEnvironment)
+	if err != nil {
+		return true, err
+	}
+	return do(ctx, eng)
 }
 
 // engine opens the mailbox cfg names and an engine pinned to cfg, so nothing it sends can be for another
 // group or mailbox than the one opened.
-func (w *watch) engine(ctx context.Context, cfg syncengine.Config) (*syncengine.Engine, error) {
-	box, err := w.s.openWatchMailbox(ctx, w.store, w.linkFor(cfg.Location))
+func (w *watch) engine(ctx context.Context, pin syncengine.Pin, fromEnvironment bool) (*syncengine.Engine, error) {
+	box, err := w.s.openWatchMailbox(ctx, w.store, w.linkFor(pin.Config.Location), fromEnvironment)
 	if err != nil {
 		return nil, err
 	}
-	pinned := cfg
 	return syncengine.New(syncengine.Options{Store: w.store, Mailbox: box, Rotates: rotationPolicy(w.catalog),
-		IdentityRoot: identityRootOf(w.catalog), Now: w.s.now, Pinned: &pinned}), nil
+		IdentityRoot: identityRootOf(w.catalog), Now: w.s.now, Pinned: &pin}), nil
+}
+
+// hasEnvironmentFallback is whether a bucket step refused on the sealed credentials can be tried on this
+// process's own.
+func (s *Service) hasEnvironmentFallback(location string) bool {
+	_, ok := s.environmentBucketCredentials()
+	return ok && mailbox.KindOf(location) == mailbox.KindS3
 }
 
 // openWatchMailbox is openMailbox for a long-running watch: it reuses the link's client and gate, and takes
-// bucket credentials from the sealed copy, which explicit commands keep current, falling back to its own
-// environment only when there is none, and never storing it.
-func (s *Service) openWatchMailbox(ctx context.Context, st *vault.Store, link mailboxLink) (mailbox.Mailbox, error) {
+// bucket credentials from the sealed copy, which explicit commands keep current, or from its own
+// environment when there is none or fromEnvironment asks; it never stores them.
+func (s *Service) openWatchMailbox(ctx context.Context, st *vault.Store, link mailboxLink, fromEnvironment bool) (mailbox.Mailbox, error) {
 	if s.d.OpenMailbox != nil {
 		return s.d.OpenMailbox(ctx, link.location)
 	}
@@ -359,7 +381,7 @@ func (s *Service) openWatchMailbox(ctx context.Context, st *vault.Store, link ma
 		return mailbox.OpenRemote(link.location, mailbox.RemoteOptions{Client: link.client, Now: s.now})
 	case mailbox.KindS3:
 		creds, err := syncengine.MailboxCredentials(ctx, st, link.location)
-		if errors.Is(err, syncengine.ErrNoMailboxCredentials) {
+		if errors.Is(err, syncengine.ErrNoMailboxCredentials) || fromEnvironment {
 			if env, ok := s.environmentBucketCredentials(); ok {
 				creds, err = env, nil
 			}
@@ -474,16 +496,16 @@ func (w *watch) checkLocally(ctx context.Context) error {
 	}
 	if cfg.Group != w.group {
 		w.group, w.halted, w.misbehaving, w.remaining = cfg.Group, false, nil, 0
-		if err := w.out.emit(WatchEvent{Event: watchJoined, Group: cfg.Group, Device: st.Device, Mailbox: mailboxText(cfg.Location)}); err != nil {
+		if err := w.out.emit(WatchEvent{Event: watchJoined, Group: cfg.Group, Device: st.Device, Mailbox: locationText(cfg.Location)}); err != nil {
 			return err
 		}
-		w.takeovers = st.Takeovers
+		w.takeover = st.Takeover
 	}
 	if !w.checkedOnce() {
-		w.takeovers = st.Takeovers
+		w.takeover = st.Takeover
 	}
-	if st.Takeovers > w.takeovers {
-		w.takeovers = st.Takeovers
+	if st.Takeover != "" && st.Takeover != w.takeover { // another winner, even under the same number
+		w.takeover = st.Takeover
 		if err := w.out.emit(WatchEvent{Event: watchTakeover, Takeovers: st.Takeovers, Primary: primaryOf(st),
 			Message: "the primary role was taken with the recovery key; every other device was removed and may rejoin"}); err != nil {
 			return err
@@ -513,7 +535,7 @@ func (w *watch) checkLocally(ctx context.Context) error {
 	}
 	if st.Moved != nil && w.movedGroup != cfg.Group {
 		w.movedGroup = cfg.Group
-		if err := w.out.emit(WatchEvent{Event: watchMoved, Mailbox: movedText(st.Moved.Mailbox), Message: "the sync group moved to another mailbox; changes made here wait for the rejoin",
+		if err := w.out.emit(WatchEvent{Event: watchMoved, Mailbox: locationText(st.Moved.Mailbox), Message: "the sync group moved to another mailbox; changes made here wait for the rejoin",
 			Next: "ask the primary for an invite and run `addition sync join` at a terminal; the watch follows once this device rejoins"}); err != nil {
 			return err
 		}
@@ -544,10 +566,18 @@ func (w *watch) reportRotation(ctx context.Context, eng *syncengine.Engine, st s
 		Next: "run `addition sync rotate` at a terminal"})
 }
 
-// movedText is how a moved change's mailbox, which another device signed, is shown: only its kind and host
-// (or that it is a folder), never the rest of what was written there.
-func movedText(raw string) string {
+// locationText is how a watch event or a moved warning shows a mailbox location, which for a moved change
+// another device signed: only its kind and host, or a folder's last element, never the rest of what was
+// written there.
+func locationText(raw string) string {
+	if raw == syncengine.MailboxFolder {
+		return "a shared folder"
+	}
 	switch mailbox.KindOf(raw) {
+	case mailbox.KindFolder:
+		if base := filepath.Base(raw); filepath.IsAbs(raw) && base != "" && !strings.ContainsFunc(base, controlRune) {
+			return "folder " + base
+		}
 	case mailbox.KindServe:
 		if host, ok := locationHost(raw); ok {
 			return "https://" + host
@@ -556,9 +586,6 @@ func movedText(raw string) string {
 		if loc, err := mailbox.ParseS3(raw); err == nil && plainText(loc.Bucket) {
 			return "s3://" + loc.Bucket
 		}
-	}
-	if raw == syncengine.MailboxFolder {
-		return "a shared folder"
 	}
 	return "another mailbox"
 }
@@ -575,6 +602,8 @@ func locationHost(raw string) (string, bool) {
 	}
 	return host, true
 }
+
+func controlRune(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }
 
 func plainText(s string) bool {
 	return !strings.ContainsFunc(s, func(r rune) bool { return r < 0x21 || r == 0x7f || r > 0x7e })
@@ -612,7 +641,7 @@ func (w *watch) mailbox(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return mailboxText(cfg.Location)
+	return locationText(cfg.Location)
 }
 
 // noteActivity records when the watch last worked, for `sync status`, replacing the record whole; a

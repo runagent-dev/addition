@@ -1073,7 +1073,7 @@ func statusWarnings(st syncengine.Status, out *SyncStatusResult) []string {
 		w = append(w, "this device was removed from the group; ask the primary for an invite and run `addition sync join`")
 	}
 	if st.Role == syncengine.RoleMoved && st.Moved != nil {
-		w = append(w, "the group moved to "+movedText(st.Moved.Mailbox)+"; ask the primary for an invite and run `addition sync join` (changes made here since wait for that)")
+		w = append(w, "the group moved to "+locationText(st.Moved.Mailbox)+"; ask the primary for an invite and run `addition sync join` (changes made here since wait for that)")
 	}
 	if st.MovePending != "" {
 		w = append(w, "a move to "+mailboxText(st.MovePending)+" is unfinished; run `addition sync move --resume`, or `--abandon` to undo it")

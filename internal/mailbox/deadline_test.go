@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -125,5 +126,38 @@ func TestAGatedFolderNeverPilesUpStalledCalls(t *testing.T) {
 	reopened, err := openGatedFolder(context.Background(), t.TempDir(), s, gate)
 	if reopened != nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("opening again through the gate = %v, %v", reopened, err)
+	}
+}
+
+// quick is a file system that answers at once.
+type quick struct{}
+
+func (quick) statRoot() error                       { return nil }
+func (quick) readDir(string) ([]os.DirEntry, error) { return nil, nil }
+func (quick) readFile(string) ([]byte, error)       { return nil, nil }
+func (quick) write(string, string, []byte) error    { return nil }
+func (quick) sync(string) error                     { return nil }
+
+func TestAGatedFolderLetsEveryFinishedCallBeFollowedAtOnce(t *testing.T) {
+	group := strings.Repeat("ab", 32)
+	failures := make(chan error, 8)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			box := &Folder{root: t.TempDir(), fs: quick{}, gate: &Gate{}}
+			for range 100000 {
+				if _, _, err := box.List(context.Background(), group, ""); err != nil {
+					failures <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatalf("a call right after the one before = %v", err)
 	}
 }

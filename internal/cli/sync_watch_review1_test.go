@@ -311,3 +311,79 @@ func TestSyncWatchNeverClobbersRenewedBucketCredentials(t *testing.T) {
 		t.Fatalf("the sealed copy was overwritten by the watch: exit %d %s", r.code, r.stderr)
 	}
 }
+
+// A step whose mailbox always times out still reads the device's own membership, on a context of its own.
+func TestSyncWatchChecksMembershipAfterAStepThatTimedOut(t *testing.T) {
+	r, other, _ := pairedWatchHarness(t)
+	w := startWatch(t, r.deps, r.other, func(d *deps) {
+		d.syncCommandTimeout = 50 * time.Millisecond
+		d.openMailbox = func(ctx context.Context, location string) (mailbox.Mailbox, error) {
+			box, err := mailbox.OpenFolderContext(ctx, location)
+			return stalledMailbox{Mailbox: box}, err
+		}
+	}, "--interval", "1m")
+	w.until(5, "a timed-out first step", has("error"))
+	r.atTerminal()
+	r.mustRun("sync", "remove", other[:8])
+	r.runAt(r.other, "sync")
+	w.until(120, "the removal", has("removed"))
+}
+
+// The watch names its mailbox the way a moved change's is shown: a folder by its last element only.
+func TestSyncWatchShowsOnlyTheSanitisedLocation(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	w := startWatch(t, s.deps, s.home, nil)
+	started := w.until(5, "a first pull", has("pulled"))[0]
+	if started.Mailbox != "folder "+filepath.Base(s.folder) {
+		t.Errorf("started names its mailbox %q", started.Mailbox)
+	}
+}
+
+// When the sealed bucket credentials are refused and the watch's own environment holds others, it tries
+// those once, without storing them.
+func TestSyncWatchFallsBackToItsEnvironmentWhenTheSealedCredentialsAreRefused(t *testing.T) {
+	s := newSyncHarness(t)
+	bucket := &fakeBucket{objects: map[string][]byte{}, expired: map[string]bool{}}
+	ts := httptest.NewServer(bucket)
+	t.Cleanup(ts.Close)
+	s.secrets = append(s.secrets, s3TestSecret, "session-token-one", "session-token-two")
+	location := "s3://bucket/sync?endpoint=" + url.QueryEscape(ts.URL) + "&region=us-east-1"
+	lookup := s.deps.env.LookupEnv
+	envWith := func(token string) func(string) (string, bool) {
+		return func(key string) (string, bool) {
+			switch key {
+			case "AWS_ACCESS_KEY_ID":
+				return s3TestKeyID, true
+			case "AWS_SECRET_ACCESS_KEY":
+				return s3TestSecret, true
+			case "AWS_SESSION_TOKEN":
+				if token != "" {
+					return token, true
+				}
+			}
+			return lookup(key)
+		}
+	}
+	s.deps.env.LookupEnv = envWith("session-token-one")
+	s.initSyncAt(location)
+	bucket.mu.Lock()
+	bucket.expired["session-token-one"] = true
+	bucket.mu.Unlock()
+	watchEnv := envWith("session-token-two")
+	w := startWatch(t, s.deps, s.home, func(d *deps) {
+		d.env.LookupEnv = func(key string) (string, bool) {
+			if key == "ADDITION_HOME" {
+				return s.home, true
+			}
+			return watchEnv(key)
+		}
+	})
+	events := w.until(5, "a first step", func(events []watchEvent) bool { return has("pulled")(events) || has("error")(events) })
+	if errs := all(events, "error"); len(errs) > 0 {
+		t.Fatalf("the watch did not fall back to its environment: %+v", errs[0].Error)
+	}
+	w.stop()
+	s.deps.env.LookupEnv = lookup
+	s.wantError(s.run("sync"), ExitPolicyDenied, "mailbox-denied") // the sealed copy is still the old one
+}

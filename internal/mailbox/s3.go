@@ -498,7 +498,9 @@ func (s *S3) deleteObject(ctx context.Context, target *url.URL) error {
 				return ctx.Err()
 			}
 			if errors.Is(err, ErrBusy) {
-				return err
+				if err := waitOutBusy(ctx, err); err != nil {
+					return err
+				}
 			}
 			lastErr = err
 			continue
@@ -592,11 +594,16 @@ func (s *S3) once(ctx context.Context, method string, u *url.URL, body []byte, l
 	if err != nil {
 		return 0, nil, transportError(err)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_ = resp.Body.Close() // its headers say it all; a body that stalls must not hold the answer
 		return 0, nil, busyFrom(resp.Header, s.now())
 	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close() // an error is judged on its status alone, and its body can echo the request
+		return resp.StatusCode, nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	_ = resp.Body.Close()
 	if err != nil {
 		return 0, nil, transportError(err)
 	}

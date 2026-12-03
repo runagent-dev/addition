@@ -78,6 +78,8 @@ func TestAPinnedEngineSendsNothingAfterTheConfigMoves(t *testing.T) {
 	ctx := context.Background()
 	snapshot, _, err := LoadConfig(ctx, a.store)
 	a.must(err)
+	pin, err := PinNow(ctx, a.store)
+	a.must(err)
 	moveConfig := func() {
 		cfg, _, err := LoadConfig(ctx, a.store)
 		a.must(err)
@@ -86,7 +88,7 @@ func TestAPinnedEngineSendsNothingAfterTheConfigMoves(t *testing.T) {
 	}
 	restore := func() { a.must(putJSON(ctx, a.store, keyConfig, snapshot)) }
 
-	pinned := New(Options{Store: a.store, Mailbox: a.box, Rotates: rotation, Now: w.clock.Now, Pinned: &snapshot})
+	pinned := New(Options{Store: a.store, Mailbox: a.box, Rotates: rotation, Now: w.clock.Now, Pinned: &pin})
 	moveConfig()
 	a.box.mu.Lock()
 	before := a.box.requests
@@ -112,5 +114,178 @@ func TestAPinnedEngineSendsNothingAfterTheConfigMoves(t *testing.T) {
 	}
 	if len(put) != 0 {
 		t.Errorf("%d blobs were uploaded after the config moved", len(put))
+	}
+}
+
+// pinnedEngine is n's engine pinned to the config and membership it has now, as a watch step opens it.
+func (n *node) pinnedEngine() *Engine {
+	n.w.t.Helper()
+	pin, err := PinNow(context.Background(), n.store)
+	n.must(err)
+	return New(Options{Store: n.store, Mailbox: n.box, Rotates: rotation, Now: n.w.clock.Now, Pinned: &pin})
+}
+
+// A blob fetch refused because the config moved on is that, not an incomplete read.
+func TestAConfigChangeDuringAFetchIsReportedAsSuch(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	a.connect("github", "one", vault.Credential{AccessToken: "gho_one"})
+	a.connect("github", "two", vault.Credential{AccessToken: "gho_two"})
+	a.sync()
+	ctx := context.Background()
+	eng := b.pinnedEngine()
+	b.box.mu.Lock()
+	b.box.onGet = func(int) error {
+		cfg, _, _ := LoadConfig(ctx, b.store)
+		cfg.Location = "https://elsewhere.example"
+		return putJSON(ctx, b.store, keyConfig, cfg)
+	}
+	b.box.mu.Unlock()
+	if _, err := eng.Pull(ctx); !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("pull = %v, want ErrConfigChanged", err)
+	}
+}
+
+// A 503 the bucket kept answering is not a rate limit: the pull stays an incomplete read, as before.
+func TestAPlainBusyFetchIsAnIncompleteRead(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	a.connect("github", "one", vault.Credential{AccessToken: "gho_one"})
+	a.sync()
+	b.box.mu.Lock()
+	b.box.onGet = func(int) error { return mailbox.ErrBusy }
+	b.box.mu.Unlock()
+	if _, err := b.eng.Pull(context.Background()); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("pull = %v, want ErrIncomplete", err)
+	}
+}
+
+// A watch step keeps what it fetched before a rate limit, so a backlog larger than the burst catches up.
+func TestABacklogLargerThanTheBurstCatchesUpAcrossRateLimits(t *testing.T) {
+	w := newWorldOn(t, backendServe)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	for i := range 12 {
+		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_backlog_%d", i)})
+	}
+	a.sync()
+	const burst = 6
+	ctx := context.Background()
+	for attempt := range 30 {
+		b.box.mu.Lock()
+		start := b.box.gets
+		b.box.onGet = func(n int) error {
+			if n > start+burst {
+				return &mailbox.BusyError{RetryAfter: time.Second}
+			}
+			return nil
+		}
+		b.box.mu.Unlock()
+		_, err := b.pinnedEngine().Pull(ctx)
+		if err == nil {
+			if _, _, ok := b.account("github", "acct11"); !ok {
+				t.Fatal("the pull finished without the whole backlog")
+			}
+			return
+		}
+		if _, ok := mailbox.RetryAfter(err); !ok {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+	}
+	t.Fatal("thirty rate-limited attempts never caught up with the backlog")
+}
+
+// A step on the old group stops writing once another process switched this vault to a new group: it never
+// overwrites the new chain or stamps the new group's last pull.
+func TestAnOldGroupStepNeverWritesOverANewGroup(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	a.connect("github", "one", vault.Credential{AccessToken: "gho_one"})
+	a.sync()
+	ctx := context.Background()
+	eng := b.pinnedEngine()
+	newGroup := strings.Repeat("cd", 32)
+	switched := false
+	eng.beforeMerge = func() {
+		if switched {
+			return
+		}
+		switched = true
+		b.must(putJSON(ctx, b.store, keyConfig, Config{Group: newGroup, Location: "https://new.example"}))
+		b.must(b.store.SetSyncValue(ctx, keyHead, "new-head"))
+		b.must(putJSON(ctx, b.store, keyChanges, [][]byte{}))
+	}
+	if _, err := eng.Pull(ctx); !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("pull = %v, want ErrConfigChanged", err)
+	}
+	cfg, _, err := loadRawConfig(ctx, b.store)
+	b.must(err)
+	head, _, _ := b.store.SyncValue(ctx, keyHead)
+	if cfg.Group != newGroup || !cfg.LastPull.IsZero() || head != "new-head" {
+		t.Errorf("the new group's state was written over: group %s, last pull %v, head %q", cfg.Group, cfg.LastPull, head)
+	}
+}
+
+// A move another process records mid-step stops the step on the old group: nothing more is applied or sent.
+func TestAMoveRecordedMidStepStopsTheOldGroupStep(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	a.connect("github", "one", vault.Credential{AccessToken: "gho_one"})
+	a.sync()
+	b.connect("github", "local", vault.Credential{AccessToken: "gho_local"})
+	ctx := context.Background()
+	eng := b.pinnedEngine()
+	moved := false
+	eng.beforeMerge = func() {
+		if moved {
+			return
+		}
+		moved = true
+		_, box, err := a.move(w.destination(backendFolder))
+		a.must(err)
+		a.box = box
+		_, err = b.eng.Pull(ctx) // another process on b learns of the move
+		b.must(err)
+	}
+	var put int
+	b.box.mu.Lock()
+	b.box.onPut = func([]byte) error { put++; return nil }
+	b.box.mu.Unlock()
+	if _, err := eng.Sync(ctx); !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("sync = %v, want ErrConfigChanged", err)
+	}
+	if put != 0 {
+		t.Errorf("%d blobs went to the old group after the move was recorded", put)
+	}
+}
+
+// Two takeovers with one number: the device whose own takeover lost sees the count stay and the winner change.
+func TestStatusNamesTheWinningTakeoverNotJustItsNumber(t *testing.T) {
+	ctx := context.Background()
+	_, _, b, c, rk := threeWithKey(t)
+	b.box.hideAll, c.box.hideAll = true, true
+	b.must(b.eng.take(ctx, mustConfig(t, b), rk))
+	c.must(c.eng.take(ctx, mustConfig(t, c), rk))
+	before := map[*node]Status{b: b.status(), c: c.status()}
+	b.box.reveal()
+	c.box.reveal()
+	b.sync()
+	c.sync()
+	loser := b
+	if b.status().Role == RolePrimary {
+		loser = c
+	}
+	after := loser.status()
+	if after.Takeovers != before[loser].Takeovers || after.Takeover == "" || after.Takeover == before[loser].Takeover {
+		t.Errorf("the losing device's view: takeover %d %q before, %d %q after", before[loser].Takeovers, before[loser].Takeover, after.Takeovers, after.Takeover)
 	}
 }

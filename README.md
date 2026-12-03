@@ -142,7 +142,8 @@ example a systemd user unit:
 # ~/.config/systemd/user/addition-sync.service, then: systemctl --user enable --now addition-sync
 [Service]
 ExecStart=%h/.local/bin/addition sync watch
-# The same data dir your shell uses; set it if you changed ADDITION_HOME there.
+# The data dir must be the one your shell uses: `addition doctor` prints it as "home". It is ADDITION_HOME
+# when set, else $XDG_DATA_HOME/addition (by default ~/.local/share/addition). Name it if yours differs.
 Environment=ADDITION_HOME=%h/.local/share/addition
 Restart=on-failure
 RestartPreventExitStatus=6
@@ -154,6 +155,11 @@ The unit needs the vault's master key the way you set it up at `addition init`: 
 while your login keyring is unlocked for the user session (a headless server usually has none); `--key-file`'s
 `master.key` in the data dir works as is; `ADDITION_MASTER_KEY` belongs in an `EnvironmentFile=` readable only by
 you, never inline in the unit, which `systemctl show` prints to anyone.
+
+With a bucket mailbox the watch uses the credentials sealed in the vault, which every explicit command renews from
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` or `--s3-credentials`. It reads its own environment
+only when there is no sealed copy, or once when the bucket refuses the sealed copy, and never stores what it read
+there.
 
 It exits 6 (`device-removed`) when the device was removed from its group, which is why the unit does not restart on
 6; on macOS a launchd agent running `addition sync watch` works too. Nothing is installed for you.

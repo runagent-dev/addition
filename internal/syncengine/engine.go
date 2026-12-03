@@ -73,7 +73,11 @@ type Engine struct {
 	// afterMovedPublished runs once a move's moved change is out, before this device switches groups.
 	afterMovedPublished func() error
 	// pinned is the one reading of the config this engine may act on; nil reads it afresh each time.
-	pinned *Config
+	pinned  *Config
+	pin     *Pin
+	pinHead headMark
+	// rateLimited is the 429 that cut a pinned engine's read short.
+	rateLimited error
 }
 
 type Options struct {
@@ -88,7 +92,39 @@ type Options struct {
 	// Pinned is the config the caller opened Mailbox for: once the stored config differs (a move, a rejoin),
 	// the engine fails with ErrConfigChanged before any request, and checks it again under the writer lock
 	// before every upload.
-	Pinned *Config
+	Pinned *Pin
+}
+
+// Pin is one reading of what a step acts on: the config, and whether the group's head is a move.
+type Pin struct {
+	Config Config
+	Moved  bool
+}
+
+// PinNow reads the config and membership head as they stand.
+func PinNow(ctx context.Context, store *vault.Store) (Pin, error) {
+	cfg, found, err := getRawConfig(ctx, store)
+	if err == nil && !found {
+		err = ErrNotConfigured
+	}
+	if err != nil {
+		return Pin{}, err
+	}
+	moved, _, err := headMoved(ctx, store, cfg.Group)
+	return Pin{Config: cfg, Moved: moved}, err
+}
+
+// headMoved is whether the stored membership head of group is a move, and that head.
+func headMoved(ctx context.Context, s valueStore, group string) (bool, string, error) {
+	c, err := loadChain(ctx, s)
+	if err != nil || c.head == "" {
+		return false, c.head, err
+	}
+	res, err := membership.Resolve(group, c.changes, c.head)
+	if err != nil {
+		return false, c.head, nil // no line to judge yet: not a move
+	}
+	return res.Head().Moved != nil, c.head, nil
 }
 
 // ErrConfigChanged is a pinned engine whose device moved to another group or mailbox meanwhile.
@@ -101,7 +137,11 @@ func New(o Options) *Engine {
 	if o.Random == nil {
 		o.Random = rand.Reader
 	}
-	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random, pinned: o.Pinned}
+	e := &Engine{store: o.Store, box: o.Mailbox, rotates: o.Rotates, identityRoot: o.IdentityRoot, now: o.Now, random: o.Random, pin: o.Pinned}
+	if o.Pinned != nil {
+		e.pinned = &o.Pinned.Config
+		e.store = o.Store.Guarded(func(ctx context.Context, tx *vault.Tx) error { return e.checkPinned(ctx, tx) }) // every write of the step, checked under the writer lock
+	}
 	if a, ok := o.Mailbox.(mailbox.Authenticated); ok {
 		a.UseCredentials(e.credentials)
 	}
@@ -116,7 +156,8 @@ func sameConfig(a, b Config) bool {
 	return a.Group == b.Group && a.Location == b.Location && a.Recovering == b.Recovering && (a.Joining == nil) == (b.Joining == nil)
 }
 
-// checkPinned fails when the stored config is no longer the pinned one.
+// checkPinned fails when the stored config is no longer the pinned one, or the group's head became a move
+// (recorded by any process, this step included): the step then neither sends nor applies anything more.
 func (e *Engine) checkPinned(ctx context.Context, s valueStore) error {
 	stored, found, err := getRawConfig(ctx, s)
 	if err != nil {
@@ -125,7 +166,36 @@ func (e *Engine) checkPinned(ctx context.Context, s valueStore) error {
 	if !found || !sameConfig(stored, *e.pinned) {
 		return ErrConfigChanged
 	}
+	moved, err := e.pinnedHeadMoved(ctx, s)
+	if err != nil {
+		return err
+	}
+	if moved != e.pin.Moved {
+		return ErrConfigChanged
+	}
 	return nil
+}
+
+// pinnedHeadMoved is headMoved for the pinned group, resolved again only when the stored head changed.
+func (e *Engine) pinnedHeadMoved(ctx context.Context, s valueStore) (bool, error) {
+	head, _, err := s.SyncValue(ctx, keyHead)
+	if err != nil {
+		return false, err
+	}
+	if e.pinHead.known && e.pinHead.head == head {
+		return e.pinHead.moved, nil
+	}
+	moved, head, err := headMoved(ctx, s, e.pinned.Group)
+	if err == nil {
+		e.pinHead = headMark{known: true, head: head, moved: moved}
+	}
+	return moved, err
+}
+
+type headMark struct {
+	known bool
+	head  string
+	moved bool
 }
 
 // pinnedBox lets a request through only while the config is still the one the mailbox was opened for; an
@@ -381,7 +451,9 @@ func (e *Engine) fetch(ctx context.Context, group, name string, incomplete *int)
 		return nil, false, ctx.Err()
 	case errors.Is(err, mailbox.ErrCorrupt):
 		return nil, false, nil
-	case errors.Is(err, mailbox.ErrBusy): // asking for more only spends more of the rate: stop and wait
+	case errors.Is(err, ErrConfigChanged):
+		return nil, false, err
+	case isRateLimit(err): // asking for more only spends more of the rate: stop and wait
 		return nil, false, err
 	}
 	*incomplete++
@@ -476,4 +548,10 @@ func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membe
 		return err
 	})
 	return made, err
+}
+
+// isRateLimit is a mailbox's 429; a store that kept answering 503 is not one, and stays an incomplete read.
+func isRateLimit(err error) bool {
+	var busy *mailbox.BusyError
+	return errors.As(err, &busy)
 }
