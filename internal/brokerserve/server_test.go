@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -58,6 +59,7 @@ func (s *safeBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 // rig is a broker vault with gmail:work and clickup:private, and an httptest device listener over it.
 type rig struct {
 	t      *testing.T
+	home   string
 	clock  *clock
 	svc    *service.Service
 	tty    *safeBuffer
@@ -106,7 +108,7 @@ func newRig(t *testing.T, limits ...brokerserve.Limits) *rig {
 	}
 	_ = st.Close()
 
-	r := &rig{t: t, clock: c, tty: &safeBuffer{}, log: &safeBuffer{}}
+	r := &rig{t: t, home: filepath.Join(dir, "addition"), clock: c, tty: &safeBuffer{}, log: &safeBuffer{}}
 	if len(limits) > 0 {
 		r.limits = limits[0]
 	}
@@ -447,4 +449,19 @@ func TestARemovedClientIsRefused(t *testing.T) {
 	}
 
 	r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusUnauthorized)
+}
+
+func TestAStorageFailureIsNotARefusal(t *testing.T) {
+	r := newRig(t)
+	remote := r.client()
+	db, err := sql.Open("sqlite", filepath.Join(r.home, "addition.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DROP TABLE broker_nonces`); err != nil {
+		t.Fatal(err)
+	}
+
+	r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusInternalServerError)
 }
