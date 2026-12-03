@@ -82,7 +82,12 @@ type tokenHarness struct {
 
 func newTokenHarness(t *testing.T, opts ...tokenProviderOpts) *tokenHarness {
 	t.Helper()
-	th := &tokenHarness{harness: newHarness(t), api: newFakeAPI(t), evil: newFakeAPI(t), valid: map[string]bool{pastedToken: true}, subject: tokenSubject}
+	return tokenHarnessOn(t, newHarness(t), opts...)
+}
+
+func tokenHarnessOn(t *testing.T, h *harness, opts ...tokenProviderOpts) *tokenHarness {
+	t.Helper()
+	th := &tokenHarness{harness: h, api: newFakeAPI(t), evil: newFakeAPI(t), valid: map[string]bool{pastedToken: true}, subject: tokenSubject}
 	if len(opts) > 0 {
 		th.opts = opts[0]
 	}

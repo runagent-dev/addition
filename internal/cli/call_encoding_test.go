@@ -57,7 +57,7 @@ func TestCallNeverReleasesABodyThatCarriesAContentCoding(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(encodedReply(tc.status, tc.coding, func(token string) []byte {
 				if tc.gzipped {
 					return gzipped(t, `{"echo":"`+token+`"}`)

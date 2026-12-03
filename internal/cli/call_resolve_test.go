@@ -7,7 +7,7 @@ import (
 
 func TestCallResolvesTheAccount(t *testing.T) {
 	t.Run("the only account needs no -a", func(t *testing.T) {
-		c := newCallHarness(t)
+		c := newParallelCallHarness(t)
 
 		r := c.mustRun("call", "gmail", "GET", "/x")
 
@@ -16,7 +16,7 @@ func TestCallResolvesTheAccount(t *testing.T) {
 		}
 	})
 	t.Run("several accounts need -a or a default", func(t *testing.T) {
-		c := newCallHarness(t)
+		c := newParallelCallHarness(t)
 		c.google.configure(func(g *fakeGoogle) { g.identity, g.subject = "me@home.example", "2002" })
 		c.connect("home", "gmail")
 		c.transport.reset()
@@ -41,7 +41,7 @@ func TestCallResolvesTheAccount(t *testing.T) {
 		}
 	})
 	t.Run("an unknown alias is not connected", func(t *testing.T) {
-		c := newCallHarness(t)
+		c := newParallelCallHarness(t)
 
 		r := c.call("-a", "ghost", "GET", "/x")
 
@@ -58,7 +58,7 @@ func TestCallResolvesTheAccount(t *testing.T) {
 		h.wantError(r, ExitNeedsConnect, "not-connected")
 	})
 	t.Run("an unknown app is a usage error", func(t *testing.T) {
-		c := newCallHarness(t)
+		c := newParallelCallHarness(t)
 
 		c.wantError(c.run("call", "nope", "-a", "work", "GET", "/x"), ExitUsage, "unknown-provider")
 	})
@@ -148,7 +148,7 @@ func TestCallRefusesHeadersAdditionOwns(t *testing.T) {
 		"Proxy-Authorization: x", "X-HTTP-Method-Override: DELETE", "Content-Length: 1",
 	} {
 		t.Run(h, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 
 			r := c.call("-a", "work", "POST", "/x", "-H", h)
 
@@ -191,7 +191,7 @@ func TestTheMissingAppDiagnosticNeverRepeatsAnArgument(t *testing.T) {
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 
 			r := c.run(args...)
 

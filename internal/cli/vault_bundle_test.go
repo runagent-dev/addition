@@ -48,7 +48,11 @@ type bundleHarness struct {
 
 func newBundleHarness(t *testing.T) *bundleHarness {
 	t.Helper()
-	h := newHarness(t)
+	return bundleHarnessOn(newHarness(t))
+}
+
+func bundleHarnessOn(h *harness) *bundleHarness {
+	h.t.Helper()
 	h.addClient()
 	h.connect("work", "gmail")
 	h.mustRun("accounts", "default", "gmail:work")

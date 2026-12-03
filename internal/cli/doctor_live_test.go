@@ -100,7 +100,7 @@ func TestDoctorLiveClassifications(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(tc.respond)
 
 			r := c.run("doctor", "--live")
@@ -165,7 +165,7 @@ func TestDoctorLiveActivationLinkNamesTheProjectOfTheClientID(t *testing.T) {
 func TestDoctorLiveActivationLinkOmitsAProjectItCannotDerive(t *testing.T) {
 	for name, clientID := range map[string]string{"short number": fakeClientID, "no number": "abc-def.apps.googleusercontent.com", "no dash": "123456789012"} {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.mustRun("client", "add", "google", "--file", writeClientFileWithID(t, clientID))
 			c.stampedBy("gmail", "work", clientID)
 			c.api.respond(status(403, serviceDisabledBody, "Content-Type", "application/json"))
@@ -240,7 +240,7 @@ func TestDoctorLiveNeverTrustsAnActivationLinkItDoesNotRecognise(t *testing.T) {
 	}
 	for name, activation := range cases {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(status(403, serviceDisabledAt(activation), "Content-Type", "application/json"))
 
 			rep, r := c.liveReport()
@@ -257,7 +257,7 @@ func TestDoctorLiveNeverTrustsAnActivationLinkItDoesNotRecognise(t *testing.T) {
 func TestDoctorLiveWithholdsABodyThatEchoesTheAccessToken(t *testing.T) {
 	for name, status := range map[string]int{"forbidden": 403, "server error": 500, "unauthorized": 401, "ok": 200} {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			hostile := `{"error":{"message":"` + fakeAccessToken + " " + fakeClientSecret + " " + fakeRefreshToken + `"}}`
 			c.api.respond(func(n int, w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -347,7 +347,11 @@ const (
 
 func newSeededLeakHarness(t *testing.T) *seededLeakHarness {
 	t.Helper()
-	h := newHarness(t)
+	return seededLeakHarnessOn(t, newHarness(t))
+}
+
+func seededLeakHarnessOn(t *testing.T, h *harness) *seededLeakHarness {
+	t.Helper()
 	h.addClient()
 	api := newFakeAPI(t)
 	h.deps.catalogFS = pointAppAPIAt(t, h.deps.catalogFS, "gmail", api.host())
@@ -395,7 +399,7 @@ func TestDoctorLiveNeverPrintsASecretFromAServiceDisabledBody(t *testing.T) {
 		for placeName, place := range places {
 			for encoding, encode := range map[string]func(string) string{"raw": func(s string) string { return s }, "escaped": escapeAll} {
 				t.Run(secretName+"/"+placeName+"/"+encoding, func(t *testing.T) {
-					c := newSeededLeakHarness(t)
+					c := seededLeakHarnessOn(t, parallelHarness(t))
 					reason, service, activation := place(encode(secret))
 					body := `{"error":{"code":403,"details":[{"reason":"` + reason + `","metadata":{"service":"` + service + `","activationUrl":"` + activation + `"}}]}}`
 					c.api.respond(status(403, body, "Content-Type", "application/json"))
@@ -553,7 +557,7 @@ func TestDoctorLiveDistrustsABodyThatIsNotOneWellFormedObject(t *testing.T) {
 	}
 	for name, body := range bodies {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(status(403, body, "Content-Type", "application/json"))
 
 			rep, _ := c.liveReport()

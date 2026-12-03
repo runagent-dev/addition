@@ -35,6 +35,18 @@ type Identity struct {
 
 var ErrRevokeUnsupported = errors.New("the provider has no revoke endpoint")
 
+// ErrTokenGone is a revocation the provider refused because the token is already invalid or revoked: it is gone.
+var ErrTokenGone = errors.New("the provider no longer knows that token")
+
+// Revoked reports whether a revocation's outcome means the token no longer works: confirmed, or already gone.
+// Anything else (a rate limit, a server or network failure, a refused client or request) leaves it live.
+func Revoked(err error) bool { return err == nil || errors.Is(err, ErrTokenGone) }
+
+// tokenGone is the provider's refusal that says the token is already gone; it is both.
+type tokenGone struct{ *ProviderError }
+
+func (g tokenGone) Unwrap() []error { return []error{ErrTokenGone, g.ProviderError} }
+
 const maxResponseBytes = 1 << 20
 
 // Exchange trades an authorization code for tokens at the provider's token endpoint.
@@ -301,8 +313,14 @@ func Revoke(ctx context.Context, hc *http.Client, p *catalog.Provider, token str
 	if err != nil {
 		return err
 	}
-	if !isSuccess(status) {
-		return &ProviderError{Op: OpRevoke, Status: status, Code: allowlisted(defaultAdapter{}.errorCode(parseBody(body, "json")))}
+	adapter := adapterFor(p.ID)
+	parsed := parseBody(body, "json")
+	refused := &ProviderError{Op: OpRevoke, Status: status, Code: allowlisted(adapter.errorCode(parsed))}
+	if adapter.alreadyGone(status, parsed) {
+		return tokenGone{refused}
+	}
+	if !isSuccess(status) || adapter.isErrorBody(parsed) || !adapter.revokeConfirmed(parsed) {
+		return refused
 	}
 	return nil
 }

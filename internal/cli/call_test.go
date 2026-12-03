@@ -90,7 +90,7 @@ func TestCallSendsTheBodyFromAnInlineFlagAFileOrStdin(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			args := append([]string{"-a", "work", "POST", "/gmail/v1/users/me/labels"}, tc.args...)
 
 			r := c.callWithStdin(tc.stdin, args...)
@@ -146,7 +146,7 @@ func TestCallAcceptsTextualBodiesWithoutOutputFile(t *testing.T) {
 		"no type":      {"X-Other", "x"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(status(200, "a,b\n1,2\n", headers...))
 
 			r := c.call("-a", "work", "GET", "/x")
@@ -166,7 +166,7 @@ func TestCallRefusesBinaryBodiesWithoutOutputFile(t *testing.T) {
 		"sniffed":      {[]string{"X-Other", "x"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			c.api.respond(status(200, "%PDF-1.7\x00\x01\x02binary", tc.headers...))
 
 			r := c.call("-a", "work", "GET", "/drive/v3/files/1?alt=media")
@@ -189,7 +189,7 @@ func TestCallUpstreamFailuresKeepTheBodyOnStdoutAndTheStatusOnStderr(t *testing.
 	}{{400, ExitUpstreamClient}, {403, ExitUpstreamClient}, {404, ExitUpstreamClient}, {500, ExitUpstreamServer}, {503, ExitUpstreamServer}}
 	for _, tc := range cases {
 		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 			const body = `{"error":{"code":1,"message":"File not found: xyz.","status":"NOT_FOUND"}}`
 			c.api.respond(status(tc.status, body, "Content-Type", "application/json"))
 
@@ -204,7 +204,7 @@ func TestCallUpstreamFailuresKeepTheBodyOnStdoutAndTheStatusOnStderr(t *testing.
 }
 
 func TestCallCapsAnErrorBodyAtOneMebibyte(t *testing.T) {
-	c := newCallHarness(t)
+	c := newParallelCallHarness(t)
 	c.api.respond(status(500, strings.Repeat("e", 3<<20), "Content-Type", "text/plain"))
 
 	r := c.call("-a", "work", "GET", "/x")
@@ -270,7 +270,7 @@ func TestCallUsageErrors(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			c := newCallHarness(t)
+			c := newParallelCallHarness(t)
 
 			r := c.call(append([]string{"-a", "work"}, tc.args...)...)
 

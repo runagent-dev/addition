@@ -20,6 +20,8 @@ var (
 	// ErrClientChanged is a refresh token issued by an OAuth client other than the stored one, which is never
 	// refreshed with the stored one. It is a kind of ErrNeedsReauth.
 	ErrClientChanged = fmt.Errorf("the credential was issued by an OAuth client that has since been replaced: %w", ErrNeedsReauth)
+	// ErrRevocationInProgress is a refresh paused while `sync rotate` revokes the account's credential.
+	ErrRevocationInProgress = errors.New("a revocation of this account is in progress")
 	// ErrRefreshOwnedElsewhere is a rotating refresh token another device of the sync group keeps.
 	ErrRefreshOwnedElsewhere = errors.New("the refresh token stays on another device")
 )

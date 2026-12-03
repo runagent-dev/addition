@@ -21,6 +21,7 @@ type Provider struct {
 	APIKey   *APIKey  `yaml:"api_key"`
 	API      API      `yaml:"api"`
 	Doctor   Doctor   `yaml:"doctor"`
+	Rotation Rotation `yaml:"rotation"`
 	Quirks   []string `yaml:"quirks"`
 	// Extends is the direct parent's id, empty for a root provider.
 	Extends string `yaml:"-"`
@@ -72,10 +73,12 @@ type APIKeyIdentity struct {
 }
 
 type OAuth2 struct {
-	AuthorizeURL         string                `yaml:"authorize_url"`
-	TokenURL             string                `yaml:"token_url"`
-	RevokeURL            string                `yaml:"revoke_url"`
-	RevokeScope          string                `yaml:"revoke_scope"`
+	AuthorizeURL string `yaml:"authorize_url"`
+	TokenURL     string `yaml:"token_url"`
+	RevokeURL    string `yaml:"revoke_url"`
+	RevokeScope  string `yaml:"revoke_scope"`
+	// RevokeTokenKinds are the tokens the revoke endpoint accepts, preferred first; missing means refresh, then access.
+	RevokeTokenKinds     []string              `yaml:"revoke_token_kinds"`
 	RefreshSupported     bool                  `yaml:"refresh_supported"`
 	RefreshTokenRotates  *bool                 `yaml:"refresh_token_rotates"`
 	PKCESupported        bool                  `yaml:"pkce_supported"`
@@ -93,6 +96,35 @@ type OAuth2 struct {
 // RevokesGrant reports whether revoking a token also invalidates every token the same user got through
 // the same OAuth client, as at Google, rather than only that token.
 func (o *OAuth2) RevokesGrant() bool { return o.RevokeScope == revokeScopeGrant }
+
+// Token kinds a revoke endpoint may accept.
+const (
+	TokenKindAccess  = "access"
+	TokenKindRefresh = "refresh"
+)
+
+// RevocableToken picks the token to send to the revoke endpoint, by the kinds it accepts in their order;
+// empty when it accepts none of those held.
+func (o *OAuth2) RevocableToken(access, refresh string) string {
+	kinds := o.RevokeTokenKinds
+	if len(kinds) == 0 {
+		kinds = []string{TokenKindRefresh, TokenKindAccess}
+	}
+	for _, kind := range kinds {
+		if kind == TokenKindRefresh && refresh != "" {
+			return refresh
+		}
+		if kind == TokenKindAccess && access != "" {
+			return access
+		}
+	}
+	return ""
+}
+
+// RevokesRefreshTokenAlone reports whether a refresh token can be revoked by API without touching any other.
+func (o *OAuth2) RevokesRefreshTokenAlone() bool {
+	return o.RevokeURL != "" && !o.RevokesGrant() && o.RevocableToken("", "x") != ""
+}
 
 // RotatesRefreshTokens reports whether a refresh returns a new refresh token that invalidates the old one.
 // An unclassified provider counts as rotating, so its refresh token never leaves the device that holds it.
@@ -145,6 +177,17 @@ func (a API) AuthPrefixFor(method string) string {
 		return *a.APIKeyAuthPrefix
 	}
 	return a.AuthPrefix
+}
+
+// Rotation names the provider's own pages where a person revokes or rotates what a removed device could
+// have read (docs/sync-plan.md §5.4); all are optional https URLs.
+type Rotation struct {
+	// AppAccessURL revokes an OAuth app's access to the account wholesale.
+	AppAccessURL string `yaml:"app_access_url"`
+	// TokenPageURL lists the tokens the user created, to delete or regenerate them.
+	TokenPageURL string `yaml:"token_page_url"`
+	// ClientConsoleURL is where the OAuth client's secret is rotated.
+	ClientConsoleURL string `yaml:"client_console_url"`
 }
 
 // Doctor holds the hints `addition doctor` gives for a provider; all are optional.

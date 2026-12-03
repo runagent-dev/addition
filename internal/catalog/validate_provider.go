@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -104,7 +105,42 @@ func validateProvider(fields map[string]any, opts Options) error {
 		validateProbe(api)
 	}
 	validateDoctor(root)
+	validateRotation(root)
 	return err
+}
+
+var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+
+// publicDNSName reports whether host is a dotted DNS name: not an IP address, localhost or a single label.
+func publicDNSName(host string) bool {
+	host = strings.ToLower(host)
+	if net.ParseIP(host) != nil || host == "localhost" || strings.HasSuffix(host, ".localhost") || !strings.Contains(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	// Every label holds a letter and the top level is letters only, so no dotted, hex, octal or decimal IPv4 form passes.
+	badLabel := func(l string) bool {
+		return len(l) > 63 || !dnsLabel.MatchString(l) || !strings.ContainsAny(l, "abcdefghijklmnopqrstuvwxyz")
+	}
+	return !slices.ContainsFunc(labels, badLabel) && strings.Trim(labels[len(labels)-1], "abcdefghijklmnopqrstuvwxyz") == ""
+}
+
+// validateRotation checks the optional rotation mapping: provider pages a person is sent to.
+func validateRotation(root fieldChecker) {
+	if root.fields["rotation"] == nil {
+		return
+	}
+	r, ok := root.mapping("rotation")
+	if !ok {
+		return
+	}
+	keys := []string{"app_access_url", "token_page_url", "client_console_url"}
+	r.onlyKeys(keys...)
+	for _, key := range keys {
+		if _, present := r.fields[key]; present {
+			r.pageURL(key)
+		}
+	}
 }
 
 // hostEntryPattern is a lowercase host name with an optional port: no scheme, userinfo or path.
@@ -169,6 +205,9 @@ func validateOAuth2(o fieldChecker) {
 	if _, present := o.fields["revoke_scope"]; present {
 		o.oneOf("revoke_scope", revokeScopeToken, revokeScopeGrant)
 	}
+	if _, present := o.fields["revoke_token_kinds"]; present {
+		validateRevokeTokenKinds(o)
+	}
 	o.boolean("refresh_supported")
 	if _, present := o.fields["refresh_token_rotates"]; present {
 		o.boolean("refresh_token_rotates")
@@ -198,6 +237,23 @@ func validateOAuth2(o fieldChecker) {
 			id.nonEmptyString("subject_field")
 			id.onlyKeys("url", "field", "subject_field")
 		}
+	}
+}
+
+// validateRevokeTokenKinds checks oauth2.revoke_token_kinds: the token kinds the revoke endpoint accepts.
+func validateRevokeTokenKinds(o fieldChecker) {
+	list, ok := o.fields["revoke_token_kinds"].([]any)
+	seen := map[string]bool{}
+	for _, v := range list {
+		kind, isString := v.(string)
+		if !isString || kind != TokenKindAccess && kind != TokenKindRefresh || seen[kind] {
+			ok = false
+			continue
+		}
+		seen[kind] = true
+	}
+	if !ok || len(list) == 0 {
+		o.fail("revoke_token_kinds", "must list access and/or refresh, each once")
 	}
 }
 
@@ -279,15 +335,18 @@ func validateAPIKey(k fieldChecker, api map[string]any) {
 }
 
 // validateCreateURL checks that api_key.create_url is an https page to send the user to, with no credentials in it.
-func validateCreateURL(k fieldChecker) {
-	k.nonEmptyString("create_url")
-	raw, ok := k.fields["create_url"].(string)
+func validateCreateURL(k fieldChecker) { k.pageURL("create_url") }
+
+// pageURL checks key holds an https page to send the user to, with no credentials in it.
+func (c fieldChecker) pageURL(key string) {
+	c.nonEmptyString(key)
+	raw, ok := c.fields[key].(string)
 	if !ok || raw == "" {
 		return
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
-		k.fail("create_url", "must be an https URL without credentials, got %q", raw)
+	if err != nil || u.Scheme != "https" || !publicDNSName(u.Hostname()) || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
+		c.fail(key, "must be an https URL on a public DNS name, without credentials") // never echoed: it may hold one
 	}
 }
 

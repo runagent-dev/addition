@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"fmt"
+
 	"github.com/spf13/cobra"
 
 	"github.com/runagent-dev/addition/internal/service"
@@ -24,8 +26,8 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 			"sees a token, an account or a provider. `addition sync` with no subcommand pushes and pulls now;\n" +
 			"other commands do it on their own (push after a write, pull before reading accounts).\n\n" +
 			"Setting up and changing membership needs a person at a terminal: sync init, invite, join, approve,\n" +
-			"remove, primary and pick. Status, devices and conflicts print JSON.",
-		Args: cobra.NoArgs,
+			"remove, primary, pick and rotate. Status, devices and conflicts print JSON.",
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			report, err := s.SyncNow(cmd.Context())
 			if err != nil {
@@ -35,7 +37,7 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newSyncInitCmd(s), newSyncInviteCmd(s), newSyncJoinCmd(s), newSyncApproveCmd(s), newSyncRemoveCmd(s),
-		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s))
+		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s), newSyncRotateCmd(s))
 	return cmd
 }
 
@@ -44,7 +46,7 @@ func newSyncInitCmd(s *service.Service) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init --mailbox <folder>",
 		Short: "Turn sync on with this device as the primary; shows the recovery kit once (human only)",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncInit(cmd.Context(), location)
 			if err != nil {
@@ -61,7 +63,7 @@ func newSyncInviteCmd(s *service.Service) *cobra.Command {
 	return &cobra.Command{
 		Use:   "invite",
 		Short: "Show a one-time invite code for a new device on the terminal (primary, human only)",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncInvite(cmd.Context())
 			if err != nil {
@@ -81,7 +83,7 @@ func newSyncJoinCmd(s *service.Service) *cobra.Command {
 			"`addition sync approve`; both screens then show the same words. Run it again to continue a join\n" +
 			"that is still waiting. --recovery asks for the recovery kit instead, for when no device is left.\n" +
 			"A machine with no vault gets one first, as `addition init` makes (--key-file likewise).",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncJoin(cmd.Context(), o)
 			if err != nil {
@@ -130,6 +132,28 @@ func newSyncRemoveCmd(s *service.Service) *cobra.Command {
 	}
 }
 
+func newSyncRotateCmd(s *service.Service) *cobra.Command {
+	return &cobra.Command{
+		Use:   "rotate",
+		Short: "Walk through revoking and rotating what a removed device could have read (human only)",
+		Long: "After `addition sync remove`, or when `addition sync status` lists rotation steps, this goes through\n" +
+			"each one at the terminal: it revokes by API where the provider allows it (the whole grant where the\n" +
+			"provider revokes grants), opens the provider's page where only a person can act, and reconnects.\n" +
+			"Progress is kept on this device, so running it again resumes. It prints every item and its state as JSON.",
+		Args:        noArgs,
+		Annotations: map[string]string{syncAnnotation: syncWrites},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out, err := s.SyncRotate(cmd.Context())
+			if out != nil { // every item, even when a revocation failed
+				if werr := writeJSON(cmd.OutOrStdout(), out); werr != nil {
+					return werr
+				}
+			}
+			return err
+		},
+	}
+}
+
 func newSyncPrimaryCmd(s *service.Service) *cobra.Command {
 	var take bool
 	cmd := &cobra.Command{
@@ -162,7 +186,7 @@ func newSyncStatusCmd(s *service.Service) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show this device's sync group, role, unpushed changes and warnings as JSON",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncStatus(cmd.Context())
 			if err != nil {
@@ -177,7 +201,7 @@ func newSyncDevicesCmd(s *service.Service) *cobra.Command {
 	return &cobra.Command{
 		Use:   "devices",
 		Short: "List the group's devices, their membership version and when each was last heard from",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncDevices(cmd.Context())
 			if err != nil {
@@ -192,7 +216,7 @@ func newSyncConflictsCmd(s *service.Service) *cobra.Command {
 	return &cobra.Command{
 		Use:   "conflicts",
 		Short: "List aliases and OAuth clients two devices created while apart",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out, err := s.SyncConflicts(cmd.Context())
 			if err != nil {
@@ -257,4 +281,12 @@ func annotated(cmd *cobra.Command, want string) bool {
 		}
 	}
 	return false
+}
+
+// noArgs refuses any positional argument without repeating it: a mistyped token must not reach stderr.
+func noArgs(_ *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return usageError(fmt.Sprintf("this command takes no arguments, and %d were given", len(args)))
+	}
+	return nil
 }

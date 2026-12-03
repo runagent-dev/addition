@@ -53,6 +53,77 @@ type Status struct {
 	Misbehaving []string   `json:"misbehaving"`
 	Exposed     []Exposure `json:"exposed"`
 	Refused     int        `json:"refused_ops"`
+	// Removals are the changes on the line that removed devices (removes and takeovers), oldest first.
+	Removals []Removal `json:"removals"`
+}
+
+// Removal is one change that removed devices that held the group key: the rotation list is taken per removal.
+type Removal struct {
+	Change  string   `json:"change"`
+	Devices []string `json:"devices"`
+	// Held is the newest epoch the removed devices held.
+	Held   int64             `json:"held_epoch"`
+	change membership.Change `json:"-"`
+}
+
+// removalsOf lists the changes on the line that removed confirmed members, with those members. A device
+// removed while only pending never held a group key, so its removal exposes nothing.
+func removalsOf(res membership.Resolution) []Removal {
+	out := []Removal{}
+	for i, c := range res.Line {
+		if i == 0 || c.Kind != membership.Remove && c.Kind != membership.Takeover {
+			continue
+		}
+		before, _ := res.At(res.Line[i-1].Hash())
+		r := Removal{Change: c.Hash(), Held: c.Epoch - 1, change: c}
+		for _, p := range c.Removed[len(res.Line[i-1].Removed):] {
+			if m, member := before.Member(p.Device); member && m.Status == membership.Confirmed {
+				r.Devices = append(r.Devices, p.Device)
+			}
+		}
+		if len(r.Devices) > 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Readable is what the removed devices of one removal could open: every credential connection and OAuth
+// client set by an op sealed under an epoch they held, or written by them.
+type Readable struct {
+	// Connections maps a connection id to its account record.
+	Connections map[string]string
+	// Clients maps root NUL client id to every such op that set it.
+	Clients map[string][]OpRef
+}
+
+// OpRef names an op in the log.
+type OpRef struct {
+	Author string `json:"author"`
+	Seq    int64  `json:"seq"`
+}
+
+// Readable computes what r's removed devices could read from the ops this device holds. Ops sealed only
+// after the removal, under a newer epoch, never count, however late this device learns of them.
+func (e *Engine) Readable(ctx context.Context, r Removal) (Readable, error) {
+	out := Readable{Connections: map[string]string{}, Clients: map[string][]OpRef{}}
+	held, err := heldCandidates(ctx, e.store)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range held {
+		if c.header.Epoch > r.Held && !slices.Contains(r.Devices, c.header.Device) {
+			continue
+		}
+		switch {
+		case c.Kind == string(vault.OpConnection) && c.Connection != "":
+			out.Connections[c.Connection] = c.Record
+		case c.Kind == string(vault.OpClient):
+			key := c.Provider + "\x00" + c.ClientID
+			out.Clients[key] = append(out.Clients[key], OpRef{Author: c.header.Device, Seq: c.header.Seq})
+		}
+	}
+	return out, nil
 }
 
 func (e *Engine) Status(ctx context.Context) (Status, error) {
@@ -70,7 +141,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	}
 	head := res.Head()
 	st := Status{Group: cfg.Group, Device: id.device.ID, Mailbox: cfg.Location, Membership: head.Seq, Epoch: head.Epoch,
-		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}}
+		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removalsOf(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
 	if !cfg.LastPull.IsZero() {
 		t := cfg.LastPull

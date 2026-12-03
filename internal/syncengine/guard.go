@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/runagent-dev/addition/internal/membership"
@@ -427,8 +428,15 @@ func candidatesFrom(ctx context.Context, r stateReader, device string, from int6
 	return out, nil
 }
 
-// candidateOf takes from an op's body what a rotation step needs, never a secret.
+// ExposureOpaque is the kind of an exposure whose op fails validation: nothing it says is used or shown.
+const ExposureOpaque = "opaque"
+
+// candidateOf takes from an op's body what a rotation step needs, never a secret, and only from an op that
+// passes validation; another is an opaque exposure named by its header alone.
 func candidateOf(h CoreHeader, body vault.OpBody) exposureCandidate {
+	if vault.ValidateOp(vault.Op{Author: h.Device, Seq: h.Seq, Body: body}) != nil {
+		return exposureCandidate{header: h, Exposure: Exposure{Record: h.Device + ":" + strconv.FormatInt(h.Seq, 10), Kind: ExposureOpaque}}
+	}
 	c := exposureCandidate{header: h, Exposure: Exposure{Record: body.Record, Kind: string(body.Kind)}}
 	switch body.Kind {
 	case vault.OpConnection:
@@ -436,13 +444,13 @@ func candidateOf(h CoreHeader, body vault.OpBody) exposureCandidate {
 		if json.Unmarshal(body.Fields, &f) == nil {
 			c.Provider, c.Alias = f.Provider, f.Alias
 			if f.Credential != nil {
-				c.Credential = f.Credential.Kind
+				c.Credential, c.Connection = f.Credential.Kind, f.ConnectionID
 			}
 		}
 	case vault.OpClient:
 		var f vault.ClientFields
 		if json.Unmarshal(body.Fields, &f) == nil {
-			c.Provider, c.ClientID = f.Root, f.ClientID
+			c.Provider, c.ClientID, c.Op = f.Root, f.ClientID, &OpRef{Author: h.Device, Seq: h.Seq}
 		}
 	case vault.OpTombstone:
 		var f vault.TombstoneFields
@@ -461,8 +469,12 @@ func candidateOf(h CoreHeader, body vault.OpBody) exposureCandidate {
 // Exposure is a record a removed device may have read without the remover knowing: sealed under an epoch
 // it held, by an op past what the removing primary had seen.
 type Exposure struct {
-	Record  string   `json:"record"`
-	Kind    string   `json:"kind"`
+	Record string `json:"record"`
+	Kind   string `json:"kind"`
+	// Connection is the connection a credential op carries: one record can expose several.
+	Connection string `json:"connection,omitempty"`
+	// Op is a client op's place in the log: each secret a client record ever held is its own exposure.
+	Op      *OpRef   `json:"op,omitempty"`
 	Removed []string `json:"removed"`
 	// What the op's own body names, never a secret, so rotation steps can be given without the record.
 	Provider   string `json:"provider,omitempty"`
@@ -496,18 +508,16 @@ func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution
 		held    int64
 		devices []string
 		seen    map[string]int64
+		cutoff  map[string]int64
 	}
 	var removals []removal
-	for i, c := range res.Line {
-		if c.Kind != membership.Remove && c.Kind != membership.Takeover || i == 0 {
-			continue
-		}
-		r := removal{held: c.Epoch - 1, seen: map[string]int64{}}
-		for _, p := range c.Removed[len(res.Line[i-1].Removed):] {
-			r.devices = append(r.devices, p.Device)
-		}
-		for _, p := range c.Seen {
+	for _, rm := range removalsOf(res) {
+		r := removal{held: rm.Held, devices: rm.Devices, seen: map[string]int64{}, cutoff: map[string]int64{}}
+		for _, p := range rm.change.Seen {
 			r.seen[p.Device] = p.Seq
+		}
+		for _, p := range rm.change.Removed {
+			r.cutoff[p.Device] = p.Seq
 		}
 		removals = append(removals, r)
 	}
@@ -522,10 +532,15 @@ func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution
 	for _, cand := range candidates {
 		h := cand.header
 		for _, r := range removals {
-			if h.Epoch > r.held || h.Seq <= r.seen[h.Device] || slices.Contains(r.devices, h.Device) {
+			// A removed device's own op past its cutoff is refused, but the device wrote it, so it knows what it holds.
+			ownLate := slices.Contains(r.devices, h.Device) && h.Seq > r.cutoff[h.Device]
+			if !ownLate && (h.Epoch > r.held || h.Seq <= r.seen[h.Device] || slices.Contains(r.devices, h.Device)) {
 				continue
 			}
-			i := slices.IndexFunc(out, func(o Exposure) bool { return o.Record == cand.Record })
+			i := slices.IndexFunc(out, func(o Exposure) bool {
+				return o.Record == cand.Record && o.Connection == cand.Connection && o.ClientID == cand.ClientID &&
+					(o.Op == nil) == (cand.Op == nil) && (o.Op == nil || *o.Op == *cand.Op)
+			})
 			if i < 0 {
 				x := cand.Exposure
 				x.Removed = nil

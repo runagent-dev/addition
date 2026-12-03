@@ -73,6 +73,8 @@ type fakeGoogle struct {
 	tokenFor    func(granted []string) (access, refresh string)
 	userinfoBad bool
 	revokeFails bool
+	// revokeReply, if set, answers each revocation; a status of 0 drops the connection unanswered.
+	revokeReply func() (status int, body string)
 	onToken     func()
 	codes       map[string]issuedCode
 	issued      []string
@@ -225,6 +227,18 @@ func (f *fakeGoogle) revoke(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	_ = r.ParseForm()
 	f.revoked = append(f.revoked, r.PostForm.Get("token"))
+	if f.revokeReply != nil {
+		status, body := f.revokeReply()
+		if status == 0 {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return
+	}
 	switch {
 	case f.echo:
 		echoError(w, http.StatusBadRequest, r.PostForm.Encode())
@@ -294,10 +308,14 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	home := isolatedHome(t)
+	return buildHarness(t, isolatedHome(t), vault.OSEnv(), true)
+}
+
+// buildHarness is newHarness on a data dir and environment the caller chose; initVault runs `init --key-file`.
+func buildHarness(t *testing.T, home string, env vault.Env, initVault bool) *harness {
+	t.Helper()
 	g := newFakeGoogle(t)
 	clock := &fakeClock{t: time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)}
-	env := vault.OSEnv()
 	env.Now = clock.Now
 	h := &harness{t: t, home: home, google: g, clock: clock, challenges: map[string]bool{}}
 	h.deps = deps{
@@ -309,7 +327,9 @@ func newHarness(t *testing.T) *harness {
 		loopbackProviders: true,
 	}
 	t.Cleanup(h.assertNothingLeaked)
-	h.mustRun("init", "--key-file")
+	if initVault {
+		h.mustRun("init", "--key-file")
+	}
 	return h
 }
 

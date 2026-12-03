@@ -20,11 +20,13 @@ import (
 
 // Deps are the edges of the process the service touches; tests swap them for fakes.
 type Deps struct {
-	CatalogFS       fs.FS
-	GuideFS         fs.FS
-	Env             vault.Env
-	HTTPClient      *http.Client
-	OpenBrowser     func(url string) (exited <-chan error)
+	CatalogFS   fs.FS
+	GuideFS     fs.FS
+	Env         vault.Env
+	HTTPClient  *http.Client
+	OpenBrowser func(url string) (exited <-chan error)
+	// OpenPage shows a provider page to the person at the terminal; nil only prints its address.
+	OpenPage        func(url string) error
 	LoopbackTimeout time.Duration
 	// Sleep replaces waiting between retries.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -47,6 +49,12 @@ type Deps struct {
 	AfterRemoveSelection func()
 	// BeforeCallLog runs just before a call's started event is written.
 	BeforeCallLog func()
+	// BeforeRotationRevoke runs in `sync rotate` before it reads the connection it will revoke, BeforeRotationSend
+	// just before the request, and AfterRotationRevoke once the provider answered, before the answer is recorded.
+	BeforeRotationRevoke, BeforeRotationSend, AfterRotationRevoke func()
+	// BeforeRotationClientAdd runs in `sync rotate` once a client file was read and checked, before it is stored;
+	// BeforeRotationFinish once the person said an item is done, before it is judged and marked.
+	BeforeRotationClientAdd, BeforeRotationFinish func()
 	// Caller reports who is running the command, for the call log; nil records nobody.
 	Caller func() Caller
 	// PollInterval is how often `log --follow` looks for new events.

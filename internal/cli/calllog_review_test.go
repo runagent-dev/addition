@@ -165,7 +165,7 @@ func TestDeliveryFailuresAreFinishedWithTheirReason(t *testing.T) {
 }
 
 func TestBodiesAreHashedInFullAndMarkedWhenPartlyRead(t *testing.T) {
-	c := newCallHarness(t)
+	c := newParallelCallHarness(t)
 	big := `"` + strings.Repeat("a", 3<<19) + `"`
 	c.api.respond(jsonBody(big))
 	c.mustRun("call", "gmail", "GET", "/gmail/v1/users/me/profile")

@@ -29,7 +29,7 @@ It is a tool, not a platform: no server of ours is required, no account with us 
 2. **One static binary, one data dir.** Go, pure-Go SQLite, no cgo, no runtime. All state under `$ADDITION_HOME` (default XDG data dir) in one `addition.db`. The only exception is the master key: OS keychain, env, or an opted-in `master.key`. The data dir also holds transient UI runtime files (`ui.lock`, `ui.json`, short-lived login pages), never a secret of the vault. A sync mailbox (`docs/sync-plan.md`) is an external destination the user chose, not state.
 3. **Agent-first output.** Tool commands print JSON on stdout. Errors print `{"error":{"code","message"}}` on stderr with a stable exit code. Never prompt unless stdin is a TTY.
 4. **Tokens never leave the vault in plaintext.** Not in stdout, stderr, logs, errors, `--debug`, files written by `-o`, or test snapshots, and not as a provider's echo of a token it was sent (the `addition call` echo guard). There is no command that prints a token; agents reach APIs through `addition call`. The ways out are sealed: `addition vault export` writes credentials only inside a passphrase-sealed bundle (invariant 15), and only for a person at a terminal; sync carries them only inside op bodies sealed with the group key (invariant 18).
-5. **Provider config is data (YAML), provider quirks are code (adapters).** Keep `if provider == "slack"` out of the core engine.
+5. **Provider config is data (YAML), provider quirks are code (adapters).** Keep `if provider == "slack"` out of the core engine. That includes the rotation pages and revoke behaviour the removal walk-through follows (`rotation:`, `revoke_url`, `revoke_scope`, `refresh_token_rotates`).
 6. **One connection = one app + alias.** Each app is its own provider with its own scopes and hosts; the OAuth client is shared per identity root.
 7. **Tools as curated data.** Toolkit YAML is the source for generated commands, JSON schemas and (later) MCP tools. Commands are generated at runtime, not code-generated.
 
@@ -126,9 +126,9 @@ Every milestone has a tight scope in `docs/cli-plan.md`. If you find something o
 3. **`extends` merge semantics:** scalars override, arrays **replace**, `id` and `name` come from the child.
 4. **Path interpolation:** params named in `{}` are **consumed** — stripped from body/query.
 5. **401 retry:** exactly once, and only when a refresh token exists. Never loop. The HTTP transport never replays a request either: each attempt is a fresh connection with a non-replayable body.
-6. **Refresh under lock:** concurrent `addition` processes whose refreshes commit hit the token endpoint once per rotation (SQLite `BEGIN IMMEDIATE`, re-read before refresh, "already refreshed" decided by the credential revision, not expiry or token text). A rotation lost to a crash before commit ends in `needs-reauth`, never a retry loop. Cancellation never drops a rotation: once the exchange starts, it and its commit finish, and `interrupted` is reported after. A refresh token that rotates (`oauth2.refresh_token_rotates`, missing means true) never leaves the device that connected it: export skips it, and no op carries it (the op names its home device instead).
+6. **Refresh under lock:** concurrent `addition` processes whose refreshes commit hit the token endpoint once per rotation (SQLite `BEGIN IMMEDIATE`, re-read before refresh, "already refreshed" decided by the credential revision, not expiry or token text). A rotation lost to a crash before commit ends in `needs-reauth`, never a retry loop. Cancellation never drops a rotation: once the exchange starts, it and its commit finish, and `interrupted` is reported after. A refresh token that rotates (`oauth2.refresh_token_rotates`, missing means true) never leaves the device that connected it: export skips it, and no op carries it (the op names its home device instead). When its home moves to another device, the old home keeps its own token parked and unusable; it is revoked only on a person's yes in `sync rotate`, only where the provider revokes that token alone (never grant-wide, which would take the new home's token down), then dropped.
 7. **OAuth:** PKCE S256, `state` validated and discarded after use; loopback redirect on `127.0.0.1`, with a paste-back path for headless machines.
-8. **Slack non-standard errors:** HTTP 200 with `ok: false` is a failure, detected by the Slack adapter, not core.
+8. **Slack non-standard errors:** HTTP 200 with `ok: false` is a failure, detected by the Slack adapter, not core; so is an `auth.revoke` answer without `revoked: true`. Which tokens a revoke endpoint takes is data (`oauth2.revoke_token_kinds`).
 9. **Scopes delimiter:** read from YAML (space for most, comma for Slack). Never hardcode.
 10. **Token extraction is data:** `oauth2.token_response_mapping` dot-paths, else the standard OAuth2 layout. Adapters may reject error shapes but never extract tokens.
 11. **Audit and call logs:** `audit_log` holds token-free metadata (connect, refresh, revoke); `call_log` holds every call in full, sealed, append-only, hash-chained, never a token, readable only by a human at a terminal. The write-ahead `started` event covers the request to the provider; a sync pull or push before or after a command is not that request.
@@ -186,7 +186,7 @@ If a milestone surfaces one of these as "nice to have", note it in the PR descri
 
 - `docs/cli-plan.md` — direction, architecture, phases, decisions.
 - `docs/ui-plan.md` — the local UI, the npm entry point and the call log (milestones M7c, U0–U6).
-- `docs/sync-plan.md` — export/import, encrypted multi-device sync, the broker, optional hosted pieces (S0–S2b, H1, H2).
+- `docs/sync-plan.md` — export/import, encrypted multi-device sync, the removal walk-through (`sync rotate`, §5.9), the broker, optional hosted pieces (S0–S2b, H1, H2).
 - `shared/test-fixtures/` — behavioural contract.
 - `archive/sdk-v0.1` branch — the SDK implementation the Go port is based on.
 

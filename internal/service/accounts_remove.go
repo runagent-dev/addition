@@ -35,6 +35,8 @@ type RemoveResult struct {
 type RemoveOptions struct {
 	Revoke      bool
 	AndSiblings bool
+	// RequireRevoke keeps the account when the provider did not confirm the revocation.
+	RequireRevoke bool
 }
 
 // RemoveAccount deletes the account ref names, revoking its token first when asked.
@@ -79,6 +81,11 @@ func (s *Service) RemoveAccount(ctx context.Context, ref string, f RemoveOptions
 			s.d.AfterSiblingSelection()
 		}
 		outcome = a.revoke(ctx, s, acct, cred, hasCred)
+		if f.RequireRevoke && !outcome.OK {
+			return RemoveResult{}, &Error{Code: "revoke-failed", Exit: ExitUpstreamServer, Message: fmt.Sprintf(
+				"the provider did not confirm revoking %s (%s), so it was kept; try again, or revoke it on the provider's page",
+				accountName(acct), outcome.Error)}
+		}
 	}
 	invalidated := []vault.Account{}
 	if outcome.OK {
@@ -224,9 +231,10 @@ func (a *accountSession) revoke(ctx context.Context, s *Service, acct vault.Acco
 		out.Error = "the provider no longer supports OAuth"
 		return out
 	}
-	token := cred.RefreshToken
+	token := provider.OAuth2.RevocableToken(cred.AccessToken, cred.RefreshToken)
 	if token == "" {
-		token = cred.AccessToken
+		out.Error = "the provider's revoke endpoint does not take any token this account holds; revoke it on the provider's page"
+		return out
 	}
 	if err := oauth.Revoke(ctx, s.d.HTTPClient, provider, token); err != nil {
 		out.Error = err.Error()

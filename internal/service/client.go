@@ -26,6 +26,12 @@ type ClientFile struct {
 
 // AddClient stores the OAuth client in file for the identity root provider, replacing any there.
 func (s *Service) AddClient(ctx context.Context, providerID string, file ClientFile) (ClientAdded, error) {
+	return s.addClient(ctx, providerID, file, nil)
+}
+
+// addClient stores the client in file; with expect, only while the root's current client is still that one,
+// its id and secret both.
+func (s *Service) addClient(ctx context.Context, providerID string, file ClientFile, expect *vault.OAuthClient) (ClientAdded, error) {
 	c, err := s.loadCatalog()
 	if err != nil {
 		return ClientAdded{}, err
@@ -46,15 +52,19 @@ func (s *Service) AddClient(ctx context.Context, providerID string, file ClientF
 	defer st.Close()
 	replaced := true
 	err = st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		if _, err := tx.GetOAuthClient(ctx, provider.ID); errors.Is(err, vault.ErrNotFound) {
+		current, err := tx.GetOAuthClient(ctx, provider.ID)
+		if errors.Is(err, vault.ErrNotFound) {
 			replaced = false
 		} else if err != nil {
 			return err
 		}
+		if expect != nil && (current.ClientID != expect.ClientID || current.ClientSecret != expect.ClientSecret) {
+			return &Error{Code: "client-changed", Exit: ExitUsage, Message: "the " + provider.ID + " client changed meanwhile; nothing was stored"}
+		}
 		return tx.PutOAuthClient(ctx, client)
 	})
 	if err != nil {
-		return ClientAdded{}, vaultError(err)
+		return ClientAdded{}, commitError(err)
 	}
 	return ClientAdded{Provider: provider.ID, ClientID: client.ClientID, Replaced: replaced}, nil
 }

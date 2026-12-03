@@ -3,6 +3,7 @@ package syncengine
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sort"
@@ -352,6 +353,16 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 			}
 			return err
 		}
+		if body.Kind == vault.OpConnection {
+			// A revocation in flight here reaches this account, or the grant of its person: a new credential for it
+			// waits until that settles.
+			if locked, err := e.revokeLocked(ctx, tx, body); err != nil || locked {
+				if err == nil {
+					err = errStale
+				}
+				return err
+			}
+		}
 		if err := tx.MergeOps(ctx, []vault.Op{op}, e.rotates); err != nil {
 			return err
 		}
@@ -376,6 +387,19 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 }
 
 var errStale = errors.New("the vault changed under this judgement")
+
+// revokeLocked reports whether a revocation in flight here reaches the account a connection op writes: by its
+// record, or by its identity root and subject when the revocation is grant-wide.
+func (e *Engine) revokeLocked(ctx context.Context, tx *vault.Tx, body vault.OpBody) (bool, error) {
+	if locked, err := tx.RevokeLocked(ctx, body.Record); err != nil || locked {
+		return locked, err
+	}
+	var f vault.ConnectionFields
+	if e.identityRoot == nil || json.Unmarshal(body.Fields, &f) != nil {
+		return false, nil
+	}
+	return tx.RevokeLockedIdentity(ctx, e.identityRoot(f.Provider), f.Subject)
+}
 
 // headerReader is what judging an op reads: the store, or the transaction that merges it.
 type headerReader interface {
