@@ -26,7 +26,9 @@ type TokenManager struct {
 	Client   *http.Client
 	Provider *catalog.Provider
 	Account  vault.Account
-	Now      func() time.Time
+	// Connection, when set, is the only connection of the account whose token is handed out.
+	Connection string
+	Now        func() time.Time
 	// BeforeWriterLock, if set, runs once the credential has been read and the writer lock is about to be requested.
 	BeforeWriterLock func()
 	// BeforeExchange, if set, runs once the writer lock is held and the token endpoint is about to be called.
@@ -160,10 +162,12 @@ func (m *TokenManager) refuseReplacedClient(ctx context.Context, judged vault.Cr
 	return verdict, err
 }
 
-// sameAccount reports whether acct is still the record and provider this manager was made for.
+// sameAccount reports whether acct is still the record and provider, and any pinned connection, this manager
+// was made for.
 func (m *TokenManager) sameAccount(acct vault.Account) bool {
 	return acct.ID == m.Account.ID && acct.Provider == m.Provider.ID &&
-		(m.Account.RecordID == "" || acct.RecordID == m.Account.RecordID)
+		(m.Account.RecordID == "" || acct.RecordID == m.Account.RecordID) &&
+		(m.Connection == "" || acct.ConnectionID == m.Connection)
 }
 
 // Renew replaces an access token the API rejected. If another process committed a refresh since

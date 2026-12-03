@@ -12,6 +12,7 @@ import {
   type RecordedBody,
   type Verification,
 } from "./api";
+import { pretty } from "./pretty";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -394,15 +395,4 @@ function BodyView({ title, body }: { title: string; body: RecordedBody }) {
       {content}
     </>
   );
-}
-
-// pretty indents a JSON body and leaves any other text as it is.
-export function pretty(text: string): string {
-  const start = text.trimStart()[0];
-  if (start !== "{" && start !== "[") return text;
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
 }

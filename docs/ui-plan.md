@@ -233,13 +233,20 @@ All routes need the session like the rest of the API, and every answer passes th
   the path with everything but unreserved characters percent-encoded; one whose pattern spans segments
   (`^spaces/[^/]+$`) keeps its slashes and must match; empty, `.` and `..` segments are refused. Other params go to
   the query, a list repeating its name. `account` is required, as an alias of the operation's app.
-- `preview` answers the method, URL and body that would be sent, and sends and logs nothing. The page shows it before
-  any operation whose effect is not `read`; `/call` refuses such an operation without `confirm: true`
-  (`confirmation-required`).
+- The built request must still be the chosen operation: a value that makes the path, percent-decoded, spell the
+  literal text of another route of the app (any method) is refused. A file id `trash` would otherwise turn a one-file
+  delete into emptying the trash.
+- `preview` answers the method, URL and body that would be sent and the account's `connection`, and sends and logs
+  nothing. The page shows it before any operation whose effect is not `read`; `/call` refuses such an operation without
+  `confirm: true` and that `connection` (`confirmation-required`), and refuses, logged and unsent, an alias that now
+  names another connection (`account-changed`). The page withdraws a confirmation when the inputs or accounts change.
 - `/call` goes through the same `service.Call` as `addition call`. A response answers
-  `{"request","status","headers","body","error","notices"}`; a call that got none answers the error envelope. Text
-  bodies are capped at 256 KiB, binary ones give their size only, nothing is written to a file and no file is
-  uploaded. The request is limited to 64 KiB like every API request.
+  `{"request","status","headers","body","error","notices"}`, including a `401` whose token could not be renewed; a
+  call that got none answers the error envelope. `request.url` is scrubbed of every credential seen during the call.
+  Text bodies are capped at 256 KiB, binary ones give their size only, and a body not read to its end is `partial`,
+  its `bytes` counting what was read. Nothing is written to a file and no file is uploaded. The request is limited to
+  64 KiB like every API request. The page indents JSON only while the result stays within 4 MiB and 64 levels.
+- An error message that cannot be checked against the vault's credentials is withheld; its code stays.
 - The call log records the claimed agent `addition-ui`, and as observed the server's own process (`addition ui` and
   its pid), with no working directory.
 - A call does not stop when the browser disconnects: what was sent cannot be taken back, so its outcome is logged.

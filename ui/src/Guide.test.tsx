@@ -139,3 +139,35 @@ test("every shipped guide page renders with no Markdown left showing", async () 
     expect(prose.textContent, file).not.toMatch(/```|\*\*|`|^\s*#|\|---/m);
   }
 });
+
+test("an earlier request for the same topic does not replace a later one", async () => {
+  const held: ((body: string) => void)[] = [];
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation((path, init) => {
+    if (path !== "/api/v1/guide/gmail") return fetched(path, init);
+    return new Promise<Response>((resolve) => held.push((body) => void reply(200, { id: "gmail", body }).then(resolve)));
+  });
+  await act(async () => root.render(<App />));
+  await settle();
+  const press = async (selector: string) => {
+    await act(async () => container.querySelector<HTMLButtonElement>(selector)?.click());
+    await settle();
+  };
+  await press('[data-topic="gmail"]');
+  await press(".topics button:first-child");
+  await press('[data-topic="gmail"]');
+  await act(async () => held[1]?.("# Newer"));
+  await settle();
+  await act(async () => held[0]?.("# Older"));
+  await settle();
+  expect(all(".guide-text h3")).toEqual(["Newer"]);
+});
+
+test("many unfinished links render in linear time", async () => {
+  for (const source of ["[".repeat(200_000), "[](".repeat(70_000)]) {
+    const started = performance.now();
+    await render(source);
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(container.textContent).toBe(source);
+  }
+}, 120_000);

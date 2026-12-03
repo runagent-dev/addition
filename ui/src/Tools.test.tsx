@@ -2,6 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
+import type { Account } from "./api";
+import { ToolsPage } from "./Tools";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,6 +90,7 @@ function answerFor(method: string, path: string, body: any): Promise<Response> {
       op: sendOp.op,
       app: "gmail",
       account: body.account,
+      connection: "connection-1",
       effect: "write",
       method: "POST",
       url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
@@ -253,7 +256,7 @@ test("a write shows what will be sent and waits for confirmation", async () => {
   await click(button("Confirm and send"));
   expect(posts().at(-1)).toMatchObject({
     path: `/api/v1/operations/${sendOp.op}/call`,
-    body: { account: "work", params: {}, body: '{"raw":"other"}', confirm: true },
+    body: { account: "work", params: {}, body: '{"raw":"other"}', confirm: true, connection: "connection-1" },
   });
   expect(container.querySelector(".confirm")).toBeNull();
 });
@@ -342,4 +345,71 @@ test("an app with no account says so instead of offering to send", async () => {
   await openOperation(listOp.op);
   expect(container.textContent).toContain("No gmail account is connected");
   expect(() => button("Send")).toThrow();
+});
+
+async function showTools(accounts: Account[]) {
+  await act(async () => root.render(<ToolsPage accounts={accounts} />));
+  await settle();
+}
+
+async function reviewAs(accounts: Account[]) {
+  await showTools(accounts);
+  await type(field("Search operations"), "send");
+  await click(button("Search"));
+  await click(container.querySelector(`[data-op="${sendOp.op}"]`)!);
+  await click(button("Review"));
+}
+
+const work = account("gmail", "work", true);
+
+test("a change to the accounts withdraws a confirmation, for good", async () => {
+  await reviewAs([work]);
+  expect(container.querySelector(".confirm")).not.toBeNull();
+  await showTools([{ ...work }]);
+  expect(container.querySelector(".confirm")).not.toBeNull();
+  await showTools([{ ...work, identity: "someone-else@example.com" }]);
+  expect(container.querySelector(".confirm")).toBeNull();
+  await showTools([work]);
+  expect(container.querySelector(".confirm")).toBeNull();
+  await click(button("Review"));
+  await showTools([]);
+  await showTools([work]);
+  expect(container.querySelector(".confirm")).toBeNull();
+});
+
+test("a preview that answers after the accounts changed offers no confirmation", async () => {
+  await showTools([work]);
+  await type(field("Search operations"), "send");
+  await click(button("Search"));
+  await click(container.querySelector(`[data-op="${sendOp.op}"]`)!);
+  let answer: (() => void) | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((path: string, init?: RequestInit) => {
+      const response = answerFor("POST", path, JSON.parse(init!.body as string));
+      return new Promise<Response>((resolve) => (answer = () => resolve(response)));
+    }),
+  );
+  await click(button("Review"));
+  await showTools([{ ...work, updated_at: "2026-12-03T10:00:00Z" }]);
+  await act(async () => answer?.());
+  await settle();
+  expect(container.querySelector(".confirm")).toBeNull();
+});
+
+test("a body that was not read to its end does not claim to know its size", async () => {
+  const answered = (body: object) => ({
+    request: { method: "GET", url: "https://gmail.googleapis.com/x" },
+    status: 500,
+    headers: { "Content-Type": ["application/octet-stream"] },
+    body,
+  });
+  callAnswer.body = answered({ bytes: 1048614, binary: true, truncated: true, partial: true });
+  await openOperation(listOp.op);
+  await type(field("id"), "m1");
+  await click(button("Send"));
+  expect(container.textContent).toContain("at least 1048614 bytes");
+  callAnswer.body = answered({ text: "aaa", bytes: 1048614, truncated: true, partial: true, shown_bytes: 3 });
+  await click(button("Send"));
+  expect(container.textContent).toContain("first 3 of at least 1048614 bytes");
 });

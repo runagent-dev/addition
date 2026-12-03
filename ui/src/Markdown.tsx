@@ -93,8 +93,8 @@ function Table({ rows }: { rows: string[] }) {
   );
 }
 
-// Code, bold, then links and images; the first to start wins.
-const span = /`([^`]+)`|\*\*((?:`[^`]*`|[^*`])+)\*\*|(!?)\[([^\]]*)\]\(([^)\s]*)\)/g;
+// Code, bold, then links and images; the first to start wins. A link part stops at "[" to keep matching linear.
+const span = /`([^`]+)`|\*\*((?:`[^`]*`|[^*`])+)\*\*|(!?)\[([^[\]]*)\]\(([^)\s[]*)\)/g;
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];

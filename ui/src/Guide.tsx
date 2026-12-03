@@ -9,23 +9,23 @@ export function GuidePage() {
   const [topic, setTopic] = useState<string | null>(null);
   const [text, setText] = useState<string>();
   const [error, setError] = useState<string>();
-  const wanted = useRef<string | null>(null);
+  const latest = useRef(0);
 
   useEffect(() => {
     getGuide().then(setGuide, (e) => setError(message(e)));
   }, []);
 
   const read = async (id: string | null) => {
-    wanted.current = id;
+    const seq = ++latest.current;
     setTopic(id);
     setText(undefined);
     setError(undefined);
     if (id === null) return;
     try {
       const answer = await getGuideTopic(id);
-      if (wanted.current === id) setText(answer.body);
+      if (seq === latest.current) setText(answer.body);
     } catch (e) {
-      if (wanted.current === id) setError(message(e));
+      if (seq === latest.current) setError(message(e));
     }
   };
 

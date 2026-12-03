@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"unicode/utf8"
 
 	"github.com/runagent-dev/addition/internal/proxy"
@@ -15,6 +16,7 @@ import (
 type Reply struct {
 	Limit   int
 	Status  int
+	URL     string
 	Headers http.Header
 	Body    *ReplyBody
 
@@ -22,13 +24,15 @@ type Reply struct {
 	binary bool
 }
 
-// ReplyBody is a response body as shown; ShownBytes is set when Text is only its first part.
+// ReplyBody is a response body as shown; ShownBytes is set when Text is only its first part. Partial means the
+// body was not read to its end, so Bytes counts only what was read.
 type ReplyBody struct {
 	Text       string `json:"text,omitempty"`
 	Bytes      int64  `json:"bytes"`
 	Binary     bool   `json:"binary,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	ShownBytes int    `json:"shown_bytes,omitempty"`
+	Partial    bool   `json:"partial,omitempty"`
 }
 
 // headBuffer keeps the first keep bytes written to it and drops the rest.
@@ -64,7 +68,7 @@ func (r *Reply) fill(resp *proxy.Response, body *bodyCapture, failure *Error, se
 	if body.read == 0 || failure != nil && (failure.Code == credentialEcho().Code || failure.Code == "unsupported-encoding") {
 		return
 	}
-	r.Body = &ReplyBody{Bytes: body.read}
+	r.Body = &ReplyBody{Bytes: body.read, Truncated: !body.eof, Partial: !body.eof}
 	if r.binary || !isLoggableText(resp.Header.Get("Content-Type"), r.held.data) {
 		r.Body.Binary = true
 		return
@@ -83,11 +87,22 @@ func (r *Reply) fill(resp *proxy.Response, body *bodyCapture, failure *Error, se
 
 // show fills reply once the call is logged. Nothing is shown when the vault's credentials could not be read to
 // scrub it, or for one of the provider's OAuth endpoints.
-func (l *callLog) show(ctx context.Context, reply *Reply, resp *proxy.Response, body *bodyCapture, failure *Error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.s.d.AuditTimeout)
-	defer cancel()
-	reply.Status = resp.Status
-	if secrets := l.secrets(ctx); !l.unsure && !l.grant {
+func (l *callLog) show(ctx context.Context, reply *Reply, target *url.URL, resp *proxy.Response, body *bodyCapture, failure *Error) {
+	if secrets, ok := l.showUnread(ctx, reply, target, resp.Status); ok {
 		reply.fill(resp, body, failure, secrets)
 	}
+}
+
+// showUnread sets the status and URL of reply, scrubbed of every credential seen during the call, and returns
+// the matcher when more of the response may be shown.
+func (l *callLog) showUnread(ctx context.Context, reply *Reply, target *url.URL, status int) (*secretMatcher, bool) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.s.d.AuditTimeout)
+	defer cancel()
+	reply.Status = status
+	secrets := l.secrets(ctx)
+	if l.unsure || l.grant {
+		return nil, false
+	}
+	reply.URL = secrets.redact(target.String())
+	return secrets, true
 }

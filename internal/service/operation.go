@@ -65,8 +65,23 @@ func (s *Service) OperationRequest(id string, in OperationInput) (OperationReque
 		}
 		out.Path = strings.ReplaceAll(out.Path, "{"+p.Name+"}", segment)
 	}
+	if err := s.checkRoute(entry.App, op, out.Path); err != nil {
+		return OperationRequest{}, err
+	}
 	out.Body, err = operationBody(op, in.Body)
 	return out, err
+}
+
+func (s *Service) checkRoute(app string, op catalog.Operation, path string) error {
+	c, err := s.loadCatalog()
+	if err != nil {
+		return err
+	}
+	set, _, err := c.Operations(app)
+	if err != nil {
+		return err
+	}
+	return checkRoute(op, path, set.Operations)
 }
 
 func badParams(format string, args ...any) *Error {

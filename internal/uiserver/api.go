@@ -189,16 +189,20 @@ func (s *Server) respondScrubbed(w http.ResponseWriter, r *http.Request, v any, 
 	respond(w, tree, nil)
 }
 
-// scrubError is err with every credential the vault holds, and also, replaced in its message.
+const withheldMessage = "the message is withheld: the vault's credentials could not be read to check it; run addition doctor in your terminal"
+
+// scrubError is err with every credential the vault holds, and also, replaced in its message. A message that
+// cannot be checked is withheld.
 func (s *Server) scrubError(r *http.Request, err error, also []string) error {
 	typed, ok := errors.AsType[*service.Error](err)
 	if !ok {
 		return err
 	}
 	scrubbed := *typed
-	scrubbed.Message = service.ScrubSecrets(scrubbed.Message, also...)
 	if stored, err := s.svc.Redactor(r.Context()); err == nil {
-		scrubbed.Message = stored(scrubbed.Message)
+		scrubbed.Message = stored(service.ScrubSecrets(scrubbed.Message, also...))
+	} else {
+		scrubbed.Message = withheldMessage
 	}
 	return &scrubbed
 }

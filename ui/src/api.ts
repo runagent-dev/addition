@@ -340,13 +340,14 @@ export interface Preview {
   method: string;
   url: string;
   body?: string;
+  connection: string;
 }
 
 export interface CallResult {
   request: { method: string; url: string };
   status: number;
   headers?: HeaderMap;
-  body?: { text?: string; bytes: number; binary?: boolean; truncated?: boolean; shown_bytes?: number };
+  body?: { text?: string; bytes: number; binary?: boolean; truncated?: boolean; shown_bytes?: number; partial?: boolean };
   error?: { code: string; message: string };
   notices?: string[];
 }
@@ -363,7 +364,7 @@ export function searchOperations(q: string, app: string, effect: string): Promis
 const operationPath = (id: string) => `/api/v1/operations/${encodeURIComponent(id)}`;
 export const getOperation = (id: string) => getJSON<Operation>(operationPath(id), false);
 export const previewOperation = (id: string, form: OperationForm) => request<Preview>("POST", `${operationPath(id)}/preview`, form);
-export const callOperation = (id: string, form: OperationForm & { confirm?: boolean }) =>
+export const callOperation = (id: string, form: OperationForm & { confirm?: boolean; connection?: string }) =>
   request<CallResult>("POST", `${operationPath(id)}/call`, form);
 
 export interface Guide {

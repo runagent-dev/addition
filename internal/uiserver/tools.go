@@ -121,9 +121,11 @@ type operationPreview struct {
 	Method  string `json:"method"`
 	URL     string `json:"url"`
 	Body    string `json:"body,omitempty"`
+	// Connection is what a confirmed call sends back, so it reaches only the account that was previewed.
+	Connection string `json:"connection"`
 }
 
-// previewOperation answers what a call would send, without opening an account or sending anything.
+// previewOperation answers what a call would send and through which connection, without sending anything.
 func (s *Server) previewOperation(id string) handler {
 	return func(w http.ResponseWriter, r *http.Request, _ string) {
 		var form operationForm
@@ -131,12 +133,15 @@ func (s *Server) previewOperation(id string) handler {
 			return
 		}
 		built, err := s.buildRequest(id, form)
-		var target string
+		var target, connection string
 		if err == nil {
 			target, err = s.svc.TargetURL(built.App, built.Path, built.Query)
 		}
+		if err == nil {
+			connection, err = s.svc.Connection(r.Context(), built.App, form.Account)
+		}
 		s.respondOperation(w, r, operationPreview{Op: built.Op, App: built.App, Account: form.Account, Effect: built.Effect,
-			Method: built.Method, URL: target, Body: built.Body}, err)
+			Method: built.Method, URL: target, Body: built.Body, Connection: connection}, err)
 	}
 }
 
@@ -161,12 +166,13 @@ type callError struct {
 }
 
 // callOperation runs an operation through the same service.Call as `addition call`. One that changes the account
-// needs confirm.
+// needs confirm and the previewed connection.
 func (s *Server) callOperation(id string) handler {
 	return func(w http.ResponseWriter, r *http.Request, _ string) {
 		var form struct {
 			operationForm
-			Confirm bool `json:"confirm"`
+			Confirm    bool   `json:"confirm"`
+			Connection string `json:"connection"`
 		}
 		if !decodeBody(w, r, &form) {
 			return
@@ -176,23 +182,23 @@ func (s *Server) callOperation(id string) handler {
 			s.respondOperation(w, r, nil, err)
 			return
 		}
-		if built.Changes() && !form.Confirm {
+		if built.Changes() && (!form.Confirm || form.Connection == "") {
 			writeAPIError(w, http.StatusBadRequest, "confirmation-required", "this operation changes the account; confirm it first")
 			return
 		}
-		result, err := s.send(r.Context(), form.Account, built)
+		result, err := s.send(r.Context(), form.Account, form.Connection, built)
 		s.respondRedacted(w, r, result, err)
 	}
 }
 
 // send makes the call; the error is for a call that got no response.
-func (s *Server) send(requestCtx context.Context, account string, built service.OperationRequest) (callResult, error) {
+func (s *Server) send(requestCtx context.Context, account, connection string, built service.OperationRequest) (callResult, error) {
 	ctx, done := s.callContext(requestCtx)
 	defer done()
 	reply := &service.Reply{Limit: maxShownBody}
 	var notices bytes.Buffer
 	options := service.CallOptions{App: built.App, Account: account, Method: built.Method, Path: built.Path,
-		Query: built.Query, Notices: &notices, Reply: reply}
+		Query: built.Query, Notices: &notices, Reply: reply, Connection: connection}
 	if built.Body != "" {
 		options.Body = func(context.Context, int64) ([]byte, error) { return []byte(built.Body), nil }
 	}
@@ -200,8 +206,7 @@ func (s *Server) send(requestCtx context.Context, account string, built service.
 	if reply.Status == 0 {
 		return callResult{}, err
 	}
-	target, _ := s.svc.TargetURL(built.App, built.Path, built.Query)
-	result := callResult{Request: sentCall{Method: built.Method, URL: target}, Status: reply.Status, Headers: reply.Headers,
+	result := callResult{Request: sentCall{Method: built.Method, URL: reply.URL}, Status: reply.Status, Headers: reply.Headers,
 		Body: reply.Body, Notices: noticeCodes(&notices)}
 	if typed, ok := errors.AsType[*service.Error](err); ok {
 		result.Error = &callError{Code: typed.Code, Message: typed.Message}

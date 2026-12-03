@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { HeadersView, pretty } from "./Activity";
+import { HeadersView } from "./Activity";
 import {
   APIError,
   callOperation,
@@ -17,6 +17,7 @@ import {
   type SearchOutput,
 } from "./api";
 import { ExternalLink, isHTTPS } from "./Markdown";
+import { pretty } from "./pretty";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -215,11 +216,18 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
   const [chosen, setChosen] = useState<string>();
   const [values, setValues] = useState<Record<string, string>>({});
   const [body, setBody] = useState("");
-  const [review, setReview] = useState<{ form: OperationForm; preview: Preview }>();
+  const [review, setReview] = useState<{ form: OperationForm; preview: Preview; accounts: string }>();
   const [result, setResult] = useState<CallResult>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<"Checking…" | "Sending…">();
   const inFlight = useRef(false);
+
+  // A confirmation holds only for the accounts it was previewed against; a token refresh does not change them.
+  const accountsNow = JSON.stringify(accounts.map(({ expires_at: _, ...rest }) => rest));
+  const confirmable = review?.accounts === accountsNow ? review : undefined;
+  useEffect(() => {
+    if (review && !confirmable) setReview(undefined);
+  }, [review, confirmable]);
 
   const preferred = (accounts.find((a) => a.default) ?? accounts[0])?.alias;
   const account = accounts.some((a) => a.alias === chosen) ? chosen : preferred;
@@ -253,17 +261,20 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
       setBusy(undefined);
     }
   };
-  const send = (form: OperationForm, confirm: boolean) =>
+  const send = (form: OperationForm, connection?: string) =>
     run("Sending…", async () => {
       setReview(undefined);
       setResult(undefined);
-      setResult(await callOperation(operation.op, confirm ? { ...form, confirm } : form));
+      setResult(await callOperation(operation.op, connection ? { ...form, confirm: true, connection } : form));
     });
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const form = formFor(operation, account, values, body);
-    if (!changes) void send(form, false);
-    else void run("Checking…", async () => setReview({ form, preview: await previewOperation(operation.op, form) }));
+    if (!changes) void send(form);
+    else
+      void run("Checking…", async () =>
+        setReview({ form, accounts: accountsNow, preview: await previewOperation(operation.op, form) }),
+      );
   };
   // A confirmation is for what it shows, so any edit withdraws it.
   const edit = (change: () => void) => {
@@ -311,8 +322,12 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
         </fieldset>
       </form>
       {error && <p className="banner banner-fail">{error}</p>}
-      {review && (
-        <Confirm preview={review.preview} onConfirm={() => void send(review.form, true)} onCancel={() => setReview(undefined)} />
+      {confirmable && (
+        <Confirm
+          preview={confirmable.preview}
+          onConfirm={() => void send(confirmable.form, confirmable.preview.connection)}
+          onCancel={() => setReview(undefined)}
+        />
       )}
       {result && <Response result={result} />}
     </>
@@ -386,17 +401,18 @@ function Confirm({ preview, onConfirm, onCancel }: { preview: Preview; onConfirm
 function Response({ result }: { result: CallResult }) {
   const { status, body, headers, error, notices, request } = result;
   const tone = status >= 500 ? "fail" : status >= 300 ? "warn" : "ok";
+  const size = body && `${body.partial ? "at least " : ""}${body.bytes} bytes`;
   let content;
   if (!body) {
     content = <p className="muted">No body shown.</p>;
   } else if (body.binary) {
     const type = headers?.["Content-Type"]?.join(", ") ?? "unknown type";
-    content = <p className="muted">{`Binary (${type}), ${body.bytes} bytes. Not shown.`}</p>;
+    content = <p className="muted">{`Binary (${type}), ${size}. Not shown.`}</p>;
   } else {
     content = (
       <>
         <pre>{pretty(body.text ?? "")}</pre>
-        {body.truncated && <p className="muted">{`Showing the first ${body.shown_bytes ?? 0} of ${body.bytes} bytes.`}</p>}
+        {body.truncated && <p className="muted">{`Showing the first ${body.shown_bytes ?? 0} of ${size}.`}</p>}
       </>
     );
   }

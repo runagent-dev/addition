@@ -3,11 +3,13 @@ package uiserver_test
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -97,6 +99,7 @@ type tryAnswer struct {
 		Binary     bool   `json:"binary"`
 		Truncated  bool   `json:"truncated"`
 		ShownBytes int    `json:"shown_bytes"`
+		Partial    bool   `json:"partial"`
 	} `json:"body"`
 	Error *struct {
 		Code    string `json:"code"`
@@ -265,7 +268,8 @@ func TestAWriteOrDestructiveCallNeedsConfirmation(t *testing.T) {
 	if n := len(f.requests()); n != 0 {
 		t.Fatalf("an unconfirmed write sent %d requests", n)
 	}
-	f.call(sendMessage, `{"account":"work","body":"{\"raw\": \"aGk\"}","confirm":true}`)
+	f.wantError("/api/v1/operations/"+sendMessage+"/call", `{"account":"work","body":"{}","confirm":true}`, 400, "confirmation-required")
+	f.call(sendMessage, `{"account":"work","body":"{\"raw\": \"aGk\"}","confirm":true,"connection":"`+f.previewedConnection(sendMessage)+`"}`)
 	sent := f.requests()
 	if len(sent) != 1 || sent[0].method != "POST" || sent[0].body != `{"raw": "aGk"}` || sent[0].contentType != "application/json" {
 		t.Errorf("sent %+v", sent)
@@ -603,6 +607,116 @@ func TestServesTheEmbeddedGuide(t *testing.T) {
 	for _, path := range []string{"/api/v1/guide/nothing", "/api/v1/guide/all", "/api/v1/guide/apps/gmail"} {
 		if resp := f.b.get(path); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s = %d", path, resp.StatusCode)
+		}
+	}
+}
+
+func (f *toolsFixture) previewedConnection(op string) string {
+	f.t.Helper()
+	status, text := f.post("/api/v1/operations/"+op+"/preview", `{"account":"work","body":"{}"}`)
+	var preview struct{ Connection string }
+	if status != http.StatusOK || json.Unmarshal([]byte(text), &preview) != nil || preview.Connection == "" {
+		f.t.Fatalf("preview: %d %s", status, text)
+	}
+	return preview.Connection
+}
+
+func TestAConfirmedCallRefusesAnAliasThatNowNamesAnotherConnection(t *testing.T) {
+	f := newToolsFixture(t)
+	confirmed := `{"account":"work","body":"{}","confirm":true,"connection":"` + f.previewedConnection(sendMessage) + `"}`
+	st := f.store()
+	defer st.Close()
+	ctx := context.Background()
+	if err := st.RemoveAccount(ctx, "gmail", "work"); err != nil {
+		t.Fatal(err)
+	}
+	acct, err := st.CreateAccount(ctx, vault.Account{Provider: "gmail", Alias: "work", Identity: "other@example.com", Subject: "sub-2"})
+	if err == nil {
+		err = st.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: testAccessToken, RefreshToken: testRefreshToken,
+			TokenType: "Bearer", ExpiresAt: f.clock.Now().Add(time.Hour)})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.wantError("/api/v1/operations/"+sendMessage+"/call", confirmed, 400, "account-changed")
+	if n := len(f.requests()); n != 0 {
+		t.Errorf("sent %d requests to the account that took the alias", n)
+	}
+	if calls := f.logged(); len(calls) != 1 || calls[0].Outcome != service.OutcomeRefused {
+		t.Errorf("logged %+v", calls)
+	}
+}
+
+func TestTheResultURLHoldsNoTokenRotatedOutDuringTheCall(t *testing.T) {
+	f := newToolsFixture(t)
+	f.expire()
+	f.answers(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Host == "oauth2.googleapis.com" {
+			_, _ = io.WriteString(w, rotated)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	})
+	// f.post fails the test if the answer holds the old token.
+	answer := f.call(listMessages, `{"account":"work","params":{"q":["`+testAccessToken+`"]}}`)
+	if want := "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=[redacted]"; answer.Request.URL != want {
+		t.Errorf("url = %q, want %q", answer.Request.URL, want)
+	}
+}
+
+func TestAnErrorMessageThatCannotBeCheckedIsWithheld(t *testing.T) {
+	f := newToolsFixture(t)
+	db, err := sql.Open("sqlite", filepath.Join(f.home, "addition.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE credentials SET access_token_encrypted = 'unreadable'`); err != nil {
+		t.Fatal(err)
+	}
+	status, body := f.post("/api/v1/operations/"+listMessages+"/call", `{"account":"`+testRefreshToken+`"}`)
+	var env envelope
+	if status == http.StatusOK || json.Unmarshal([]byte(body), &env) != nil || env.Error.Code != "not-connected" {
+		t.Fatalf("answer = %d %s", status, body)
+	}
+	if !strings.Contains(env.Error.Message, "withheld") {
+		t.Errorf("message = %q", env.Error.Message)
+	}
+}
+
+func TestA401WhoseRenewalFailsIsShownAsTheProvidersAnswer(t *testing.T) {
+	f := newToolsFixture(t)
+	f.answers(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Host == "oauth2.googleapis.com" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"gone `+testRefreshToken+`"}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	answer := f.call(listMessages, asWork)
+	if answer.Status != 401 || answer.Error == nil || answer.Error.Code != "needs-reauth" || answer.Body != nil {
+		t.Errorf("answer = %+v", answer)
+	}
+	if answer.Request.URL != "https://gmail.googleapis.com/gmail/v1/users/me/messages" {
+		t.Errorf("url = %q", answer.Request.URL)
+	}
+}
+
+func TestABodyOverTheReadCapSaysItsSizeIsOnlyWhatWasRead(t *testing.T) {
+	for contentType, binary := range map[string]bool{"application/octet-stream": true, "text/plain": false} {
+		f := newToolsFixture(t)
+		f.answers(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, strings.Repeat("a", 3<<20))
+		})
+		answer := f.call(listMessages, asWork)
+		body := answer.Body
+		if body == nil || body.Binary != binary || !body.Truncated || !body.Partial || body.Bytes >= 3<<20 {
+			t.Errorf("%s: body = %d %v %v %v", contentType, body.Bytes, body.Binary, body.Truncated, body.Partial)
 		}
 	}
 }
