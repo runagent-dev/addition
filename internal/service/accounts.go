@@ -265,6 +265,10 @@ func (s *Service) ListAccounts(ctx context.Context) ([]AccountListing, error) {
 	if err != nil {
 		return nil, vaultError(err)
 	}
+	return a.listings(ctx, accts)
+}
+
+func (a *accountSession) listings(ctx context.Context, accts []vault.Account) ([]AccountListing, error) {
 	rows := []AccountListing{}
 	for _, acct := range accts {
 		row, err := a.listing(ctx, acct)
@@ -274,6 +278,34 @@ func (s *Service) ListAccounts(ctx context.Context) ([]AccountListing, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// ListGranted is ListAccounts over a broker client's grant.
+func (s *Service) ListGranted(ctx context.Context, g *Grant) ([]AccountListing, error) {
+	a, err := s.openAccountSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer a.store.Close()
+	accts, err := a.granted(ctx, g)
+	if err != nil {
+		return nil, err
+	}
+	return a.listings(ctx, accts)
+}
+
+// ShowGranted is ShowAccount within a broker client's grant.
+func (s *Service) ShowGranted(ctx context.Context, g *Grant, ref string) (AccountListing, error) {
+	a, err := s.openAccountSession(ctx)
+	if err != nil {
+		return AccountListing{}, err
+	}
+	defer a.store.Close()
+	acct, err := a.grantedRef(ctx, g, ref)
+	if err != nil {
+		return AccountListing{}, err
+	}
+	return a.listing(ctx, acct)
 }
 
 // ShowAccount reports the account ref names, as <app>:<alias>.

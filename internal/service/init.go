@@ -37,6 +37,7 @@ var vaultErrorCodes = []struct {
 	{vault.ErrNeedsUpgrade, "vault-needs-upgrade"},
 	{vault.ErrRelativePath, "relative-path"},
 	{vault.ErrInvalidAccount, "invalid-account"},
+	{vault.ErrRemoteLogin, "remote-logged-in"},
 }
 
 // vaultError maps known setup problems to exit 2; anything else is a failure of addition itself.

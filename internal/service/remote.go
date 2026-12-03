@@ -1,0 +1,464 @@
+package service
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/runagent-dev/addition/internal/brokerchan"
+	"github.com/runagent-dev/addition/internal/proxy"
+	"github.com/runagent-dev/addition/internal/syncengine"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+const (
+	// remoteEnv names the broker for a machine with no vault of its own, such as a CI runner.
+	remoteEnv   = "ADDITION_REMOTE"
+	stateRemote = "remote"
+
+	cancelTimeout = 10 * time.Second
+)
+
+// Remote is a login to a broker: the commands that can be forwarded run there.
+type Remote struct {
+	s     *Service
+	login brokerchan.Remote
+	// stored is a login kept in the vault, which logout deletes; false when ADDITION_REMOTE named it.
+	stored bool
+}
+
+func invalidRemote(message string) *Error {
+	return &Error{Code: "invalid-remote", Exit: ExitUsage, Message: message}
+}
+
+// Remote is the broker this machine's commands go to, or nil when they run here. It never guesses: a login
+// that cannot be read, or one beside accounts of this machine's own, is an error.
+func (s *Service) Remote(ctx context.Context) (*Remote, error) {
+	value, named := s.lookupEnv(remoteEnv)
+	state, err := vault.Inspect(ctx, s.d.Env)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	if named {
+		if !state.Empty() || state.RemoteMarked {
+			return nil, &Error{Code: "remote-ambiguous", Exit: ExitUsage, Message: "ADDITION_REMOTE is set, but this data dir has its own " +
+				"accounts, sync group or broker login; unset it, or point ADDITION_HOME at an empty directory"}
+		}
+		login, err := brokerchan.ParseRemoteValue(value)
+		if err != nil {
+			return nil, invalidRemote("ADDITION_REMOTE does not hold a client identity from `addition serve invite --unattended`")
+		}
+		return &Remote{s: s, login: login}, nil
+	}
+	if !state.RemoteMarked {
+		return nil, nil
+	}
+	return s.storedRemote(ctx)
+}
+
+func (s *Service) storedRemote(ctx context.Context) (*Remote, error) {
+	st, err := vault.Open(ctx, s.d.Env)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	defer st.Close()
+	value, found, err := st.BrokerValue(ctx, vault.BrokerState, stateRemote)
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	login, err := brokerchan.ParseRemoteValue(value)
+	if !found || err != nil {
+		return nil, invalidRemote("the stored broker login is damaged; `addition remote logout --local` forgets it")
+	}
+	return &Remote{s: s, login: login, stored: true}, nil
+}
+
+func (s *Service) brokerClient(url string) (*brokerchan.Client, error) {
+	client, err := brokerchan.NewClient(url, brokerchan.ClientOptions{HTTPClient: s.d.BrokerHTTPClient, Now: s.now})
+	if err != nil {
+		return nil, usageError(err.Error())
+	}
+	return client, nil
+}
+
+// channelError names a failure of the channel with addition's own words; unsure adds that the operation may
+// have run, for one that must not be repeated blindly.
+func channelError(err error, unsure bool) *Error {
+	var typed *Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return interrupted()
+	case errors.Is(err, brokerchan.ErrDenied):
+		return remoteDenied()
+	case errors.Is(err, brokerchan.ErrTooLarge):
+		return &Error{Code: "body-too-large", Exit: ExitUsage, Message: brokerchan.ErrTooLarge.Error()}
+	case errors.Is(err, brokerchan.ErrBusy):
+		return &Error{Code: "broker-busy", Exit: ExitUpstreamServer, Message: brokerchan.ErrBusy.Error()}
+	case errors.Is(err, brokerchan.ErrResponse):
+		typed = &Error{Code: "broker-response-invalid", Exit: ExitUpstreamServer, Message: brokerchan.ErrResponse.Error()}
+	case errors.Is(err, brokerchan.ErrFailed):
+		typed = &Error{Code: "broker-error", Exit: ExitUpstreamServer, Message: err.Error()}
+	default:
+		typed = &Error{Code: "broker-unreachable", Exit: ExitUpstreamServer, Message: brokerchan.ErrUnreachable.Error()}
+	}
+	if unsure {
+		typed.Message += "; the call may have run, so check with the user before repeating a write"
+	}
+	return typed
+}
+
+// do sends one operation, telling the broker who ran the command as addition here sees it.
+func (r *Remote) do(ctx context.Context, op string, args any) (brokerchan.Response, error) {
+	client, err := r.s.brokerClient(r.login.URL)
+	if err != nil {
+		return brokerchan.Response{}, err
+	}
+	request := brokerchan.Request{Op: op}
+	if args != nil {
+		if request.Args, err = json.Marshal(args); err != nil {
+			return brokerchan.Response{}, err
+		}
+	}
+	if r.s.d.Caller != nil {
+		c := r.s.d.Caller()
+		request.Caller = brokerchan.Caller{Agent: c.ClaimedAgent, Cwd: c.Cwd, Parent: c.ParentProcess, PID: c.ParentPID}
+	}
+	response, err := client.Do(ctx, r.login.Broker, r.login.Key, request)
+	if err != nil {
+		return response, channelError(err, op == brokerchan.OpCall)
+	}
+	return response, nil
+}
+
+// finish writes what the broker's command printed on each stream and returns how it ended.
+func finish(response brokerchan.Response, stdout, stderr io.Writer) error {
+	if stderr != nil {
+		_, _ = stderr.Write(response.Notices)
+	}
+	if _, err := stdout.Write(response.Stdout); err != nil {
+		return &Error{Code: "output", Exit: ExitInternal, Message: "writing output: " + err.Error()}
+	}
+	if f := response.Error; f != nil {
+		return &Error{Code: f.Code, Message: f.Message, Exit: f.Exit}
+	}
+	return nil
+}
+
+// Run does an operation that only prints.
+func (r *Remote) Run(ctx context.Context, op string, args any, stdout, stderr io.Writer) error {
+	response, err := r.do(ctx, op, args)
+	if err != nil {
+		return err
+	}
+	return finish(response, stdout, stderr)
+}
+
+// Call is Service.Call on the broker. The --data source is read and the -o file is opened here, before
+// anything is sent, and written here from what comes back.
+func (r *Remote) Call(ctx context.Context, f CallOptions, stdout io.Writer) (*SavedFile, error) {
+	args := brokerchan.CallArgs{App: f.App, Account: f.Account, Method: f.Method, Path: f.Path, Query: f.Query, Headers: f.Headers}
+	var out *outputFile
+	defer func() { out.discard() }()
+	// A malformed method or header goes as it is: the broker refuses it and records the refusal.
+	if _, methodErr := proxy.ParseMethod(f.Method); methodErr == nil && validHeaders(f.Headers) {
+		if f.Body != nil {
+			body, err := f.Body(ctx, brokerchan.MaxCallBody)
+			if err != nil {
+				return nil, err
+			}
+			if args.Body, err = capBody(body, brokerchan.MaxCallBody); err != nil {
+				return nil, err
+			}
+			args.HasBody = true
+		}
+		if f.Output != "" {
+			var err error
+			if out, err = openOutputFile(f.Output, f.Force, r.s.d.LinkInDirectory); err != nil {
+				return nil, err
+			}
+			args.Save = true
+		}
+	}
+	response, err := r.do(ctx, brokerchan.OpCall, args)
+	if err != nil {
+		return nil, err
+	}
+	if err := finish(response, stdout, f.Notices); err != nil || out == nil {
+		return nil, err
+	}
+	file := response.File
+	if file == nil {
+		return nil, channelError(brokerchan.ErrResponse, true)
+	}
+	if err := out.store(file.Body); err != nil {
+		return nil, err
+	}
+	return &SavedFile{Status: file.Status, ContentType: file.ContentType, Bytes: int64(len(file.Body)), Path: out.given}, nil
+}
+
+func validHeaders(headers []string) bool {
+	_, err := proxy.ParseHeaders(headers)
+	return err == nil
+}
+
+// LoginOptions are `remote login`'s flags.
+type LoginOptions struct {
+	// KeyFile keeps the master key in a file when the vault has to be created.
+	KeyFile bool
+}
+
+// LoginResult is `remote login`'s output.
+type LoginResult struct {
+	State    string   `json:"state"`
+	Broker   string   `json:"broker"`
+	Client   string   `json:"client"`
+	Accounts []string `json:"accounts"`
+}
+
+var errNotEmpty = &Error{Code: "vault-not-empty", Exit: ExitUsage, Message: "this data dir holds accounts, an OAuth client or " +
+	"a sync group; a broker's client holds none, so use an empty ADDITION_HOME"}
+
+// RemoteLogin pairs this machine with a broker, for a person at a terminal who types the invite code and
+// compares the words. The vault holds only this machine's own key and the broker's.
+func (s *Service) RemoteLogin(ctx context.Context, o LoginOptions) (*LoginResult, error) {
+	if err := s.RequireHuman("remote login"); err != nil {
+		return nil, err
+	}
+	if err := s.requireNoRemote(ctx, o); err != nil {
+		return nil, err
+	}
+	tty, closeTTY, err := s.terminal()
+	if err != nil {
+		return nil, err
+	}
+	defer closeTTY()
+	_, _ = io.WriteString(tty, "Invite code: ")
+	code, err := s.d.Prompter.ReadSecret()
+	if err != nil {
+		return nil, &Error{Code: "no-terminal", Exit: ExitPolicyDenied, Message: "could not read the invite code"}
+	}
+	invite, err := brokerchan.ParseInvite(strings.TrimSpace(code))
+	if err != nil {
+		return nil, &Error{Code: "invalid-invite", Exit: ExitUsage, Message: "that is not an invite code from `addition serve invite`"}
+	}
+	remote, client, err := s.requestPairing(ctx, invite)
+	if err != nil {
+		return nil, err
+	}
+	stored := false
+	defer func() {
+		if !stored {
+			remote.cancel(ctx)
+		}
+	}()
+	words := brokerchan.Words(remote.login.Broker, remote.login.Key.Public().(ed25519.PublicKey), invite.ID())
+	ok, err := s.confirmWords(tty, words, "the broker")
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, &Error{Code: "words-mismatch", Exit: ExitPolicyDenied,
+			Message: "the words did not match, so nothing was stored; answer no on the broker too and make a new invite"}
+	}
+	_, _ = io.WriteString(tty, "Now confirm the same words on the broker. Waiting.\n")
+	status, err := s.awaitGrant(ctx, remote, invite.Expires)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.storeRemote(ctx, remote.login); err != nil {
+		return nil, err
+	}
+	stored = true
+	return &LoginResult{State: "logged-in", Broker: remote.login.URL, Client: client, Accounts: status.Accounts}, nil
+}
+
+// requireNoRemote creates the vault if there is none and checks it may become a thin client's.
+func (s *Service) requireNoRemote(ctx context.Context, o LoginOptions) error {
+	current, err := s.Remote(ctx)
+	if err != nil {
+		return err
+	}
+	if current != nil {
+		return &Error{Code: "remote-logged-in", Exit: ExitUsage, Message: "this machine already uses a broker; `addition remote logout` first"}
+	}
+	state, err := vault.Inspect(ctx, s.d.Env)
+	if err != nil {
+		return vaultError(err)
+	}
+	if !state.Empty() {
+		return errNotEmpty
+	}
+	_, err = s.Init(ctx, vault.InitOptions{KeyFile: o.KeyFile})
+	return err
+}
+
+// requestPairing checks the broker holds the keys the code names and sends it this machine's new key.
+func (s *Service) requestPairing(ctx context.Context, invite brokerchan.Invite) (*Remote, string, error) {
+	client, err := s.brokerClient(invite.URL)
+	if err != nil {
+		return nil, "", err
+	}
+	identity, err := client.Identity(ctx)
+	if err != nil {
+		return nil, "", channelError(err, false)
+	}
+	if identity.Fingerprint() != invite.Fingerprint {
+		return nil, "", &Error{Code: "broker-mismatch", Exit: ExitPolicyDenied,
+			Message: "the broker at that address does not hold the keys the invite names; nothing was sent"}
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, "", vaultError(err)
+	}
+	remote := &Remote{s: s, login: brokerchan.Remote{URL: invite.URL, Broker: identity, Key: key}}
+	reply, err := client.Pair(ctx, identity, brokerchan.NewPairRequest(invite.Fingerprint, invite.ID(), invite.MACKey(), key))
+	switch {
+	case errors.Is(err, brokerchan.ErrDenied):
+		return nil, "", &Error{Code: "invalid-invite", Exit: ExitUsage, Message: "the broker did not take this invite: it is wrong, expired or spent"}
+	case errors.Is(err, brokerchan.ErrInviteUsed):
+		return nil, "", &Error{Code: "invite-used", Exit: ExitPolicyDenied,
+			Message: "someone else already used this invite; answer no on the broker and make a new one"}
+	case err != nil:
+		return nil, "", channelError(err, false)
+	case reply.Client != remote.login.ClientID():
+		return nil, "", channelError(brokerchan.ErrResponse, false)
+	}
+	return remote, reply.Client, nil
+}
+
+// awaitGrant waits for the person at the broker, as long as the invite lives.
+func (s *Service) awaitGrant(ctx context.Context, remote *Remote, expires time.Time) (brokerchan.Status, error) {
+	for {
+		var status brokerchan.Status
+		response, err := remote.do(ctx, brokerchan.OpStatus, nil)
+		if typed, ok := errors.AsType[*Error](err); ok && typed.Code == remoteDenied().Code {
+			return status, &Error{Code: "pairing-denied", Exit: ExitPolicyDenied,
+				Message: "the broker did not confirm this pairing, so nothing was stored"}
+		}
+		if err != nil {
+			return status, err
+		}
+		if response.Error != nil || json.Unmarshal(response.Stdout, &status) != nil {
+			return status, channelError(brokerchan.ErrResponse, false)
+		}
+		if status.State == brokerchan.StateActive {
+			return status, nil
+		}
+		if !s.now().Before(expires) {
+			return status, &Error{Code: "invite-expired", Exit: ExitUsage, Message: "the broker did not confirm before the invite expired"}
+		}
+		if err := s.sleep(ctx, pairingPoll); err != nil {
+			return status, interrupted()
+		}
+	}
+}
+
+// cancel ends a login this machine is not going to keep, as far as the broker can be reached.
+func (r *Remote) cancel(ctx context.Context) {
+	ctx, done := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
+	defer done()
+	_, _ = r.do(ctx, brokerchan.OpLogout, nil)
+}
+
+// storeRemote keeps the login and marks the vault, if it still holds nothing of its own.
+func (s *Service) storeRemote(ctx context.Context, login brokerchan.Remote) error {
+	st, err := s.openVault(ctx)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	return txError(st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		accounts, err := tx.ListAccounts(ctx, "")
+		if err != nil {
+			return err
+		}
+		clients, err := tx.ListOAuthClients(ctx)
+		if err != nil {
+			return err
+		}
+		_, synced, err := tx.SyncValue(ctx, syncengine.ConfigKey)
+		if err != nil {
+			return err
+		}
+		keys, err := tx.BrokerKeys(ctx, vault.BrokerState)
+		if err != nil {
+			return err
+		}
+		if len(accounts) > 0 || len(clients) > 0 || synced || slices.Contains(keys, stateIdentity) {
+			return errNotEmpty
+		}
+		if err := tx.SetBrokerValue(ctx, vault.BrokerState, stateRemote, login.Value()); err != nil {
+			return err
+		}
+		if err := tx.SetRemoteLogin(ctx, true); err != nil {
+			return err
+		}
+		return tx.Audit(ctx, vault.BrokerEvent{Event: vault.AuditRemoteLogin, Client: login.ClientID()})
+	}))
+}
+
+// LogoutResult is `remote logout`'s output; BrokerConfirmed is false when the broker did not say it ended access.
+type LogoutResult struct {
+	State           string `json:"state"`
+	BrokerConfirmed bool   `json:"broker_confirmed"`
+	Next            string `json:"next,omitempty"`
+}
+
+// RemoteLogout ends this client at the broker and forgets its login. A broker that cannot be reached keeps the
+// login, unless local says to forget it anyway.
+func (s *Service) RemoteLogout(ctx context.Context, local bool) (*LogoutResult, error) {
+	remote, err := s.Remote(ctx)
+	if typed, ok := errors.AsType[*Error](err); ok && typed.Code == "invalid-remote" && local {
+		return s.forgetRemote(ctx, "", false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if remote == nil {
+		return nil, &Error{Code: "not-logged-in", Exit: ExitUsage, Message: "this machine does not use a broker"}
+	}
+	response, err := remote.do(ctx, brokerchan.OpLogout, nil)
+	confirmed := err == nil && response.Error == nil
+	if typed, ok := errors.AsType[*Error](err); ok && typed.Code != remoteDenied().Code && !local {
+		return nil, typed
+	}
+	if !remote.stored {
+		return logoutResult(confirmed), nil
+	}
+	return s.forgetRemote(ctx, remote.login.ClientID(), confirmed)
+}
+
+func (s *Service) forgetRemote(ctx context.Context, client string, confirmed bool) (*LogoutResult, error) {
+	st, err := s.openVault(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	err = st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if err := tx.DeleteBrokerValue(ctx, vault.BrokerState, stateRemote); err != nil {
+			return err
+		}
+		if err := tx.SetRemoteLogin(ctx, false); err != nil {
+			return err
+		}
+		return tx.Audit(ctx, vault.BrokerEvent{Event: vault.AuditRemoteLogout, Client: client})
+	})
+	if err != nil {
+		return nil, txError(err)
+	}
+	return logoutResult(confirmed), nil
+}
+
+func logoutResult(confirmed bool) *LogoutResult {
+	result := &LogoutResult{State: "logged-out", BrokerConfirmed: confirmed}
+	if !confirmed {
+		result.Next = "on the broker, `addition serve clients list`, and remove this client if it is still there"
+	}
+	return result
+}

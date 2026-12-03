@@ -85,6 +85,20 @@ func (s *Store) AppendCall(ctx context.Context, r CallRecord) (int64, error) {
 	return id, err
 }
 
+// AppendCallIf is AppendCall that writes nothing, and returns check's error, when check fails under the same
+// writer lock.
+func (s *Store) AppendCallIf(ctx context.Context, r CallRecord, check func(context.Context, *Tx) error) (int64, error) {
+	var id int64
+	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
+		err := check(ctx, tx)
+		if err == nil {
+			id, err = tx.appendCall(ctx, r)
+		}
+		return err
+	})
+	return id, err
+}
+
 type storedCall struct {
 	CallRecord
 	createdAt, sealed, prevHash, rowHash string

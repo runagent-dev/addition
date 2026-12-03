@@ -280,6 +280,7 @@ func (b *brokerHarness) pair(c *thinClient, o pairOptions) pairing {
 		select {
 		case <-requested:
 		case <-loginDone:
+			b.clock.Advance(time.Minute) // a client that gave up without asking lets the invite lapse
 		case <-ctx.Done():
 		}
 		return ctx.Err()

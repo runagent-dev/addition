@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -102,6 +103,35 @@ type VaultImportEvent struct{ Clients, Accounts int }
 
 func (e VaultImportEvent) auditEntry() (auditEntry, error) {
 	return countEntry("vault-import", e.Clients, e.Accounts)
+}
+
+// The events of the broker and of a thin client's login.
+const (
+	AuditBrokerInvite        = "broker-invite"
+	AuditBrokerPair          = "broker-pair"
+	AuditBrokerClientRemoved = "broker-client-removed"
+	AuditRemoteLogin         = "remote-login"
+	AuditRemoteLogout        = "remote-logout"
+)
+
+var brokerClientPattern = regexp.MustCompile(`^([0-9a-f]{32})?$`)
+
+// BrokerEvent is one of the broker events above; Client is the opaque client id, empty before there is one.
+type BrokerEvent struct {
+	Event  string
+	Client string
+}
+
+func (e BrokerEvent) auditEntry() (auditEntry, error) {
+	switch e.Event {
+	case AuditBrokerInvite, AuditBrokerPair, AuditBrokerClientRemoved, AuditRemoteLogin, AuditRemoteLogout:
+	default:
+		return auditEntry{}, fmt.Errorf("%w: unknown broker event", ErrInvalidAuditEvent)
+	}
+	if !brokerClientPattern.MatchString(e.Client) {
+		return auditEntry{}, fmt.Errorf("%w: malformed client id", ErrInvalidAuditEvent)
+	}
+	return auditEntry{event: e.Event, details: map[string]string{"client": e.Client}}, nil
 }
 
 func countEntry(event string, clients, accounts int) (auditEntry, error) {

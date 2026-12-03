@@ -56,6 +56,8 @@ type deps struct {
 	syncTimeout, syncCommandTimeout time.Duration
 	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
 	resolveMailbox                  func(ctx context.Context, location string) (string, error)
+	// brokerReady is for tests: it gets the address `serve` listens on once it does.
+	brokerReady func(url string)
 	// watchJitter replaces the random spread of `sync watch`'s waits.
 	watchJitter func(time.Duration) time.Duration
 	// beforeWatchStatus runs in `sync watch` between reading the config and the membership.

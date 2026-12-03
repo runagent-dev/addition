@@ -91,6 +91,8 @@ type CallSummary struct {
 	RequestBytes  int64     `json:"request_bytes"`
 	ResponseBytes int64     `json:"response_bytes"`
 	ClaimedAgent  string    `json:"claimed_agent,omitempty"`
+	// Client names the broker client the call was made for.
+	Client string `json:"client,omitempty"`
 	// Attempts is how many attempts the call made, when it made more than none.
 	Attempts int `json:"attempts,omitempty"`
 	// StartPurged marks a call whose started row a purge removed; it is described from its closing row.
@@ -354,6 +356,9 @@ func openDetails(ctx context.Context, v vault.CallLogView, call *listedCall, hoo
 			call.Reason = sum.Reason
 		}
 		call.Attempts = max(call.Attempts, sum.Attempts)
+		if sum.Client != "" {
+			call.Client = sum.Client
+		}
 	}
 	return nil
 }
@@ -363,10 +368,15 @@ type eventSummary struct {
 	Path     string `json:"path,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Attempts int    `json:"attempts,omitempty"`
+	Client   string `json:"client,omitempty"`
 }
 
 func summarize(d CallDetails) []byte {
-	raw, _ := json.Marshal(eventSummary{Path: d.Path, Reason: d.Reason, Attempts: len(d.Attempts)})
+	sum := eventSummary{Path: d.Path, Reason: d.Reason, Attempts: len(d.Attempts)}
+	if d.Client != nil {
+		sum.Client = d.Client.Name
+	}
+	raw, _ := json.Marshal(sum)
 	return raw
 }
 

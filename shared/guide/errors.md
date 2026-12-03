@@ -52,6 +52,14 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `wrong-passphrase`, `bad-bundle`, `weak-passphrase`, `passphrase-mismatch`, `no-passphrase`, `bundle-too-large` | 2 | `addition guide vault` |
 | `import-conflict` | 2 | `--skip-existing` or `--replace` (`addition guide vault`) |
 | `unknown-account`, `unknown-call` | 2 | No such account or logged call |
+| `remote-logged-in`, `not-logged-in` | 2 | This machine does, or does not, use a broker (`addition guide broker`) |
+| `remote-ambiguous`, `invalid-remote` | 2 | `ADDITION_REMOTE` clashes with this data dir, or is not an identity; ask the user |
+| `remote-denied` | 3 | The broker removed or expired this client: ask the user for a new invite |
+| `not-granted`, `not-allowed` | 6 | Outside this client's grant: `addition accounts list`; ask the user |
+| `response-too-large` | 2 | Over 16 MiB through a broker: ask for less |
+| `broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` | 5 | Retry reads; before repeating a write, ask the user to check the broker's log |
+| `vault-not-empty`, `broker-not-configured`, `serve-running`, `unknown-client`, `client-exists`, `too-many-clients`, `invite-expired` | 2 | The user's broker setup: do what the message says |
+| `broker-mismatch`, `invite-used`, `pairing-denied` | 6 | Pairing refused: the user makes a new invite on the broker |
 | `keychain-unavailable`, `no-master-key`, `wrong-master-key`, `invalid-master-key`, `key-file-unsupported` | 2 | Key problems: `addition guide troubleshooting` |
 | `insecure-key-file`, `insecure-home`, `relative-path`, `schema-too-new`, `invalid-account` | 2 | Fix permissions; absolute `ADDITION_HOME`; upgrade; `<app>:<alias>` |
 | `vault-needs-upgrade` | 2 | Only from `addition ui`'s read paths: run `addition doctor`, which applies the upgrade |

@@ -138,6 +138,9 @@ func (o ops) PutOAuthClient(ctx context.Context, c OAuthClient) error {
 	if o.journal == nil {
 		return errOutsideTx
 	}
+	if err := o.refuseOnThinClient(ctx); err != nil {
+		return err
+	}
 	existing, err := o.GetOAuthClient(ctx, c.Provider)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
@@ -264,6 +267,9 @@ func (o ops) CreateAccount(ctx context.Context, a Account) (Account, error) {
 	}
 	if o.journal == nil {
 		return Account{}, errOutsideTx
+	}
+	if err := o.refuseOnThinClient(ctx); err != nil {
+		return Account{}, err
 	}
 	if a.Status == "" {
 		a.Status = AccountActive

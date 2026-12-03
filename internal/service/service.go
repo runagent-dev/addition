@@ -22,11 +22,13 @@ import (
 
 // Deps are the edges of the process the service touches; tests swap them for fakes.
 type Deps struct {
-	CatalogFS   fs.FS
-	GuideFS     fs.FS
-	Env         vault.Env
-	HTTPClient  *http.Client
-	OpenBrowser func(url string) (exited <-chan error)
+	CatalogFS  fs.FS
+	GuideFS    fs.FS
+	Env        vault.Env
+	HTTPClient *http.Client
+	// BrokerHTTPClient reaches a broker; nil sends https through the environment's proxy, loopback http directly.
+	BrokerHTTPClient *http.Client
+	OpenBrowser      func(url string) (exited <-chan error)
 	// OpenPage shows a provider page to the person at the terminal; nil only prints its address.
 	OpenPage        func(url string) error
 	LoopbackTimeout time.Duration

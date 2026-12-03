@@ -21,6 +21,8 @@ const expiringWindow = 5 * time.Minute
 type CheckOptions struct {
 	Refs []string
 	Live bool
+	// Grant, when set, limits the check to a broker client's accounts.
+	Grant *Grant
 }
 
 // AccountCheck is one account's token and scope status.
@@ -48,18 +50,9 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 		return nil, err
 	}
 	defer a.store.Close()
-	var accts []vault.Account
-	for _, ref := range o.Refs {
-		acct, err := a.account(ctx, ref)
-		if err != nil {
-			return nil, err
-		}
-		accts = append(accts, acct)
-	}
-	if len(o.Refs) == 0 {
-		if accts, err = a.store.ListAccounts(ctx, ""); err != nil {
-			return nil, vaultError(err)
-		}
+	accts, err := a.checkTargets(ctx, o)
+	if err != nil {
+		return nil, err
 	}
 	rows := []AccountCheck{}
 	for _, acct := range accts {
@@ -94,6 +87,35 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// checkTargets are the accounts a check names, or every one the caller may see.
+func (a *accountSession) checkTargets(ctx context.Context, o CheckOptions) ([]vault.Account, error) {
+	var accts []vault.Account
+	for _, ref := range o.Refs {
+		var acct vault.Account
+		var err error
+		if o.Grant != nil {
+			acct, err = a.grantedRef(ctx, o.Grant, ref)
+		} else {
+			acct, err = a.account(ctx, ref)
+		}
+		if err != nil {
+			return nil, err
+		}
+		accts = append(accts, acct)
+	}
+	switch {
+	case len(o.Refs) > 0:
+		return accts, nil
+	case o.Grant != nil:
+		return a.granted(ctx, o.Grant)
+	}
+	accts, err := a.store.ListAccounts(ctx, "")
+	if err != nil {
+		return nil, vaultError(err)
+	}
+	return accts, nil
 }
 
 func accessTokenState(cred vault.Credential, found bool, now time.Time) string {

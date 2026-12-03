@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/runagent-dev/addition/internal/brokerchan"
 	"github.com/runagent-dev/addition/internal/vault"
+	"github.com/runagent-dev/addition/shared"
 )
 
 const profilePath = "/gmail/v1/users/me/profile"
@@ -53,8 +55,8 @@ func TestPairingThenCallThroughTheBroker(t *testing.T) {
 	b.api.respond(jsonBody(`{"emailAddress":"me@work.example"}`))
 	c := b.newClient()
 
-	var early result
-	p := b.pair(c, pairOptions{beforeConfirm: func() { early = c.run("accounts", "list") }})
+	var early []map[string]any
+	p := b.pair(c, pairOptions{beforeConfirm: func() { early = b.clientRows() }})
 
 	if p.invite.code != ExitOK || p.login.code != ExitOK {
 		t.Fatalf("invite: %d %s\nlogin: %d %s", p.invite.code, p.invite.stderr, p.login.code, p.login.stderr)
@@ -65,8 +67,8 @@ func TestPairingThenCallThroughTheBroker(t *testing.T) {
 	if state(t, p.invite) != "paired" || state(t, p.login) != "logged-in" {
 		t.Errorf("invite = %s login = %s", p.invite.stdout, p.login.stdout)
 	}
-	if early.code == ExitOK {
-		t.Errorf("a client the broker had not confirmed yet got %s", early.stdout)
+	if len(early) != 1 || early[0]["state"] != "pending" {
+		t.Errorf("before the yes the broker listed %v", early)
 	}
 	if containsAny(p.invite.stdout+p.invite.stderr+p.login.stdout+p.login.stderr, p.code) {
 		t.Error("the invite code left the terminal")
@@ -138,7 +140,7 @@ func TestACompetingRequesterCannotTakeTheGrant(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		client, err := brokerchan.NewClient(invite.URL, brokerchan.ClientOptions{})
+		client, err := brokerchan.NewClient(invite.URL, brokerchan.ClientOptions{Now: b.clock.Now})
 		if err != nil {
 			t.Error(err)
 			return
@@ -163,6 +165,13 @@ func TestACompetingRequesterCannotTakeTheGrant(t *testing.T) {
 			brokerchan.NewPairRequest(invite.Fingerprint, invite.ID(), invite.MACKey(), attacker.Signing)); err != nil {
 			t.Errorf("first request: %v", err)
 		}
+		b.clock.Advance(time.Millisecond)
+		for _, op := range []string{brokerchan.OpAccountsList, brokerchan.OpSearch, brokerchan.OpCall} {
+			sealed := brokerchan.Request{Op: op}
+			if _, err := client.Do(context.Background(), identity, attacker.Signing, sealed); !errors.Is(err, brokerchan.ErrDenied) {
+				t.Errorf("an unconfirmed client's %s: %v", op, err)
+			}
+		}
 	}})
 
 	b.wantError(p.login, ExitPolicyDenied, "invite-used")
@@ -186,6 +195,9 @@ func TestLoginPinsTheBrokerFromTheCode(t *testing.T) {
 	}})
 
 	b.wantError(p.login, ExitPolicyDenied, "broker-mismatch")
+	if p.invite.code != ExitOK || state(t, p.invite) != "expired" {
+		t.Errorf("invite = %d %s %s", p.invite.code, p.invite.stdout, p.invite.stderr)
+	}
 }
 
 func TestInviteRefusesUnknownAccounts(t *testing.T) {
@@ -238,6 +250,7 @@ func TestUnattendedIdentitiesAreNarrowAndShort(t *testing.T) {
 
 func TestForwardedCallsMatchLocalOnes(t *testing.T) {
 	b := newBrokerHarness(t)
+	b.mustAdmin("accounts", "default", "gmail:work")
 	c := b.unattendedClient()
 	cases := map[string]struct {
 		handler func(int, http.ResponseWriter, *http.Request)
@@ -421,7 +434,7 @@ func TestChoosingAmongGrantedAccounts(t *testing.T) {
 
 	r := c.run("call", "gmail", "GET", profilePath)
 	env := b.wantError(r, ExitUsage, "account-required")
-	if !containsAll(env.Error.Message, "work", "third") || strings.Contains(env.Error.Message, hiddenAlias) {
+	if !containsEvery(env.Error.Message, "work", "third") || strings.Contains(env.Error.Message, hiddenAlias) {
 		t.Errorf("message = %q", env.Error.Message)
 	}
 	b.mustAdmin("accounts", "default", "gmail:"+hiddenAlias)
@@ -480,12 +493,12 @@ func TestTheCallIsLoggedBeforeItIsSent(t *testing.T) {
 
 	c.mustRun("call", "gmail", "GET", profilePath)
 
-	if !containsAll(during, `"outcome":"incomplete"`, `"client":"builder"`, profilePath) {
+	if !containsEvery(during, `"outcome":"incomplete"`, `"client":"builder"`, profilePath) {
 		t.Errorf("log while sending = %s", during)
 	}
 	call := decodeJSON[[]map[string]any](t, b.mustAdmin("log"))[0]
 	show := b.mustAdmin("log", "show", call["call_id"].(string))
-	if !containsAll(show.stdout, `"client":{"id":"`, `"name":"builder"`, `"cwd":`, `"parent_pid":`) {
+	if !containsEvery(show.stdout, `"client":{"id":"`, `"name":"builder"`, `"cwd":`, `"parent_pid":`) {
 		t.Errorf("show = %s", show.stdout)
 	}
 	b.mustAdmin("log", "verify")
@@ -830,6 +843,7 @@ func TestEveryOtherCommandIsRefusedOnAThinClient(t *testing.T) {
 			t.Errorf("%q on a thin client: %d %s %s", path, r.code, r.stdout, r.stderr)
 		}
 	}
+	c.deps.guideFS = shared.Guide
 	for path, kind := range remoteCommands {
 		if kind == "local" && slices.Contains([]string{"version", "providers", "tools", "guide"}, path) {
 			c.mustRun(path)
@@ -838,4 +852,13 @@ func TestEveryOtherCommandIsRefusedOnAThinClient(t *testing.T) {
 	if _, err := os.Stat(c.home); err == nil {
 		t.Error("a refused command created a data dir")
 	}
+}
+
+func containsEvery(s string, parts ...string) bool {
+	for _, p := range parts {
+		if !strings.Contains(s, p) {
+			return false
+		}
+	}
+	return true
 }

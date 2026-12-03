@@ -170,6 +170,17 @@ func (o *outputFile) write(ctx context.Context, resp *proxy.Response, guard *pro
 	return size, o.publish()
 }
 
+// store publishes data held in memory, as a forwarded call's response is.
+func (o *outputFile) store(data []byte) error {
+	_, writeErr := o.temp.Write(data)
+	closeErr := o.temp.Close()
+	o.temp = nil
+	if writeErr != nil || closeErr != nil {
+		return badOutput("bad-output", "cannot write %s: %v", o.path, errors.Join(writeErr, closeErr))
+	}
+	return o.publish()
+}
+
 // publish moves the finished temp file to the target: without --force it fails if the target
 // exists; with --force it replaces a regular file but never a symlink.
 func (o *outputFile) publish() error {

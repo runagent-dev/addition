@@ -3,10 +3,11 @@ package cli
 import (
 	"github.com/spf13/cobra"
 
+	"github.com/runagent-dev/addition/internal/brokerchan"
 	"github.com/runagent-dev/addition/internal/service"
 )
 
-func newDescribeCmd(s *service.Service) *cobra.Command {
+func newDescribeCmd(s *service.Service, target *remoteTarget) *cobra.Command {
 	return &cobra.Command{
 		Use:   "describe <op>",
 		Short: "Show one API operation in full, with the `addition call` to run it, as JSON",
@@ -16,6 +17,9 @@ func newDescribeCmd(s *service.Service) *cobra.Command {
 			"An unknown id exits 2 and names the closest operations.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if target.broker != nil {
+				return target.run(cmd, brokerchan.OpDescribe, brokerchan.DescribeArgs{Op: args[0]})
+			}
 			out, err := s.Describe(args[0])
 			if err != nil {
 				return err

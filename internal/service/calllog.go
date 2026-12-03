@@ -42,6 +42,12 @@ type Caller struct {
 	ParentPID     int
 }
 
+// LoggedClient is the broker client a forwarded call was made for.
+type LoggedClient struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // CallDetails is the sealed part of a call_log row.
 type CallDetails struct {
 	Path            string        `json:"path,omitempty"`
@@ -57,6 +63,8 @@ type CallDetails struct {
 	Error           string        `json:"error,omitempty"`
 	// Attempts are the statuses of every attempt the call made, in order; 0 is one that got no response.
 	Attempts []int `json:"attempts,omitempty"`
+	// Client is set for a call a broker made; Cwd and the parent are then what that client reported.
+	Client *LoggedClient `json:"client,omitempty"`
 }
 
 // RecordedBody is a body as logged: its text up to MaxLoggedBody, or only its size and sha256 when it is
@@ -93,7 +101,10 @@ type callLog struct {
 // newCallLog starts the record of a call; provider and acct may be unknown (nil, zero) for a refusal.
 func (s *Service) newCallLog(ctx context.Context, a *accountSession, provider *catalog.Provider, acct vault.Account, req callRequest, notices io.Writer) *callLog {
 	caller := Caller{}
-	if s.d.Caller != nil {
+	switch {
+	case req.caller != nil:
+		caller = *req.caller
+	case s.d.Caller != nil:
 		caller = s.d.Caller()
 	}
 	l := &callLog{s: s, store: a.store, notices: notices, caller: caller, req: req, provider: provider, row: vault.CallRecord{
@@ -249,13 +260,26 @@ func (l *callLog) start(ctx context.Context, target *url.URL, token string) erro
 	writeCtx, cancel := context.WithTimeout(ctx, l.s.d.AuditTimeout)
 	defer cancel()
 	l.startAt = l.s.now()
-	if _, err := l.store.AppendCall(writeCtx, row); err != nil {
+	if err := l.appendStarted(writeCtx, row); err != nil {
+		if typed, ok := errors.AsType[*Error](err); ok {
+			return typed
+		}
 		if ctx.Err() != nil {
 			return interrupted()
 		}
 		return logUnavailable(err)
 	}
 	return nil
+}
+
+// appendStarted writes the started row; for a broker client, only while its access holds under the same lock.
+func (l *callLog) appendStarted(ctx context.Context, row vault.CallRecord) error {
+	if l.req.grant == nil {
+		_, err := l.store.AppendCall(ctx, row)
+		return err
+	}
+	_, err := l.store.AppendCallIf(ctx, row, func(ctx context.Context, tx *vault.Tx) error { return l.req.grant.Live(ctx, tx) })
+	return err
 }
 
 func logUnavailable(err error) *Error {
@@ -273,13 +297,24 @@ func logUnavailable(err error) *Error {
 func (l *callLog) sealed(event string, d CallDetails, secrets *secretMatcher) (vault.CallRecord, error) {
 	row := l.row
 	row.Event = event
+	var client *LoggedClient
+	if l.req.grant != nil {
+		client = &l.req.grant.Client
+	}
 	if l.unsure {
 		row.DetailsWithheld = true
 		if event == vault.CallRefused {
 			row.Host = ""
 		}
-		return row, nil
+		if client == nil {
+			return row, nil
+		}
+		details := CallDetails{Client: client} // addition's own id and name, so always safe to keep
+		raw, err := json.Marshal(details)
+		row.Details, row.Summary = raw, summarize(details)
+		return row, err
 	}
+	d.Client = client
 	row.Host, row.ClaimedAgent = secrets.redact(row.Host), claimedAgent(l.caller.ClaimedAgent, secrets)
 	d.Path, d.Cwd, d.ParentProcess, d.Error = secrets.redact(d.Path), secrets.redact(d.Cwd), secrets.redact(d.ParentProcess), secrets.redact(d.Error)
 	details, err := json.Marshal(d)
