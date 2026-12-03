@@ -32,6 +32,8 @@ const (
 	authFailureCost    = 5
 	maxRateKeys        = 10000
 	refusalQuiet       = time.Second
+	// stopGrace is how long Close waits for operations: a started token refresh must finish and commit.
+	stopGrace = 45 * time.Second
 )
 
 // Limits bound what the listener takes; a zero field takes its default.
@@ -90,6 +92,11 @@ type Server struct {
 	inFlight int
 	bytes    int64
 	holding  map[string]int
+	stopped  bool
+	running  sync.WaitGroup
+	// stopping ends when the server stops, and ends the operations in flight with it.
+	stopping context.Context
+	stop     context.CancelFunc
 
 	logMu       sync.Mutex
 	lastRefusal time.Time
@@ -113,7 +120,42 @@ func New(cfg Config) *Server {
 	for _, h := range cfg.AllowHosts {
 		s.hosts[netserve.HostName(h)] = true
 	}
+	s.stopping, s.stop = context.WithCancel(context.Background())
 	return s
+}
+
+// Stop ends the operations in flight and starts no more.
+func (s *Server) Stop() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	s.stop()
+}
+
+// Close stops and waits for the operations in flight to settle.
+func (s *Server) Close() {
+	s.Stop()
+	settled := make(chan struct{})
+	go func() {
+		s.running.Wait()
+		close(settled)
+	}()
+	grace := time.NewTimer(stopGrace)
+	defer grace.Stop()
+	select {
+	case <-settled:
+	case <-grace.C:
+	}
+}
+
+// begin counts an operation in, unless the server is stopping.
+func (s *Server) begin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.stopped {
+		s.running.Add(1)
+	}
+	return !s.stopped
 }
 
 type refusal struct {
@@ -314,8 +356,13 @@ func (s *Server) rpc(r *http.Request, x *exchange) *refusal {
 	if refused != nil {
 		return refused
 	}
+	if !s.begin() {
+		return busy
+	}
+	defer s.running.Done()
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
+	defer context.AfterFunc(s.stopping, cancel)()
 	sealed, sealedSig, err := s.cfg.Broker.Execute(ctx, access, body)
 	s.cfg.Broker.Pushed(ctx)
 	if refused := refusalFor(err); refused != nil {

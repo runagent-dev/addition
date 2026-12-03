@@ -420,11 +420,17 @@ func (s *Service) RemoteLogout(ctx context.Context, local bool) (*LogoutResult, 
 	if err != nil {
 		return nil, err
 	}
-	if remote == nil {
+	switch {
+	case remote == nil:
 		return nil, &Error{Code: "not-logged-in", Exit: ExitUsage, Message: "this machine does not use a broker"}
+	case local && !remote.stored:
+		return nil, usageError("--local forgets a stored login; this one is ADDITION_REMOTE, so unset it")
 	}
 	response, err := remote.do(ctx, brokerchan.OpLogout, nil)
-	confirmed := err == nil && response.Error == nil
+	if err == nil {
+		err = finish(response, io.Discard, nil)
+	}
+	confirmed := err == nil
 	if typed, ok := errors.AsType[*Error](err); ok && typed.Code != remoteDenied().Code && !local {
 		return nil, typed
 	}

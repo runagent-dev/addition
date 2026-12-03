@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/brokerchan"
@@ -78,8 +79,12 @@ func (b *Broker) Pair(ctx context.Context, body []byte) (reply, signature []byte
 			}
 			return nil
 		}
-		if _, taken, err := readRecord[clientRecord](ctx, tx, vault.BrokerClient, id); err != nil || taken {
-			return errors.Join(err, ErrBrokerDenied)
+		_, taken, err := readRecord[clientRecord](ctx, tx, vault.BrokerClient, id)
+		switch {
+		case err != nil:
+			return err
+		case taken:
+			return ErrBrokerDenied
 		}
 		client := clientRecord{ID: id, Name: defaultName(invite.Name, id), Key: request.Key, Accounts: invite.Accounts,
 			Pending: true, Invite: invite.ID, CreatedAt: b.s.now().UTC(), ExpiresAt: invite.Expires}
@@ -115,8 +120,11 @@ func (b *Broker) Authorize(ctx context.Context, header brokerchan.Header, signat
 		return nil, ErrBrokerDenied
 	}
 	fresh, err := b.store.NonceFresh(ctx, client.ID, header.Nonce, date)
-	if err != nil || !fresh {
-		return nil, errors.Join(err, ErrBrokerDenied)
+	switch {
+	case err != nil:
+		return nil, err
+	case !fresh:
+		return nil, ErrBrokerDenied
 	}
 	return &BrokerAccess{Header: header}, nil
 }
@@ -148,13 +156,19 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 	var client clientRecord
 	err := b.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		fresh, err := tx.SpendNonce(ctx, header.Client, header.Nonce, time.UnixMilli(header.Date), b.s.now().Add(-nonceRetention))
-		if err != nil || !fresh {
-			return errors.Join(err, ErrBrokerDenied)
+		switch {
+		case err != nil:
+			return err
+		case !fresh:
+			return ErrBrokerDenied
 		}
 		var found bool
 		client, found, err = readRecord[clientRecord](ctx, tx, vault.BrokerClient, header.Client)
-		if err != nil || !found || client.expired(b.s.now()) {
-			return errors.Join(err, ErrBrokerDenied)
+		switch {
+		case err != nil:
+			return err
+		case !found || client.expired(b.s.now()):
+			return ErrBrokerDenied
 		}
 		if op == brokerchan.OpStatus || op == brokerchan.OpLogout {
 			return nil
@@ -189,6 +203,53 @@ func (b *Broker) grant(client clientRecord) *Grant {
 	return &Grant{Client: LoggedClient{ID: client.ID, Name: client.Name}, Accounts: client.Accounts, Live: b.live(client.ID)}
 }
 
+// The longest arguments a client may send: all are far past any real one, and a refused call is logged.
+const (
+	maxArgumentName = 256
+	maxArgumentText = 16 << 10
+	maxArgumentList = 64 << 10
+	maxSearchText   = 1 << 10
+)
+
+var errLongArgument = &Error{Code: "bad-request", Exit: ExitUsage, Message: "an argument is longer than a broker takes"}
+
+type bounded interface{ tooLong() bool }
+
+type callArgs struct{ brokerchan.CallArgs }
+
+func (a *callArgs) tooLong() bool {
+	list := 0
+	for _, v := range slices.Concat(a.Query, a.Headers) {
+		if len(v) > maxArgumentText {
+			return true
+		}
+		list += len(v) + 1
+	}
+	return list > maxArgumentList || len(a.Path) > maxArgumentText ||
+		max(len(a.App), len(a.Account), len(a.Method)) > maxArgumentName
+}
+
+type refArgs struct{ brokerchan.RefArgs }
+
+func (a *refArgs) tooLong() bool { return len(a.Ref) > maxArgumentName }
+
+type checkArgs struct{ brokerchan.CheckArgs }
+
+// tooLong also keeps `accounts check` to the one account the command takes.
+func (a *checkArgs) tooLong() bool {
+	return len(a.Refs) > 1 || len(a.Refs) == 1 && len(a.Refs[0]) > maxArgumentName
+}
+
+type searchArgs struct{ brokerchan.SearchArgs }
+
+func (a *searchArgs) tooLong() bool {
+	return len(a.Query) > maxSearchText || max(len(a.App), len(a.Effect)) > maxArgumentName
+}
+
+type describeArgs struct{ brokerchan.DescribeArgs }
+
+func (a *describeArgs) tooLong() bool { return len(a.Op) > maxArgumentName }
+
 // run does one listed operation; there is no other.
 func (b *Broker) run(ctx context.Context, client clientRecord, request brokerchan.Request) brokerchan.Response {
 	grant := b.grant(client)
@@ -204,22 +265,22 @@ func (b *Broker) run(ctx context.Context, client clientRecord, request brokercha
 	case brokerchan.OpAccountsList:
 		value, err = b.s.ListGranted(ctx, grant)
 	case brokerchan.OpAccountsShow:
-		var args brokerchan.RefArgs
+		var args refArgs
 		if err = decodeArgs(request.Args, &args); err == nil {
 			value, err = b.s.ShowGranted(ctx, grant, args.Ref)
 		}
 	case brokerchan.OpAccountsCheck:
-		var args brokerchan.CheckArgs
+		var args checkArgs
 		if err = decodeArgs(request.Args, &args); err == nil {
 			value, err = b.s.CheckAccounts(ctx, CheckOptions{Refs: args.Refs, Live: args.Live, Grant: grant})
 		}
 	case brokerchan.OpSearch:
-		var args brokerchan.SearchArgs
+		var args searchArgs
 		if err = decodeArgs(request.Args, &args); err == nil {
 			value, err = b.s.SearchGranted(ctx, grant, SearchOptions{Query: args.Query, App: args.App, Effect: args.Effect, Limit: args.Limit})
 		}
 	case brokerchan.OpDescribe:
-		var args brokerchan.DescribeArgs
+		var args describeArgs
 		if err = decodeArgs(request.Args, &args); err == nil {
 			value, err = b.s.DescribeGranted(ctx, grant, args.Op)
 		}
@@ -238,11 +299,14 @@ func (b *Broker) run(ctx context.Context, client clientRecord, request brokercha
 	return brokerchan.Response{Stdout: stdout.Bytes()}
 }
 
-func decodeArgs(raw json.RawMessage, args any) error {
+func decodeArgs(raw json.RawMessage, args bounded) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(args); err != nil {
 		return usageError("the request's arguments are not understood; is the client newer than the broker?")
+	}
+	if args.tooLong() {
+		return errLongArgument
 	}
 	return nil
 }
@@ -252,16 +316,15 @@ func (b *Broker) status(ctx context.Context, client clientRecord) (brokerchan.St
 	if err != nil {
 		return brokerchan.Status{}, err
 	}
-	state := brokerchan.StateActive
 	if client.Pending {
-		state = brokerchan.StatePending
+		return brokerchan.Status{State: brokerchan.StatePending, Accounts: []string{}}, nil
 	}
-	return brokerchan.Status{State: state, Accounts: grantedNames(client.Accounts, names)}, nil
+	return brokerchan.Status{State: brokerchan.StateActive, Accounts: grantedNames(client.Accounts, names)}, nil
 }
 
 // call is `addition call` for a client: the same engine and call log, its output held for sealing.
 func (b *Broker) call(ctx context.Context, grant *Grant, request brokerchan.Request) brokerchan.Response {
-	var args brokerchan.CallArgs
+	var args callArgs
 	if err := decodeArgs(request.Args, &args); err != nil {
 		return brokerchan.Response{Error: failureFor(err)}
 	}

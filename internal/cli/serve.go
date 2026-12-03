@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
@@ -91,7 +92,7 @@ func (o *serveOptions) normalize() error {
 		}
 	}
 	if err := o.network.Normalize(); err != nil {
-		return usageError(err.Error())
+		return usageError(strings.NewReplacer("--host", "--listen", "--port", "--listen's port").Replace(err.Error()))
 	}
 	return nil
 }
@@ -149,8 +150,10 @@ func runServe(ctx context.Context, s *service.Service, d deps, o serveOptions, s
 	logs := &lockedWriter{w: stderr}
 	handler := brokerserve.New(brokerserve.Config{Broker: broker, Now: d.env.Now, Log: logs,
 		AllowHosts: append([]string{o.network.Host}, o.network.AllowHosts...), ClientIPHeader: o.clientIPHeader})
+	defer handler.Close() // before the broker's vault closes: a started call and its refresh are settled first
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	context.AfterFunc(ctx, handler.Stop)
 	var readyErr error
 	err = netserve.Serve(ctx, handler, logs, d.env.Now, o.network, func(l netserve.Listening) {
 		public := o.publicURL

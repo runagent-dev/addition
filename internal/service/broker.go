@@ -509,8 +509,12 @@ func (in *inviteSession) activate(ctx context.Context, inviteID, clientID string
 		if !found || invite.Client != clientID || !in.s.now().Before(invite.Expires) {
 			return &Error{Code: "invite-expired", Exit: ExitUsage, Message: "the invite expired or was cancelled; nothing was granted"}
 		}
-		if client, found, err = readRecord[clientRecord](ctx, tx, vault.BrokerClient, clientID); err != nil || !found {
-			return errors.Join(err, &Error{Code: "invite-expired", Exit: ExitUsage, Message: "the client gave up; nothing was granted"})
+		client, found, err = readRecord[clientRecord](ctx, tx, vault.BrokerClient, clientID)
+		switch {
+		case err != nil:
+			return err
+		case !found:
+			return &Error{Code: "invite-expired", Exit: ExitUsage, Message: "the client gave up; nothing was granted"}
 		}
 		client.Pending, client.Invite, client.ExpiresAt = false, "", time.Time{}
 		if err := writeRecord(ctx, tx, vault.BrokerClient, client.ID, client); err != nil {
