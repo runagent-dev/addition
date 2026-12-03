@@ -1177,8 +1177,8 @@ so a stalled one cannot hold the client long past it.
   nonce and sizes; no account, operation or content.
 
 **Operations.** `status`, `logout`, `call`, `accounts.list`, `accounts.show`, `accounts.check`, `search`,
-`describe`. Anything else is refused: the call log, activity, settings, account management, OAuth clients, sync and
-tokens have no operation. Curated tool commands do not exist yet (cli-plan M5), so none is forwarded; `addition
+`describe`, and S2b's three `connect` operations (§6.2). Anything else is refused: the call log, activity, settings,
+other account management, OAuth clients, sync and reading tokens have no operation. Curated tool commands do not exist yet (cli-plan M5), so none is forwarded; `addition
 tools` and `providers` list the local catalog on either side.
 
 **Grants** hold account record ids, chosen by `--allow` at the broker's terminal (at least one). They are resolved
@@ -1240,10 +1240,10 @@ sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
 
 | Commands | Behaviour |
 |---|---|
-| `call`, `search`, `describe`, `accounts` (`list`, `show`, `check`, also `auth check`) | run on the broker |
+| `call`, `search`, `describe`, `accounts` (`list`, `show`, `check`, also `auth check`), `connect` (§6.2) | run on the broker |
 | `version`, `help`, `guide`, `providers`, `tools`, `init`, `mailbox serve`, `remote logout`, plain `addition` (help) | local: they touch no account |
 | `remote login` | refused: already logged in |
-| everything else (`connect`, `client`, `accounts default`/`remove`, `vault`, `sync`, `log`, `ui`, `doctor`, `serve`) | refused, `remote-logged-in` (exit 2) |
+| everything else (`client`, `accounts default`/`remove`, `vault`, `sync`, `log`, `ui`, `doctor`, `serve`) | refused, `remote-logged-in` (exit 2) |
 
 - A forwarded command never falls back to a local account: a remote login that cannot be read is an error. A data
   dir that cannot be inspected stops every command that is not local, except `doctor` and `ui`, which report it.
@@ -1299,6 +1299,76 @@ request on stderr: time, route, status and a shortened client id, never an opera
 `not-logged-in`, `login-changed`, `vault-not-empty`, `ui-running`, `broker-not-configured`, `unknown-client`, `client-exists`, `too-many-clients`,
 `invite-expired`, `serve-running`, `response-too-large` (2), `broker-mismatch`, `invite-used`, `pairing-denied` (6),
 `broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` (5).
+
+### 6.2 What S2b pins
+
+**Invite flags.** `serve invite ... [--connect [--connect-new]]`. Neither is ever on by default, and a client keeps
+what its invite said for as long as it lives; `serve clients list` shows `connect` and `connect_new`.
+
+- `--connect` lets the client reconnect the accounts in its grant. `--connect-new` (needs `--connect`) also lets it
+  add accounts named `<client>--<alias>`.
+- `--connect-new` needs `--name`, of at most 24 characters and not shaped like a credential, since the name is the
+  namespace. `--allow` still names at least one account.
+- `--unattended --connect` needs `--reusable`: a single-use identity could start an OAuth connect and never finish it.
+- A client name is as in §6.1: lower-case letters, digits and single dashes, not ending in a dash, so the first `--`
+  of `<client>--<alias>` always ends the name.
+- Every `serve invite --name <n>` is refused (`namespace-taken`) while any app has an alias `<n>--...`, checked in the
+  transaction that stores the invite. So a later client never inherits what an earlier one of its name added; to hand
+  such an account to a re-paired machine, use another name and `--allow` it.
+
+**Reserved aliases.** `addition connect` (CLI, web UI, two-step) never creates an alias containing `--`
+(`reserved-alias`), checked before any authorization and again in the transaction that stores. Only a broker
+connect creates one. Aliases that already exist, made before this release or by a client, keep working: they are
+used, reconnected, removed, exported, imported and synced like any other. `vault import` and sync apply move
+existing accounts, so they keep such aliases rather than lose an account; sync ops are validated as before.
+
+**Operations.** Three more, refused to a pending client like any other:
+
+| Op | Args | Answer |
+|---|---|---|
+| `connect.start` | `app`, `alias`, `method` | `{authorize_url, expires_at, next}` |
+| `connect.complete` | `url` (the pasted redirect) | the connect result |
+| `connect.token` | `app`, `alias`, `method`, `token` | the connect result |
+
+`app`, `alias` and `method` are at most 256 bytes, `url` and `token` at most 16 KiB.
+
+**What a client may connect.** (app, alias) is allowed when it names an account in the grant (reconnect), or, with
+`connect_new`, when the alias is `<client>--<rest>` (`rest` not starting with `-`, holding no `--`) and the app has
+no account under it (new). Everything else, including every request of a client without `connect`, gets one refusal,
+`not-granted` (exit 6), whose text depends on the client's own name only. It is decided from the granted records and,
+inside the client's namespace, that one alias; nothing is pulled, built or sent first. An account in the namespace
+that is not in the grant (sync or an import brought it) gets the same refusal, so a client can infer no more than
+that one of its own names is taken. A grant already holding 64 accounts takes no new one (`grant-full`).
+
+**One snapshot.** The start of a flow records the grant (client id and serial) and the target: the account's record
+id and connection id, or "new". It is carried to the end and checked, never looked up again by alias alone:
+
+- the grant (not removed, not expired, still the same serial) is checked before each request to a provider (code
+  exchange, identity lookup, token check) and again in the transaction that stores;
+- that transaction stores only while the alias still has that record and connection, or still no account; otherwise
+  `account-changed` and nothing is stored;
+- a new account's record id joins the grant in that same transaction, and the `connect` audit row names the client.
+
+**OAuth** is the paste-back flow. The broker keeps the PKCE verifier and client secret, and the pending
+authorization carries the sealed binding above. Only that grant completes it: another client, a re-paired one, and
+the broker's own `connect --complete` or web UI get `unknown-state`, which leaves it pending; and a client cannot
+complete one the broker's person started. A target that changed since the start ends it (`account-changed`). A grant
+keeps at most 8 unclaimed pending authorizations, the oldest giving way, and loses them when it is removed.
+
+**API tokens.** The client resolves the method from its own catalog, reads `--token-stdin`, `--token-env` or the
+hidden prompt, checks the token's shape, and sends it sealed in `connect.token`; it stores nothing. The broker
+verifies it as a local connect does before storing it. The token is in no output, error, log or call log.
+
+**The thin client** runs `connect` on the broker, with the same output and exit codes. OAuth needs `--no-browser`,
+then `--complete`: without it the command is refused (`usage`) before anything is sent. A `connect.complete` or
+`connect.token` whose signed answer never arrives, or says `interrupted`, warns that the account may have been
+connected. A failure of the broker's own storage is HTTP 500 (`broker-error`).
+
+**Vault** (migration 010): `pending_auth` gains `broker_grant` (the grant's serial, empty for a local one) and
+`broker_binding` (sealed, AAD naming the row). The schema version keeps an older binary, which would complete a
+client's authorization locally, from opening the vault.
+
+**New errors:** `reserved-alias`, `namespace-taken`, `grant-full` (exit 2).
 
 ## 7. Moving between local and hosted
 
