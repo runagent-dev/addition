@@ -23,6 +23,8 @@ type parkedToken struct {
 	// Superseded marks a token whose account's home moved to another device; it is kept, sealed and
 	// redacted, so a rebuild that voids the move hands it back.
 	Superseded bool `json:"superseded,omitempty"`
+	// Revoking marks a superseded token whose revocation is in flight: no rebuild hands it back any more.
+	Revoking bool `json:"revoking,omitempty"`
 }
 
 // parkHomeRefreshToken keeps a refresh token that stays on this device under its connection, apart from the
@@ -59,7 +61,7 @@ func (o ops) parked(ctx context.Context, connectionID string) (parkedToken, bool
 // account record and provider and the same client issued it.
 func (o ops) homeRefreshToken(ctx context.Context, record, provider, connectionID, issuer string) (string, bool, error) {
 	p, found, err := o.parked(ctx, connectionID)
-	if err != nil || !found || p.Record != record || p.Provider != provider || p.Issuer != issuer {
+	if err != nil || !found || p.Record != record || p.Provider != provider || p.Issuer != issuer || p.Revoking {
 		return "", false, err
 	}
 	if p.Superseded { // the connection is current here again: the move that superseded it was voided
@@ -268,6 +270,30 @@ func (o ops) ClientOpIsCurrent(ctx context.Context, author string, seq int64) (b
 		return false, nil
 	}
 	return err == nil && current.ClientID == f.ClientID && current.ClientSecret == f.ClientSecret, err
+}
+
+// MarkParkedRevoking marks the superseded token parked for a connection as being revoked, so a rebuild that
+// voids the move meanwhile cannot hand it back; ok is false when it is no longer parked and superseded.
+func (t *Tx) MarkParkedRevoking(ctx context.Context, connectionID string) (SupersededToken, bool, error) {
+	p, found, err := t.parked(ctx, connectionID)
+	if err != nil || !found || !p.Superseded {
+		return SupersededToken{}, false, err
+	}
+	p.Revoking = true
+	if err := t.storeParked(ctx, connectionID, p); err != nil {
+		return SupersededToken{}, false, err
+	}
+	return SupersededToken{ConnectionID: connectionID, Provider: p.Provider, Record: p.Record, Token: p.Token}, true, nil
+}
+
+// ClearParkedRevoking takes back MarkParkedRevoking after a revocation that did not happen.
+func (t *Tx) ClearParkedRevoking(ctx context.Context, connectionID string) error {
+	p, found, err := t.parked(ctx, connectionID)
+	if err != nil || !found || !p.Revoking {
+		return err
+	}
+	p.Revoking = false
+	return t.storeParked(ctx, connectionID, p)
 }
 
 // SupersededFor returns the superseded token parked for a connection, if it is still parked and superseded.

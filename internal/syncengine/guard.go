@@ -442,7 +442,7 @@ func candidateOf(h CoreHeader, body vault.OpBody) exposureCandidate {
 	case vault.OpClient:
 		var f vault.ClientFields
 		if json.Unmarshal(body.Fields, &f) == nil {
-			c.Provider, c.ClientID = f.Root, f.ClientID
+			c.Provider, c.ClientID, c.Op = f.Root, f.ClientID, &OpRef{Author: h.Device, Seq: h.Seq}
 		}
 	case vault.OpTombstone:
 		var f vault.TombstoneFields
@@ -464,8 +464,10 @@ type Exposure struct {
 	Record string `json:"record"`
 	Kind   string `json:"kind"`
 	// Connection is the connection a credential op carries: one record can expose several.
-	Connection string   `json:"connection,omitempty"`
-	Removed    []string `json:"removed"`
+	Connection string `json:"connection,omitempty"`
+	// Op is a client op's place in the log: each secret a client record ever held is its own exposure.
+	Op      *OpRef   `json:"op,omitempty"`
+	Removed []string `json:"removed"`
 	// What the op's own body names, never a secret, so rotation steps can be given without the record.
 	Provider   string `json:"provider,omitempty"`
 	Alias      string `json:"alias,omitempty"`
@@ -498,12 +500,16 @@ func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution
 		held    int64
 		devices []string
 		seen    map[string]int64
+		cutoff  map[string]int64
 	}
 	var removals []removal
 	for _, rm := range removalsOf(res) {
-		r := removal{held: rm.Held, devices: rm.Devices, seen: map[string]int64{}}
+		r := removal{held: rm.Held, devices: rm.Devices, seen: map[string]int64{}, cutoff: map[string]int64{}}
 		for _, p := range rm.change.Seen {
 			r.seen[p.Device] = p.Seq
+		}
+		for _, p := range rm.change.Removed {
+			r.cutoff[p.Device] = p.Seq
 		}
 		removals = append(removals, r)
 	}
@@ -518,11 +524,14 @@ func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution
 	for _, cand := range candidates {
 		h := cand.header
 		for _, r := range removals {
-			if h.Epoch > r.held || h.Seq <= r.seen[h.Device] || slices.Contains(r.devices, h.Device) {
+			// A removed device's own op past its cutoff is refused, but the device wrote it, so it knows what it holds.
+			ownLate := slices.Contains(r.devices, h.Device) && h.Seq > r.cutoff[h.Device]
+			if !ownLate && (h.Epoch > r.held || h.Seq <= r.seen[h.Device] || slices.Contains(r.devices, h.Device)) {
 				continue
 			}
 			i := slices.IndexFunc(out, func(o Exposure) bool {
-				return o.Record == cand.Record && o.Connection == cand.Connection && o.ClientID == cand.ClientID
+				return o.Record == cand.Record && o.Connection == cand.Connection && o.ClientID == cand.ClientID &&
+					(o.Op == nil) == (cand.Op == nil) && (o.Op == nil || *o.Op == *cand.Op)
 			})
 			if i < 0 {
 				x := cand.Exposure

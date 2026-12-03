@@ -118,3 +118,32 @@ func TestRevokeTokenKindsAreDataAndDecideWhatIsSent(t *testing.T) {
 		t.Errorf("slack revoke_token_kinds = %v, want [access] (auth.revoke revokes access tokens)", slack.OAuth2.RevokeTokenKinds)
 	}
 }
+
+func TestRotationPagesMustBeOnPublicDNSNames(t *testing.T) {
+	for _, raw := range []string{"https://127.0.0.1/x", "https://[::1]/x", "https://localhost/x", "https://app.localhost/x",
+		"https://intranet/x", "https://exa_mple.com/x", "https://-bad.example/x", "https://10.0.0.1:8443/x"} {
+		if _, err := Load(providerFS(map[string]string{"base.yaml": baseProvider + "rotation:\n  app_access_url: \"" + raw + "\"\n"})); err == nil {
+			t.Errorf("%q was accepted", raw)
+		}
+	}
+	if _, err := Load(providerFS(map[string]string{"base.yaml": baseProvider + "rotation:\n  app_access_url: \"https://myaccount.google.com/x\"\n"})); err != nil {
+		t.Errorf("a public page was refused: %v", err)
+	}
+}
+
+func TestNestedRevokeTokenKindsAreAValidationError(t *testing.T) {
+	for _, bad := range []string{"[[\"access\"]]", "[{\"a\": 1}]", "{\"access\": true}"} {
+		block := strings.Replace(baseProvider, "  revoke_url: \"https://example.com/revoke\"\n",
+			"  revoke_url: \"https://example.com/revoke\"\n  revoke_token_kinds: "+bad+"\n", 1)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("revoke_token_kinds %s panicked: %v", bad, r)
+				}
+			}()
+			if _, err := Load(providerFS(map[string]string{"base.yaml": block})); err == nil {
+				t.Errorf("revoke_token_kinds %s was accepted", bad)
+			}
+		}()
+	}
+}

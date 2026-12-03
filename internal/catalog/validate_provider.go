@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -106,6 +107,19 @@ func validateProvider(fields map[string]any, opts Options) error {
 	validateDoctor(root)
 	validateRotation(root)
 	return err
+}
+
+var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+
+// publicDNSName reports whether host is a dotted DNS name: not an IP address, localhost or a single label.
+func publicDNSName(host string) bool {
+	host = strings.ToLower(host)
+	if net.ParseIP(host) != nil || host == "localhost" || strings.HasSuffix(host, ".localhost") || !strings.Contains(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	badLabel := func(l string) bool { return len(l) > 63 || !dnsLabel.MatchString(l) }
+	return !slices.ContainsFunc(labels, badLabel) && strings.Trim(labels[len(labels)-1], "0123456789") != ""
 }
 
 // validateRotation checks the optional rotation mapping: provider pages a person is sent to.
@@ -226,12 +240,14 @@ func validateOAuth2(o fieldChecker) {
 // validateRevokeTokenKinds checks oauth2.revoke_token_kinds: the token kinds the revoke endpoint accepts.
 func validateRevokeTokenKinds(o fieldChecker) {
 	list, ok := o.fields["revoke_token_kinds"].([]any)
-	seen := map[any]bool{}
+	seen := map[string]bool{}
 	for _, v := range list {
-		if v != TokenKindAccess && v != TokenKindRefresh || seen[v] {
+		kind, isString := v.(string)
+		if !isString || kind != TokenKindAccess && kind != TokenKindRefresh || seen[kind] {
 			ok = false
+			continue
 		}
-		seen[v] = true
+		seen[kind] = true
 	}
 	if !ok || len(list) == 0 {
 		o.fail("revoke_token_kinds", "must list access and/or refresh, each once")
@@ -326,8 +342,8 @@ func (c fieldChecker) pageURL(key string) {
 		return
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
-		c.fail(key, "must be an https URL with a host name and without credentials") // never echoed: it may hold one
+	if err != nil || u.Scheme != "https" || !publicDNSName(u.Hostname()) || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
+		c.fail(key, "must be an https URL on a public DNS name, without credentials") // never echoed: it may hold one
 	}
 }
 

@@ -163,6 +163,9 @@ type person struct {
 	grant string
 	paths map[string]string
 	asked []string
+	// page answers "Type yes once …" (yes when empty); onGrant runs when the grant's list is shown.
+	page    string
+	onGrant func()
 }
 
 func (p *person) Interactive() bool { return true }
@@ -180,9 +183,14 @@ func (p *person) ReadSecret() (string, error) {
 	case strings.Contains(asked, "Paste the token"):
 		a = secondToken
 	case strings.Contains(asked, "Type yes to revoke the grant"):
+		if p.onGrant != nil {
+			p.onGrant()
+		}
 		a = p.grant
 	case strings.Contains(asked, "Type yes once"):
-		a = "yes"
+		if a = p.page; a == "" {
+			a = "yes"
+		}
 	case strings.Contains(asked, "Path to the new client_secret.json"):
 		if a = p.paths[p.title]; a == "" {
 			a = " "
@@ -278,9 +286,13 @@ func (s *syncHarness) statusRotation(home string) rotationOut {
 
 // newClientFile is a client file for the fake client id with a new secret, as a rotation in the console gives.
 func (s *syncHarness) newClientFile(secret string) string {
+	return s.clientFileFor(fakeClientID, secret)
+}
+
+func (s *syncHarness) clientFileFor(clientID, secret string) string {
 	s.t.Helper()
 	s.secrets = append(s.secrets, secret)
-	data, _ := json.Marshal(map[string]any{"installed": map[string]any{"client_id": fakeClientID, "client_secret": secret,
+	data, _ := json.Marshal(map[string]any{"installed": map[string]any{"client_id": clientID, "client_secret": secret,
 		"redirect_uris": []string{"http://localhost"}}})
 	path := filepath.Join(s.t.TempDir(), "client_secret.json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -425,6 +437,10 @@ func TestTheRemovalWalkThroughRunsEachStepAndResumes(t *testing.T) {
 func TestAGrantRevocationListsItsSiblingsAndNeedsAYes(t *testing.T) {
 	r := newRotateHarness(t)
 	r.removeOther()
+	r.walkWith(context.Background(), &person{grant: "y", answers: map[string]string{"gmail:work": "y", "*": "q"}})
+	if got := r.revoked(); len(got) != 0 {
+		t.Errorf("a y revoked the grant: %q", got)
+	}
 	_, p := r.walkWith(context.Background(), &person{grant: "no", answers: map[string]string{"gmail:work": "y", "*": "q"}})
 	listed := false
 	for _, asked := range p.asked {
@@ -789,5 +805,327 @@ func TestAVoidedHomeMoveStillFindsItsTokenAtTheOldHome(t *testing.T) {
 	r.walk(map[string]string{"*": "y"})
 	if got := r.revoked(); len(got) != 0 {
 		t.Errorf("a voided move's token was revoked: %q", got)
+	}
+}
+
+// Only a confirmed revocation, or a refusal that says the token is already gone, moves an item on; every other
+// answer keeps it to do and makes the run exit 5.
+func TestOnlyAConfirmedOrAlreadyGoneRevocationCounts(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"rate limited", `{"error":"rate_limited"}`, 429},
+		{"server error", ``, 503},
+		{"refused client", `{"error":"invalid_client"}`, 400},
+		{"malformed request", `{"error":"invalid_request"}`, 400},
+		{"network", ``, 0},
+	} {
+		r.google.mu.Lock()
+		r.google.revokeReply = func() (int, string) { return tc.status, tc.body }
+		r.google.mu.Unlock()
+		res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+		out := decodeJSON[rotationOut](t, res)
+		if res.code != ExitUpstreamServer || out.state("acme:work") != "pending" {
+			t.Errorf("%s: exit %d, acme:work %s; want 5 and pending\n%s", tc.name, res.code, out.state("acme:work"), res.stderr)
+		}
+		if acct := r.account("", "acme", "work"); acct.Status != "active" {
+			t.Errorf("%s: a revocation that did not happen marked the account %s", tc.name, acct.Status)
+		}
+	}
+	r.google.mu.Lock()
+	r.google.revokeReply = func() (int, string) { return 400, `{"error":"invalid_token"}` }
+	r.google.mu.Unlock()
+	res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if out := decodeJSON[rotationOut](t, res); res.code != ExitOK || out.state("acme:work") != "done" {
+		t.Errorf("already gone: exit %d, acme:work %s; want it revoked and reconnected", res.code, out.state("acme:work"))
+	}
+}
+
+// A resumed revocation and an old home's revocation follow the same rule.
+func TestAResumedOrOldHomeRevocationThatFailsStaysToDo(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	ctx, cancel := context.WithCancel(context.Background())
+	r.deps.afterRotationRevoke = cancel
+	r.walkWith(ctx, &person{answers: map[string]string{"acme:work": "y", "*": "s"}})
+	r.deps.afterRotationRevoke = nil
+	r.google.mu.Lock()
+	r.google.revokeReply = func() (int, string) { return 503, "" }
+	r.google.mu.Unlock()
+	res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if out := decodeJSON[rotationOut](t, res); res.code != ExitUpstreamServer || out.state("acme:work") != "pending" {
+		t.Errorf("a failed resumed revocation: exit %d, acme:work %s", res.code, out.state("acme:work"))
+	}
+
+	h := newRotateHarness(t)
+	h.initSync()
+	h.pairOther()
+	h.runAt(h.other, "sync", "home", "acme:work")
+	h.mustRun("sync")
+	h.google.mu.Lock()
+	h.google.revokeReply = func() (int, string) { return 429, `{"error":"slow_down"}` }
+	h.google.mu.Unlock()
+	res, _ = h.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if res.code != ExitUpstreamServer {
+		t.Errorf("a failed old-home revocation: exit %d", res.code)
+	}
+	st := openVaultAt(t, h.deps.env, h.home)
+	if left, _ := st.SupersededRefreshTokens(context.Background()); len(left) != 1 {
+		t.Errorf("the old token is gone after a failed revocation: %d parked", len(left))
+	}
+	if rot := h.statusRotation(""); rot.item("acme:work").State != "pending" {
+		t.Errorf("old home item = %+v", rot.item("acme:work"))
+	}
+}
+
+// The grant's sibling set is the one the person confirmed: a sibling reconnected while they decide makes the
+// walk ask again before anything is sent, and the new connection, which no list named, gets a reconnect item.
+func TestAGrantWhoseSiblingsChangeWhileAskingIsAskedAgain(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	once := false
+	p := &person{grant: "yes", answers: map[string]string{"gmail:work": "y", "google-drive:work": "y", "*": "q"}, onGrant: func() {
+		if !once {
+			once = true
+			r.connect("work", "google-drive")
+		}
+	}}
+	res, p := r.walkWith(context.Background(), p)
+	if res.stdout == "" {
+		t.Fatalf("rotate: exit %d %s", res.code, res.stderr)
+	}
+	grants := 0
+	for _, asked := range p.asked {
+		if strings.Contains(asked, "Type yes to revoke the grant") {
+			grants++
+		}
+	}
+	if grants != 2 {
+		t.Errorf("the grant was confirmed %d times, want 2 (asked %q)", grants, p.asked)
+	}
+	if got := r.revoked(); len(got) != 1 {
+		t.Errorf("revoked = %q, want the grant once", got)
+	}
+	out := decodeJSON[rotationOut](t, res)
+	reconnects := 0
+	for _, it := range out.Items {
+		if it.Account == "google-drive:work" && it.Action == "reconnect" {
+			reconnects++
+		}
+	}
+	if reconnects != 1 {
+		t.Errorf("the reconnected sibling has %d reconnect items: %+v", reconnects, out.Items)
+	}
+}
+
+// A sibling stamped by another OAuth client is listed as unverified and keeps its own item and status.
+func TestASiblingFromAnotherClientIsUnverified(t *testing.T) {
+	r := newRotateHarness(t)
+	r.seedAccountWithScopes("google-drive", "other", workSubject, []string{scopeDrive},
+		vault.Credential{AccessToken: fakeAccessToken + "-other", RefreshToken: fakeRefreshToken + "-other", IssuerClientID: "another-client.apps.googleusercontent.com"})
+	r.removeOther()
+	res, p := r.walk(map[string]string{"gmail:work": "y", "*": "q"})
+	unverified := false
+	for _, asked := range p.asked {
+		unverified = unverified || strings.Contains(asked, "Unverified") && strings.Contains(asked, "google-drive:other")
+	}
+	if !unverified {
+		t.Errorf("google-drive:other was not listed as unverified: %q", p.asked)
+	}
+	out := decodeJSON[rotationOut](t, res)
+	if out.state("google-drive:other") != "pending" || out.state("google-drive:work") != "revoked" {
+		t.Errorf("drive:other %s, drive:work %s", out.state("google-drive:other"), out.state("google-drive:work"))
+	}
+	if acct := r.account("", "google-drive", "other"); acct.Status != "active" {
+		t.Errorf("an unverified sibling was marked %s", acct.Status)
+	}
+}
+
+// A sibling first connected after the removal is not on its list, but a grant revocation signs it out: it gets
+// a reconnect item, followed in the same run.
+func TestASiblingConnectedAfterTheRemovalGetsAReconnectItem(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	r.connect("work", "google-calendar")
+	if listsAccount(r.statusRotation(""), "google-calendar:work") {
+		t.Fatal("a connection made after the removal is on its list")
+	}
+	res, p := r.walk(map[string]string{"gmail:work": "y", "google-calendar:work": "y", "*": "s"})
+	out := decodeJSON[rotationOut](t, res)
+	if it := out.item("google-calendar:work"); it.Action != "reconnect" || it.State != "done" {
+		t.Errorf("google-calendar:work = %+v (asked %q)", it, p.asked)
+	}
+	if acct := r.account("", "google-calendar", "work"); acct.Status != "active" {
+		t.Errorf("google-calendar:work is %s after its reconnect", acct.Status)
+	}
+}
+
+// A run stopped before the request leaves no proof it was sent: once the account has moved on, the item is the
+// app-access page step, still to do until the person confirms, never taken as revoked.
+func TestARevocationInterruptedBeforeItsRequestIsNotTakenAsSent(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	ctx, cancel := context.WithCancel(context.Background())
+	r.deps.beforeRotationSend = cancel
+	first, _ := r.walkWith(ctx, &person{grant: "yes", answers: map[string]string{"acme:work": "y", "*": "s"}})
+	if first.code == ExitOK {
+		t.Fatal("the interrupted run succeeded")
+	}
+	r.deps.beforeRotationSend = nil
+	if rot := r.statusRotation(""); rot.item("acme:work").State != "revoking" {
+		t.Fatalf("acme:work = %q", rot.item("acme:work").State)
+	}
+	r.connect("work", "acme")
+	res, _ := r.walkWith(context.Background(), &person{page: "no", answers: map[string]string{"acme:work": "y", "*": "s"}})
+	if out := decodeJSON[rotationOut](t, res); out.state("acme:work") != "pending" {
+		t.Errorf("acme:work = %q, want pending", out.state("acme:work"))
+	}
+	if got := r.revoked(); len(got) != 0 {
+		t.Errorf("revoked = %q", got)
+	}
+	if pages := r.openedPages(); !slices.Equal(pages, []string{acmeConnections}) {
+		t.Errorf("pages = %q", pages)
+	}
+}
+
+// A pull that voids the home move while the old home's revocation is out cannot hand the token back: it stays
+// dropped, and the account here needs a reconnect, which the walk lists.
+func TestAMoveVoidedDuringTheOldHomeRevocationLeavesAReconnect(t *testing.T) {
+	r := newRotateHarness(t)
+	r.initSync()
+	r.pairOther()
+	if res := r.runAt(r.other, "sync", "home", "acme:work"); res.code != ExitOK {
+		t.Fatalf("sync home: %s %s", res.stdout, res.stderr)
+	}
+	r.mustRun("sync")
+	other := decodeSummary(t, r.runAt(r.other, "sync", "status").stdout)["device"].(string)
+	r.deps.beforeRotationSend = func() {
+		ctx := context.Background()
+		st := openVaultAt(t, r.deps.env, r.home)
+		err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+			if _, err := tx.DropOps(ctx, other, func(int64) bool { return true }); err != nil {
+				return err
+			}
+			return tx.Rebuild(ctx)
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	res, p := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if got := r.revoked(); !slices.Equal(got, []string{r.issued["acme"][0]}) {
+		t.Errorf("revoked = %q", got)
+	}
+	out := decodeJSON[rotationOut](t, res)
+	if !slices.ContainsFunc(out.Items, func(it rotationRow) bool { return it.Account == "acme:work" && it.Action == "reconnect" }) {
+		t.Errorf("no reconnect item for acme:work: %+v (asked %q)", out.Items, p.asked)
+	}
+	ctx := context.Background()
+	st := openVaultAt(t, r.deps.env, r.home)
+	acct, _ := st.GetAccount(ctx, "acme", "work")
+	if cred, _ := st.GetCredential(ctx, acct.ID); cred.RefreshToken == r.issued["acme"][0] {
+		t.Error("the revoked token was handed back to the account")
+	}
+}
+
+// A client rotated after one removal opens again when a later removal exposes the secret it was rotated to.
+func TestARotatedClientReopensWhenItsNewSecretIsExposed(t *testing.T) {
+	s, _ := threeMachines(t)
+	res, p := s.walkWith(context.Background(), &person{answers: map[string]string{"client:google": "y", "*": "s"},
+		paths: map[string]string{"client:google": s.newClientFile("GOCSPX-rotated-google-0003")}})
+	if out := decodeJSON[rotationOut](t, res); out.state("google") != "done" {
+		t.Fatalf("client:google = %s after its rotation (asked %q)", out.state("google"), p.asked)
+	}
+	other := decodeSummary(t, s.runAt(s.other, "sync", "status").stdout)["device"].(string)
+	s.atTerminal()
+	s.mustRun("sync", "remove", other[:8])
+	if rot := s.statusRotation(""); rot.item("google").State != "pending" {
+		t.Errorf("client:google after its new secret was exposed = %+v", rot.item("google"))
+	}
+}
+
+// A removed device's own op past its cutoff is refused, but it wrote it: what it holds is listed.
+func TestARemovedDevicesOwnLateOpIsListed(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	s.pairOther()
+	if r := s.runAt(s.other, "connect", "gmail", "--as", "late"); r.code != ExitOK {
+		t.Fatalf("connect on the other machine: %s %s", r.stdout, r.stderr)
+	}
+	other := decodeSummary(t, s.runAt(s.other, "sync", "status").stdout)["device"].(string)
+	s.atTerminal()
+	s.mustRun("sync", "remove", other[:8])
+	s.mustRun("sync")
+	if !listsAccount(s.statusRotation(""), "gmail:late") {
+		t.Errorf("gmail:late, written by the removed device past its cutoff, is not listed: %+v", s.statusRotation("").Items)
+	}
+}
+
+// Only the root's current client is added from a file, and a file of another client id needs a typed yes;
+// a retired client gets the console step alone.
+func TestOnlyTheCurrentClientIsAddedFromAFile(t *testing.T) {
+	r := newRotateHarness(t)
+	r.mustRun("client", "add", "google", "--file", r.clientFileFor("retired-client.apps.googleusercontent.com", "GOCSPX-retired-0001"))
+	r.addClient()
+	r.removeOther()
+	res, p := r.walkWith(context.Background(), &person{answers: map[string]string{"client:google": "y", "*": "s"},
+		paths: map[string]string{"client:google": r.clientFileFor("third-client.apps.googleusercontent.com", "GOCSPX-third-0001")}})
+	paths, replace := 0, 0
+	for _, asked := range p.asked {
+		if strings.Contains(asked, "Path to the new client_secret.json") {
+			paths++
+		}
+		if strings.Contains(asked, "Type yes to replace the client") {
+			replace++
+		}
+	}
+	if paths != 1 || replace != 1 {
+		t.Errorf("path prompts %d, replace prompts %d; want 1 and 1 (asked %q)", paths, replace, p.asked)
+	}
+	out := decodeJSON[rotationOut](t, res)
+	for _, it := range out.Items {
+		if it.Client == "google" {
+			want := "pending"
+			if strings.Contains(it.Step, "replaced client") {
+				want = "done"
+			}
+			if it.State != want {
+				t.Errorf("%+v, want %s", it, want)
+			}
+		}
+	}
+	clients := decodeJSON[[]map[string]any](t, r.mustRun("client", "list"))
+	if fmt.Sprint(clients) == "" || !strings.Contains(fmt.Sprint(clients), fakeClientID) {
+		t.Errorf("the current client was replaced without a yes: %v", clients)
+	}
+}
+
+// With the mailbox folder gone or stalled the walk still runs on the plan this device has, saying it may be stale.
+func TestTheWalkRunsOfflineOnTheLocalPlan(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	s.pairOther()
+	other := decodeSummary(t, s.runAt(s.other, "sync", "status").stdout)["device"].(string)
+	s.atTerminal()
+	s.mustRun("sync", "remove", other[:8])
+	if err := os.Rename(s.folder, s.folder+"-unmounted"); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := s.walk(map[string]string{"*": "q"})
+	if res.code != ExitOK || !strings.Contains(s.tty.String(), "could not be reached") || len(decodeJSON[rotationOut](t, res).Items) == 0 {
+		t.Errorf("missing folder: exit %d %s, terminal %q", res.code, res.stderr, s.tty.String())
+	}
+	_ = os.Rename(s.folder+"-unmounted", s.folder)
+	s.deps.syncCommandTimeout, s.deps.syncTimeout = 100*time.Millisecond, 100*time.Millisecond
+	s.deps.openMailbox = func(ctx context.Context, _ string) (mailbox.Mailbox, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	res, _ = s.walk(map[string]string{"*": "q"})
+	if res.code != ExitOK || !strings.Contains(s.tty.String(), "could not be reached") {
+		t.Errorf("stalled folder: exit %d %s, terminal %q", res.code, res.stderr, s.tty.String())
 	}
 }

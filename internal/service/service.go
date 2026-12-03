@@ -49,9 +49,9 @@ type Deps struct {
 	AfterRemoveSelection func()
 	// BeforeCallLog runs just before a call's started event is written.
 	BeforeCallLog func()
-	// BeforeRotationRevoke runs in `sync rotate` before it reads the connection it will revoke, and
-	// AfterRotationRevoke once the provider answered, before the answer is recorded.
-	BeforeRotationRevoke, AfterRotationRevoke func()
+	// BeforeRotationRevoke runs in `sync rotate` before it reads the connection it will revoke, BeforeRotationSend
+	// just before the request, and AfterRotationRevoke once the provider answered, before the answer is recorded.
+	BeforeRotationRevoke, BeforeRotationSend, AfterRotationRevoke func()
 	// Caller reports who is running the command, for the call log; nil records nobody.
 	Caller func() Caller
 	// PollInterval is how often `log --follow` looks for new events.

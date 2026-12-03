@@ -73,6 +73,8 @@ type fakeGoogle struct {
 	tokenFor    func(granted []string) (access, refresh string)
 	userinfoBad bool
 	revokeFails bool
+	// revokeReply, if set, answers each revocation; a status of 0 drops the connection unanswered.
+	revokeReply func() (status int, body string)
 	onToken     func()
 	codes       map[string]issuedCode
 	issued      []string
@@ -225,6 +227,18 @@ func (f *fakeGoogle) revoke(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	_ = r.ParseForm()
 	f.revoked = append(f.revoked, r.PostForm.Get("token"))
+	if f.revokeReply != nil {
+		status, body := f.revokeReply()
+		if status == 0 {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return
+	}
 	switch {
 	case f.echo:
 		echoError(w, http.StatusBadRequest, r.PostForm.Encode())
