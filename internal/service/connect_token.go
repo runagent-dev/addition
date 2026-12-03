@@ -30,6 +30,9 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 		return nil, err
 	}
 	defer st.Close()
+	if c, err := s.loadCatalog(); err == nil {
+		s.pullBeforeConnect(ctx, c, st, provider.ID, f.Alias)
+	}
 	if conflict, err := st.AliasInConflict(ctx, provider.ID, f.Alias); err != nil {
 		return nil, vaultError(err)
 	} else if conflict {

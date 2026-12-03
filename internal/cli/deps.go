@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
 
 	"golang.org/x/term"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/service"
 	"github.com/runagent-dev/addition/internal/vault"
 	"github.com/runagent-dev/addition/shared"
@@ -44,6 +46,12 @@ type deps struct {
 	beforeCallLog func()
 	// loopbackProviders is for tests: providers may list host:port API hosts and be reached over http.
 	loopbackProviders bool
+	// syncWait bounds how long `sync join` and `sync approve` wait for the other device; nil is the default.
+	syncWait *time.Duration
+	// syncTimeout, syncCommandTimeout and openMailbox are for tests: shorter deadlines and a mailbox that stalls.
+	syncTimeout, syncCommandTimeout time.Duration
+	openMailbox                     func(ctx context.Context, location string) (mailbox.Mailbox, error)
+	resolveMailbox                  func(ctx context.Context, location string) (string, error)
 }
 
 func productionDeps() deps {
@@ -83,7 +91,8 @@ func (d deps) serviceDeps() service.Deps {
 		AfterRemoveSelection: d.afterRemoveSelection,
 		BeforeCallLog:        d.beforeCallLog, Caller: d.observeCaller,
 		VerifyTimeout: verifyTimeout, ProbeTimeout: probeTimeout, AuditTimeout: auditTimeout,
-		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true,
+		MaxRequestBody: maxRequestBody, LinkInDirectory: linkInDirectory, LocalFiles: true, Sync: true, SyncWait: d.syncWait,
+		SyncTimeout: d.syncTimeout, SyncCommandTimeout: d.syncCommandTimeout, OpenMailbox: d.openMailbox, ResolveMailbox: d.resolveMailbox,
 	}
 }
 
@@ -95,6 +104,26 @@ func (p terminalPrompter) Interactive() bool { return term.IsTerminal(p.fd) }
 func (p terminalPrompter) ReadSecret() (string, error) {
 	secret, err := term.ReadPassword(p.fd)
 	return string(secret), err
+}
+
+// ReadLine reads one visible line, byte by byte so nothing past it is consumed.
+func (p terminalPrompter) ReadLine() (string, error) {
+	in := os.NewFile(uintptr(p.fd), "stdin")
+	var line []byte
+	buf := make([]byte, 1)
+	for {
+		n, err := in.Read(buf)
+		if n == 1 && buf[0] != '\n' {
+			line = append(line, buf[0])
+			continue
+		}
+		if n == 1 || err == io.EOF && len(line) > 0 {
+			return strings.TrimRight(string(line), "\r"), nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 }
 
 // terminal is where to write for the person at the keyboard, never stdout or stderr, which an agent may read.

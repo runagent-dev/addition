@@ -202,3 +202,12 @@ func validateCredential(c CredentialFields) error {
 	}
 	return nil
 }
+
+// CheckOutgoingOp refuses one of this device's ops that must not leave it: malformed, or carrying a refresh
+// token of a provider that rotates them. Sync checks every op before sealing it for the mailbox.
+func CheckOutgoingOp(op Op, rotates RotationPolicy) error {
+	_, err := validateForeignOp(op, maxOpWall, rotates)
+	return err
+}
+
+const maxOpWall = int64(1) << 62

@@ -285,6 +285,8 @@ func (o ops) journalOp(ctx context.Context, author string, e *journalEntry) (str
 func syncedCredential(c Credential, home string) *CredentialFields {
 	f := &CredentialFields{Kind: c.Kind, TokenType: c.TokenType, IssuerClientID: c.IssuerClientID}
 	switch {
+	case c.RefreshHome != "" && c.RefreshToken == "":
+		f.RefreshHome = c.RefreshHome
 	case c.Kind == KindAPIKey || c.RefreshToken == "":
 		f.AccessToken, f.ExpiresAt = c.AccessToken, c.ExpiresAt.UTC()
 	case c.RefreshPortable:
@@ -332,8 +334,13 @@ func (o ops) insertOp(ctx context.Context, op Op) error {
 	if err != nil {
 		return err
 	}
-	_, err = o.q.ExecContext(ctx, `INSERT INTO sync_ops (author, seq, body_encrypted) VALUES (?, ?, ?)`, op.Author, op.Seq, sealed)
-	return err
+	if _, err := o.q.ExecContext(ctx, `INSERT INTO sync_ops (author, seq, body_encrypted) VALUES (?, ?, ?)`, op.Author, op.Seq, sealed); err != nil {
+		return err
+	}
+	if op.Body.Kind == OpClient {
+		return o.recordClientHistory(ctx, op)
+	}
+	return nil
 }
 
 func (o ops) loadOps(ctx context.Context) ([]Op, error) {

@@ -1,0 +1,188 @@
+package syncengine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/vault"
+)
+
+// Push reads the chain, seals this device's new ops under the newest epoch it knows (once: the sealed
+// bytes are kept and every retry sends them unchanged) and uploads whatever the mailbox has not
+// acknowledged. It returns how many ops it uploaded.
+func (e *Engine) Push(ctx context.Context) (int, error) {
+	cfg, err := e.config(ctx)
+	if err != nil {
+		return 0, err
+	}
+	changes, names, err := e.readChanges(ctx, cfg.Group)
+	if err != nil {
+		return 0, err
+	}
+	res, _, err := e.refreshChain(ctx, cfg, changes, nil) // stores the head and enforces it together
+	if err != nil {
+		return 0, err
+	}
+	if err := e.publishChanges(ctx, cfg, res, names); err != nil {
+		return 0, err
+	}
+	id, err := e.identity(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !res.Head().Confirmed(id.device.ID) {
+		return 0, nil
+	}
+	if err := e.sealNewOps(ctx, cfg, id); err != nil {
+		return 0, err
+	}
+	if err := e.noteExposure(ctx, res); err != nil { // before the upload, whatever becomes of it
+		return 0, err
+	}
+	return e.upload(ctx, cfg, id.device.ID)
+}
+
+func (e *Engine) sealNewOps(ctx context.Context, cfg Config, id identity) error {
+	me := id.device.ID
+	if e.beforeSeal != nil {
+		e.beforeSeal()
+	}
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		c, err := loadChain(ctx, tx)
+		if err != nil {
+			return err
+		}
+		res, err := membership.Resolve(cfg.Group, c.changes, c.head) // the head as it stands under the lock
+		if err != nil {
+			return err
+		}
+		head := res.Head()
+		if !head.Confirmed(me) {
+			return nil
+		}
+		gk, ok := e.groupKeys(res, id)[head.Epoch]
+		if !ok {
+			return fmt.Errorf("%w: this device cannot open the current epoch's key", ErrNotMember)
+		}
+		last, err := tx.LastOutboxSeq(ctx, cfg.Group, me)
+		if err != nil {
+			return err
+		}
+		ops, err := tx.OpsBy(ctx, me, last)
+		if err != nil {
+			return err
+		}
+		gossip, err := gossipOf(ctx, tx, me)
+		if err != nil {
+			return err
+		}
+		for _, op := range ops {
+			if err := vault.CheckOutgoingOp(op, e.rotates); err != nil {
+				return fmt.Errorf("an op of this device cannot leave it: %w", err)
+			}
+			prev := ""
+			if op.Seq > 1 {
+				h, found, err := tx.SyncHeaderAt(ctx, me, op.Seq-1)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("%w: this device's op %d has no sealed predecessor", vault.ErrCorrupt, op.Seq)
+				}
+				prev = h.Hash
+			}
+			header := CoreHeader{V: 1, Group: cfg.Group, Device: me, Seq: op.Seq, Prev: prev, Epoch: head.Epoch, MSeq: head.Seq, MHash: head.Head}
+			body, err := json.Marshal(op.Body)
+			if err != nil {
+				return err
+			}
+			blob, err := sealOp(e.random, header, gossip, body, gk, id.keys.Ed25519)
+			if err != nil {
+				return err
+			}
+			data := encode(blob)
+			if err := tx.PutOutbox(ctx, vault.OutboxEntry{Group: cfg.Group, Device: me, Seq: op.Seq, Name: nameOf(data), Blob: data}); err != nil {
+				return err
+			}
+			if err := tx.PutSyncHeader(ctx, storedHeader(blob.Header)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// gossipOf is the newest accepted header of every other device, each signed by its own device.
+func gossipOf(ctx context.Context, tx *vault.Tx, me string) ([]SignedHeader, error) {
+	latest, err := tx.LatestSyncHeaders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []SignedHeader{}
+	for _, h := range latest {
+		if h.Device == me {
+			continue
+		}
+		signed, err := parseStoredHeader(h)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, signed)
+	}
+	return out, nil
+}
+
+func storedHeader(h SignedHeader) vault.SyncHeader {
+	return vault.SyncHeader{Device: h.Header.Device, Seq: h.Header.Seq, Hash: h.Header.Hash(), Header: string(h.Header.marshal()), Sig: string(encode(h.Sig))}
+}
+
+func parseStoredHeader(h vault.SyncHeader) (SignedHeader, error) {
+	var s SignedHeader
+	if json.Unmarshal([]byte(h.Header), &s.Header) != nil || json.Unmarshal([]byte(h.Sig), &s.Sig) != nil {
+		return SignedHeader{}, fmt.Errorf("%w: a stored op header is malformed", vault.ErrCorrupt)
+	}
+	return s, nil
+}
+
+// upload sends every sealed op the mailbox has not acknowledged, in order, byte for byte.
+func (e *Engine) upload(ctx context.Context, cfg Config, me string) (int, error) {
+	pending, err := e.store.Outbox(ctx, cfg.Group, me, true)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	for _, entry := range pending {
+		if _, err := e.box.Put(ctx, cfg.Group, entry.Blob); err != nil {
+			return sent, err
+		}
+		if err := e.store.MarkUploaded(ctx, cfg.Group, me, entry.Seq); err != nil {
+			return sent, err
+		}
+		sent++
+	}
+	return sent, nil
+}
+
+// Unpushed counts this device's ops not yet acknowledged by the mailbox.
+func (e *Engine) Unpushed(ctx context.Context) (int, error) {
+	cfg, found, err := loadRawConfig(ctx, e.store)
+	if err != nil || !found {
+		return 0, err
+	}
+	dev, err := e.store.Device(ctx)
+	if err != nil {
+		return 0, err
+	}
+	pending, err := e.store.Outbox(ctx, cfg.Group, dev.ID, true)
+	if err != nil {
+		return 0, err
+	}
+	last, err := e.store.LastOutboxSeq(ctx, cfg.Group, dev.ID)
+	if err != nil {
+		return 0, err
+	}
+	unsealed, err := e.store.OpsBy(ctx, dev.ID, last)
+	return len(pending) + len(unsealed), err
+}

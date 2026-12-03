@@ -277,6 +277,10 @@ func callFailure(acct vault.Account, provider *catalog.Provider, err error) *Err
 		return &Error{Code: "client-changed", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
 			"%s:%s was connected with a %s OAuth client that has since been replaced, so it is not refreshed with the new one; run `%s`",
 			acct.Provider, acct.Alias, provider.IdentityRoot, reconnectCommand(provider, acct, vault.KindOAuth2))}
+	case errors.Is(err, proxy.ErrRefreshOwnedElsewhere):
+		var elsewhere *proxy.OwnedElsewhere
+		errors.As(err, &elsewhere)
+		return refreshOwnedElsewhere(acct, elsewhere.Home)
 	case errors.Is(err, proxy.ErrNeedsReauth), errors.Is(err, proxy.ErrNoRefreshToken):
 		return &Error{Code: "needs-reauth", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
 			"%s:%s must be reconnected; run `%s`", acct.Provider, acct.Alias, reconnectCommand(provider, acct, vault.KindOAuth2))}
@@ -337,7 +341,7 @@ func (a *accountSession) callAccount(ctx context.Context, app *catalog.Provider,
 
 func (a *accountSession) pickCallAccount(ctx context.Context, app *catalog.Provider, alias string) (vault.Account, error) {
 	if alias != "" {
-		acct, err := a.store.GetAccount(ctx, app.ID, alias)
+		acct, err := a.getAccount(ctx, app.ID, alias)
 		if errors.Is(err, vault.ErrNotFound) {
 			return vault.Account{}, notConnected(accountRef{provider: app.ID, alias: alias})
 		}

@@ -20,6 +20,9 @@ type parkedToken struct {
 	Record   string `json:"record"`
 	Provider string `json:"provider"`
 	Issuer   string `json:"issuer"`
+	// Superseded marks a token whose account's home moved to another device; it is kept, sealed and
+	// redacted, so a rebuild that voids the move hands it back.
+	Superseded bool `json:"superseded,omitempty"`
 }
 
 // parkHomeRefreshToken keeps a refresh token that stays on this device under its connection, apart from the
@@ -29,18 +32,7 @@ func (o ops) parkHomeRefreshToken(ctx context.Context, acct Account, connectionI
 		_, err := o.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, connectionID)
 		return err
 	}
-	body, err := json.Marshal(parkedToken{Token: c.RefreshToken, Record: acct.RecordID, Provider: acct.Provider, Issuer: c.IssuerClientID})
-	if err != nil {
-		return err
-	}
-	sealed, err := o.seal(homeRefreshSlot(connectionID), string(body))
-	if err != nil {
-		return err
-	}
-	_, err = o.q.ExecContext(ctx, `
-		INSERT INTO home_refresh_tokens (connection_id, body_encrypted) VALUES (?, ?)
-		ON CONFLICT (connection_id) DO UPDATE SET body_encrypted = excluded.body_encrypted`, connectionID, sealed)
-	return err
+	return o.storeParked(ctx, connectionID, parkedToken{Token: c.RefreshToken, Record: acct.RecordID, Provider: acct.Provider, Issuer: c.IssuerClientID})
 }
 
 func (o ops) parked(ctx context.Context, connectionID string) (parkedToken, bool, error) {
@@ -69,6 +61,12 @@ func (o ops) homeRefreshToken(ctx context.Context, record, provider, connectionI
 	p, found, err := o.parked(ctx, connectionID)
 	if err != nil || !found || p.Record != record || p.Provider != provider || p.Issuer != issuer {
 		return "", false, err
+	}
+	if p.Superseded { // the connection is current here again: the move that superseded it was voided
+		p.Superseded = false
+		if err := o.storeParked(ctx, connectionID, p); err != nil {
+			return "", false, err
+		}
 	}
 	return p.Token, true, nil
 }
@@ -148,4 +146,57 @@ func (o ops) secretsInLog(ctx context.Context) ([]string, error) {
 		}
 	}
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" }), rows.Err()
+}
+
+// supersedeParkedFor marks every refresh token this device parked for an account whose home moved elsewhere.
+func (o ops) supersedeParkedFor(ctx context.Context, record string) error {
+	ids, err := o.parkedConnections(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		p, found, err := o.parked(ctx, id)
+		if err != nil {
+			return err
+		}
+		if found && p.Record == record && !p.Superseded {
+			p.Superseded = true
+			if err := o.storeParked(ctx, id, p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (o ops) storeParked(ctx context.Context, connectionID string, p parkedToken) error {
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	sealed, err := o.seal(homeRefreshSlot(connectionID), string(body))
+	if err != nil {
+		return err
+	}
+	_, err = o.q.ExecContext(ctx, `
+		INSERT INTO home_refresh_tokens (connection_id, body_encrypted) VALUES (?, ?)
+		ON CONFLICT (connection_id) DO UPDATE SET body_encrypted = excluded.body_encrypted`, connectionID, sealed)
+	return err
+}
+
+func (o ops) parkedConnections(ctx context.Context) ([]string, error) {
+	rows, err := o.q.QueryContext(ctx, `SELECT connection_id FROM home_refresh_tokens`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }

@@ -336,7 +336,7 @@ row gains `live` and `live_reason` (`ok`, `needs-reauth`, `no-refresh-token`, `n
 scopes the account was not granted.
 
 **Removing and revoking.** `accounts remove <app>:<alias>` deletes the account and its tokens locally and touches no
-other account and no network. With `--revoke` it first asks the provider to revoke the token, best effort. Whether
+other account and no provider; with sync configured, the removal is pushed to the user's own mailbox. With `--revoke` it first asks the provider to revoke the token, best effort. Whether
 that reaches other accounts is provider data: `oauth2.revoke_scope` is `token` (the default: only that token) or
 `grant` (Google: every token the same user got through the same OAuth client). For a `grant` provider, other accounts
 under the same identity root with the same identity subject (legacy `google:<alias>` rows included) would break, so

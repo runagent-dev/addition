@@ -304,6 +304,10 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			_, err := tx.UpdateAccount(ctx, acct)
 			return err
 		}
+		if cred.RefreshToken == "" && cred.RefreshHome != "" {
+			failure = &OwnedElsewhere{Home: cred.RefreshHome}
+			return nil
+		}
 		if cred.RefreshToken == "" || m.Provider.OAuth2 == nil || !m.Provider.OAuth2.RefreshSupported {
 			failure = ErrNoRefreshToken // a provider that never refreshes is never sent a refresh token
 			return nil

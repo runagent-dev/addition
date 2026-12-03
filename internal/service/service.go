@@ -9,9 +9,12 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/catalog"
+	"github.com/runagent-dev/addition/internal/mailbox"
+	"github.com/runagent-dev/addition/internal/syncengine"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
@@ -48,6 +51,23 @@ type Deps struct {
 	Caller func() Caller
 	// PollInterval is how often `log --follow` looks for new events.
 	PollInterval time.Duration
+	// SyncTimeout bounds how long a command waits on the mailbox; SyncPullInterval is how stale the last
+	// pull may be before a read pulls again. SyncWait is how long join and approve wait for the other
+	// device (nil means the invite's lifetime), checking every SyncPoll. Zero means the default.
+	// Sync lets commands push to and pull from the sync mailbox around their reads and writes. The CLI sets
+	// it; the UI server leaves it off, so its changes reach the mailbox on the next CLI command.
+	Sync             bool
+	SyncTimeout      time.Duration
+	SyncPullInterval time.Duration
+	SyncWait         *time.Duration
+	SyncPoll         time.Duration
+	// SyncCommandTimeout bounds an explicit sync command's mailbox work; zero means a minute.
+	SyncCommandTimeout time.Duration
+	// OpenMailbox opens the mailbox at a location; nil opens a folder. Tests swap it for a stalled one.
+	OpenMailbox func(ctx context.Context, location string) (mailbox.Mailbox, error)
+	// ResolveMailbox checks a mailbox folder exists and returns its path with symlinks resolved; nil uses the
+	// file system. Tests swap it for one that stalls.
+	ResolveMailbox func(ctx context.Context, location string) (string, error)
 
 	// Limits; zero means the default.
 	VerifyTimeout  time.Duration
@@ -70,6 +90,10 @@ type SecretPrompter interface {
 // Service runs addition's commands against one set of Deps.
 type Service struct {
 	d Deps
+	// syncOn records that a vault this service opened is in a sync group, so a command pushes after it.
+	syncOn atomic.Bool
+	// syncFailed records that a sync step around this command could not reach the mailbox.
+	syncFailed atomic.Bool
 }
 
 // New returns a Service over d, filling unset limits with their defaults.
@@ -127,6 +151,9 @@ func (s *Service) openVault(ctx context.Context) (*vault.Store, error) {
 	if err := s.classifyRefreshTokens(ctx, st); err != nil {
 		_ = st.Close()
 		return nil, err
+	}
+	if _, found, err := syncengine.LoadConfig(ctx, st); err == nil && found {
+		s.syncOn.Store(true)
 	}
 	return st, nil
 }

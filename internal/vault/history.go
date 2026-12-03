@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 )
@@ -22,6 +23,8 @@ type HistoryEntry struct {
 	IssuerClientID  string    `json:"issuer_client_id"`
 	Scopes          []string  `json:"scopes"`
 	ConnectedAt     time.Time `json:"connected_at"`
+	// RefreshHomes are the devices that ever kept this connection's rotating refresh token.
+	RefreshHomes []string `json:"refresh_homes,omitempty"`
 }
 
 func historySlot(connectionID string) slot {
@@ -58,8 +61,12 @@ func (o ops) recordHistory(ctx context.Context, op Op) error {
 	if !found || rec.Latest.less(at) {
 		rec.Entry = HistoryEntry{ConnectionID: conn.ConnectionID, AccountRecordID: op.Body.Record, Provider: conn.Provider, Alias: conn.Alias,
 			Kind: conn.Credential.Kind, Identity: conn.Identity, Subject: conn.Subject, IssuerClientID: rec.Entry.IssuerClientID,
-			Scopes: nonNil(conn.Scopes), ConnectedAt: rec.Entry.ConnectedAt}
+			Scopes: nonNil(conn.Scopes), ConnectedAt: rec.Entry.ConnectedAt, RefreshHomes: rec.Entry.RefreshHomes}
 		rec.Latest = at
+	}
+	if home := conn.Credential.RefreshHome; home != "" && !slices.Contains(rec.Entry.RefreshHomes, home) {
+		rec.Entry.RefreshHomes = append(rec.Entry.RefreshHomes, home)
+		slices.Sort(rec.Entry.RefreshHomes)
 	}
 	if issuer := conn.Credential.IssuerClientID; issuer != "" && (rec.Issuer == nil || rec.Issuer.less(at)) {
 		rec.Entry.IssuerClientID, rec.Issuer = issuer, &at

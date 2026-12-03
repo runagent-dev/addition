@@ -28,6 +28,9 @@ type ConnectOptions struct {
 	Notices   io.Writer
 	// TokenFlagsConflict is set by the cli when both --token-stdin and --token-env were given.
 	TokenFlagsConflict bool
+	// RequireRefreshToken refuses a grant without a refresh token: `sync home` asks it, whatever the vault
+	// holds when the grant comes back.
+	RequireRefreshToken bool
 	// RedirectURI, with NoBrowser, is the loopback callback a caller serves itself, http://127.0.0.1:<port>/<path>
 	// (or [::1], localhost);
 	// empty picks a free port for a redirect the person pastes back.
@@ -62,6 +65,7 @@ type connectTarget struct {
 	alias         string
 	scopes        []string
 	accountScopes []string
+	needRefresh   bool
 }
 
 // Connect connects an account of f.App: with a token, through the browser and a loopback listener, or with
@@ -96,11 +100,13 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 		return ConnectOutcome{}, err
 	}
 	defer st.Close()
+	s.pullBeforeConnect(ctx, c, st, provider.ID, f.Alias)
 	target, err := loadTarget(ctx, st, provider, f.Alias)
 	if err != nil {
 		return ConnectOutcome{}, err
 	}
 	target.scopes = unionScopes(target.accountScopes, provider.OAuth2.DefaultScopes)
+	target.needRefresh = f.RequireRefreshToken
 	if f.NoBrowser {
 		pending, err := s.startTwoStep(ctx, st, target, f.RedirectURI)
 		return ConnectOutcome{Pending: pending}, err
@@ -275,7 +281,7 @@ func (s *Service) startTwoStep(ctx context.Context, st *vault.Store, t connectTa
 	expires := s.now().Add(pendingAuthTTL).UTC().Truncate(time.Second)
 	err = st.PutPendingAuth(ctx, vault.PendingAuth{
 		State: auth.State, Provider: t.provider.ID, Alias: t.alias, Scopes: t.scopes, AccountScopes: t.accountScopes,
-		RedirectURI: redirectURI, Verifier: auth.Verifier, ExpiresAt: expires,
+		RedirectURI: redirectURI, Verifier: auth.Verifier, ExpiresAt: expires, Purpose: purposeOf(t),
 	})
 	if err != nil {
 		return nil, vaultError(err)
@@ -346,11 +352,13 @@ func (s *Service) CompleteConnect(ctx context.Context, pasted string) (*ConnectR
 	if err != nil {
 		return nil, err
 	}
+	s.pullBeforeConnect(ctx, c, st, provider.ID, pending.Alias)
 	t, err := loadTarget(ctx, st, provider, pending.Alias)
 	if err != nil {
 		return nil, err
 	}
 	t.scopes, t.accountScopes = pending.Scopes, pending.AccountScopes
+	t.needRefresh = pending.Purpose == vault.PurposeHome
 	if _, err := st.ClaimPendingAuth(ctx, pending.State); err != nil {
 		return nil, pendingError(err)
 	}
@@ -456,6 +464,11 @@ func commitConnect(ctx context.Context, s *Service, st *vault.Store, t connectTa
 		result.Created = saved.created
 		cred := vault.Credential{Kind: vault.KindOAuth2, AccessToken: g.tokens.AccessToken, RefreshToken: g.tokens.RefreshToken, TokenType: g.tokens.TokenType,
 			IssuerClientID: t.client.ID, RefreshPortable: !t.provider.OAuth2.RotatesRefreshTokens()}
+		old, oldErr := tx.GetCredential(ctx, acct.ID)
+		homedElsewhere := oldErr == nil && old.RefreshHome != ""
+		if (t.needRefresh || homedElsewhere) && g.tokens.RefreshToken == "" {
+			return noRefreshToken(t.provider.ID, t.alias) // this grant must bring its own token: none other stands in
+		}
 		if !t.provider.OAuth2.RefreshSupported {
 			cred.RefreshToken = "" // never used, so the access token is the credential and syncs as one
 		} else if cred.RefreshToken == "" && saved.sameSubject {
@@ -598,4 +611,23 @@ var providerErrorCodes = map[string]string{
 func identityEcho() *Error {
 	return &Error{Code: "credential-echo", Exit: ExitUpstreamServer,
 		Message: "the provider's identity response repeated a token or the client secret, so nothing was stored; connect again"}
+}
+
+func noRefreshToken(app, alias string) *Error {
+	return &Error{Code: "no-refresh-token", Exit: ExitNeedsConnect, Message: fmt.Sprintf(
+		"the provider granted no refresh token, so the refresh token of %s:%s stays where it is; revoke the app's access at the provider and run the command again to get a fresh grant", app, alias)}
+}
+
+// pullBeforeConnect brings the alias's state up to date before a connect decides between a new account and
+// a reconnect: an alias this device does not know always pulls, since another device may have made it.
+func (s *Service) pullBeforeConnect(ctx context.Context, c *catalog.Catalog, st *vault.Store, app, alias string) {
+	_, err := st.GetAccount(ctx, app, alias)
+	s.syncBeforeRead(ctx, c, st, errors.Is(err, vault.ErrNotFound))
+}
+
+func purposeOf(t connectTarget) string {
+	if t.needRefresh {
+		return vault.PurposeHome
+	}
+	return ""
 }

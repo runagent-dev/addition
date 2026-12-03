@@ -62,6 +62,7 @@ func (c Config) withDefaults() Config {
 		c.Service.Env.Now = time.Now
 	}
 	c.Service.LocalFiles = false
+	c.Service.Sync = false
 	c.Service.Prompter = nil
 	c.Service.Terminal = nil
 	c.Service.OpenBrowser = nil

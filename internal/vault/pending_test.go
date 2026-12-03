@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -324,7 +325,7 @@ func TestOpenUpgradesASchemaOneVault(t *testing.T) {
 	}
 	var version string
 	_ = db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version)
-	if version != "6" {
-		t.Errorf("schema_version = %s, want 6", version)
+	if version != strconv.Itoa(vault.SchemaVersion) {
+		t.Errorf("schema_version = %s, want %d", version, vault.SchemaVersion)
 	}
 }
