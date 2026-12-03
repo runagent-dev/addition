@@ -21,6 +21,7 @@ type Provider struct {
 	APIKey   *APIKey  `yaml:"api_key"`
 	API      API      `yaml:"api"`
 	Doctor   Doctor   `yaml:"doctor"`
+	Rotation Rotation `yaml:"rotation"`
 	Quirks   []string `yaml:"quirks"`
 	// Extends is the direct parent's id, empty for a root provider.
 	Extends string `yaml:"-"`
@@ -145,6 +146,17 @@ func (a API) AuthPrefixFor(method string) string {
 		return *a.APIKeyAuthPrefix
 	}
 	return a.AuthPrefix
+}
+
+// Rotation names the provider's own pages where a person revokes or rotates what a removed device could
+// have read (docs/sync-plan.md §5.4); all are optional https URLs.
+type Rotation struct {
+	// AppAccessURL revokes an OAuth app's access to the account wholesale.
+	AppAccessURL string `yaml:"app_access_url"`
+	// TokenPageURL lists the tokens the user created, to delete or regenerate them.
+	TokenPageURL string `yaml:"token_page_url"`
+	// ClientConsoleURL is where the OAuth client's secret is rotated.
+	ClientConsoleURL string `yaml:"client_console_url"`
 }
 
 // Doctor holds the hints `addition doctor` gives for a provider; all are optional.

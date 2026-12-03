@@ -43,6 +43,13 @@ doctor:
   token_age_warn_days: 6
   token_age_hint: "If the Google OAuth consent screen is in Testing mode, refresh tokens expire after 7 days; publish the app or reconnect."
 
+# Pages a person uses to revoke or rotate what a removed sync device could have read (docs/sync-plan.md §5.4).
+rotation:
+  # Linked apps: https://support.google.com/accounts/answer/3466521 ("View your linked apps").
+  app_access_url: "https://myaccount.google.com/linkedapps"
+  # Clients page, "Add Secret" then disable and delete the old one: https://support.google.com/cloud/answer/15549257
+  client_console_url: "https://console.developers.google.com/auth/clients"
+
 quirks:
   - "Requires access_type=offline for refresh tokens"
   - "Requires prompt=consent to guarantee refresh token on first auth"

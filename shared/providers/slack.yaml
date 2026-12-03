@@ -7,6 +7,11 @@ oauth2:
   token_url: "https://slack.com/api/oauth.v2.access"
   revoke_url: "https://slack.com/api/auth.revoke"
   refresh_supported: true
+  # Token rotation is opt-in per Slack app and "may not be turned off once it's turned on"; with it, every refresh
+  # returns a new refresh token and the redeemed one stops working. Without it the access token never expires and
+  # Slack issues no refresh token, so such accounts sync freely anyway. Addition cannot see which an app chose, so
+  # Slack counts as rotating: https://docs.slack.dev/authentication/using-token-rotation
+  refresh_token_rotates: true
   pkce_supported: false
   pkce_required: false
   default_scopes:
@@ -33,6 +38,16 @@ api:
   rate_limit:
     requests_per_second: 1
     retry_after_header: "Retry-After"
+
+# Pages a person uses to revoke or rotate what a removed sync device could have read (docs/sync-plan.md §5.4).
+# auth.revoke revokes the one token it is given (https://docs.slack.dev/reference/methods/auth.revoke), so the
+# default revoke_scope "token" holds.
+rotation:
+  # Manage apps > Installed Apps > the app > Configuration > Remove App or Revoke:
+  # https://slack.com/help/articles/360003125231-Remove-apps-and-custom-integrations-from-your-workspace
+  app_access_url: "https://slack.com/apps/manage"
+  # Your apps > Basic Information > App Credentials, where the client secret is regenerated: https://api.slack.com/apps
+  client_console_url: "https://api.slack.com/apps"
 
 quirks:
   - "Uses comma-separated scopes"

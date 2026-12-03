@@ -24,7 +24,7 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 			"sees a token, an account or a provider. `addition sync` with no subcommand pushes and pulls now;\n" +
 			"other commands do it on their own (push after a write, pull before reading accounts).\n\n" +
 			"Setting up and changing membership needs a person at a terminal: sync init, invite, join, approve,\n" +
-			"remove, primary and pick. Status, devices and conflicts print JSON.",
+			"remove, primary, pick and rotate. Status, devices and conflicts print JSON.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			report, err := s.SyncNow(cmd.Context())
@@ -35,7 +35,7 @@ func newSyncCmd(s *service.Service) *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newSyncInitCmd(s), newSyncInviteCmd(s), newSyncJoinCmd(s), newSyncApproveCmd(s), newSyncRemoveCmd(s),
-		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s))
+		newSyncPrimaryCmd(s), newSyncStatusCmd(s), newSyncDevicesCmd(s), newSyncConflictsCmd(s), newSyncPickCmd(s), newSyncHomeCmd(s), newSyncRotateCmd(s))
 	return cmd
 }
 
@@ -122,6 +122,26 @@ func newSyncRemoveCmd(s *service.Service) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out, err := s.SyncRemove(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), out)
+		},
+	}
+}
+
+func newSyncRotateCmd(s *service.Service) *cobra.Command {
+	return &cobra.Command{
+		Use:   "rotate",
+		Short: "Walk through revoking and rotating what a removed device could have read (human only)",
+		Long: "After `addition sync remove`, or when `addition sync status` lists rotation steps, this goes through\n" +
+			"each one at the terminal: it revokes by API where the provider allows it (the whole grant where the\n" +
+			"provider revokes grants), opens the provider's page where only a person can act, and reconnects.\n" +
+			"Progress is kept on this device, so running it again resumes. It prints every item and its state as JSON.",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{syncAnnotation: syncWrites},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out, err := s.SyncRotate(cmd.Context())
 			if err != nil {
 				return err
 			}

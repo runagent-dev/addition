@@ -66,6 +66,7 @@ func (c Config) withDefaults() Config {
 	c.Service.Prompter = nil
 	c.Service.Terminal = nil
 	c.Service.OpenBrowser = nil
+	c.Service.OpenPage = nil
 	return c
 }
 

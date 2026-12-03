@@ -47,6 +47,15 @@ api:
     requests_per_second: 5
     retry_after_header: "Retry-After"
 
+# Pages a person uses to revoke or rotate what a removed sync device could have read (docs/sync-plan.md §5.4).
+rotation:
+  # Authorized OAuth Apps: https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/reviewing-your-authorized-oauth-apps
+  app_access_url: "https://github.com/settings/applications"
+  # Personal access tokens: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens
+  token_page_url: "https://github.com/settings/tokens"
+  # OAuth apps you own, "Generate a new client secret": https://docs.github.com/en/apps/oauth-apps/maintaining-oauth-apps/modifying-an-oauth-app
+  client_console_url: "https://github.com/settings/developers"
+
 quirks:
   - "Token exchange requires Accept: application/json header"
   - "Returns HTTP 200 with error in body instead of 4xx on failure"

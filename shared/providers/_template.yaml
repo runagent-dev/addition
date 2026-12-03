@@ -62,4 +62,10 @@ api:
     requests_per_second: 10
     retry_after_header: "Retry-After"
 
+# Pages `addition sync rotate` sends a person to after a sync device is removed (https, from the vendor's docs).
+# rotation:
+#   app_access_url: ""              # with oauth2: where the user revokes an app's access to their account
+#   token_page_url: ""              # with api_key: where the user deletes or regenerates their tokens (default create_url)
+#   client_console_url: ""          # with oauth2: where the OAuth client's secret is rotated
+
 quirks: []                          # Human-readable notes

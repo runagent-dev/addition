@@ -200,3 +200,59 @@ func (o ops) parkedConnections(ctx context.Context) ([]string, error) {
 	}
 	return ids, rows.Err()
 }
+
+// SupersededToken is a refresh token this device kept for an account whose home moved to another device.
+type SupersededToken struct {
+	ConnectionID string
+	Provider     string
+	Token        string
+}
+
+// SupersededRefreshTokens lists the refresh tokens parked here whose account's home moved elsewhere.
+func (s *Store) SupersededRefreshTokens(ctx context.Context) ([]SupersededToken, error) {
+	ids, err := s.parkedConnections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []SupersededToken
+	for _, id := range ids {
+		p, found, err := s.parked(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if found && p.Superseded {
+			out = append(out, SupersededToken{ConnectionID: id, Provider: p.Provider, Token: p.Token})
+		}
+	}
+	return out, nil
+}
+
+// DropSupersededRefreshToken deletes the parked token t names, only while it is still that token and still
+// superseded, and audits a revocation when the provider revoked it. It reports whether it dropped it.
+func (s *Store) DropSupersededRefreshToken(ctx context.Context, t SupersededToken, revoked bool) (bool, error) {
+	dropped := false
+	err := s.WithImmediateTx(ctx, func(tx *Tx) error {
+		ctx := tx.Settle(ctx)
+		p, found, err := tx.parked(ctx, t.ConnectionID)
+		if err != nil || !found || !p.Superseded || p.Token != t.Token {
+			return err
+		}
+		if _, err := tx.q.ExecContext(ctx, `DELETE FROM home_refresh_tokens WHERE connection_id = ?`, t.ConnectionID); err != nil {
+			return err
+		}
+		dropped = true
+		if !revoked {
+			return nil
+		}
+		var accountID int64
+		err = tx.q.QueryRowContext(ctx, `SELECT id FROM accounts WHERE record_id = ?`, p.Record).Scan(&accountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return tx.Audit(ctx, RevokeEvent{AccountID: accountID})
+	})
+	return dropped, err
+}

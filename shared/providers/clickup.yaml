@@ -29,6 +29,11 @@ api:
     requests_per_second: 1
     retry_after_header: "Retry-After"
 
+# Pages a person uses to revoke or rotate what a removed sync device could have read (docs/sync-plan.md §5.4).
+rotation:
+  # Settings > Apps > API Token, "Regenerate": https://developer.clickup.com/docs/authentication
+  token_page_url: "https://app.clickup.com/settings/apps"
+
 quirks:
   - "A personal token goes in Authorization without Bearer; a token from an OAuth app would need Bearer"
   - "Workspaces are called teams in the API: GET /api/v2/team lists them, and most routes take a team_id"

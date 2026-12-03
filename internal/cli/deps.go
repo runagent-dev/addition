@@ -21,11 +21,13 @@ import (
 
 // deps are the edges of the process that commands touch; tests swap them for fakes.
 type deps struct {
-	catalogFS       fs.FS
-	guideFS         fs.FS
-	env             vault.Env
-	httpClient      *http.Client
-	openBrowser     func(url string) (exited <-chan error)
+	catalogFS   fs.FS
+	guideFS     fs.FS
+	env         vault.Env
+	httpClient  *http.Client
+	openBrowser func(url string) (exited <-chan error)
+	// openPage shows a provider page to the person; nil only prints its address.
+	openPage        func(url string) error
 	loopbackTimeout time.Duration
 	// stdin replaces the process's standard input when set; sleep replaces waiting between retries.
 	stdin io.Reader
@@ -61,6 +63,7 @@ func productionDeps() deps {
 		env:             vault.OSEnv(),
 		httpClient:      &http.Client{Timeout: 30 * time.Second},
 		openBrowser:     openSystemBrowser,
+		openPage:        openSystemPage,
 		loopbackTimeout: 5 * time.Minute,
 		prompter:        terminalPrompter{fd: int(os.Stdin.Fd())},
 	}
@@ -85,7 +88,7 @@ func (d deps) service() *service.Service { return service.New(d.serviceDeps()) }
 func (d deps) serviceDeps() service.Deps {
 	return service.Deps{
 		CatalogFS: d.catalogFS, GuideFS: d.guideFS, Env: d.env, HTTPClient: d.httpClient,
-		OpenBrowser: d.openBrowser, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
+		OpenBrowser: d.openBrowser, OpenPage: d.openPage, LoopbackTimeout: d.loopbackTimeout, Sleep: d.sleep, Prompter: d.prompter,
 		Terminal: d.terminal, Version: currentBuild().Version, LoopbackProviders: d.loopbackProviders,
 		BeforeLiveToken: d.beforeLiveToken, BeforeRemoveCommit: d.beforeRemoveCommit, AfterSiblingSelection: d.afterSiblingSelection,
 		AfterRemoveSelection: d.afterRemoveSelection,
@@ -151,6 +154,16 @@ func openSystemBrowser(url string) <-chan error {
 		return launch(exec.Command("rundll32", "url.dll,FileProtocolHandler", url))
 	}
 	return launch(exec.Command("xdg-open", url))
+}
+
+// openSystemPage opens url in the system browser without waiting for it.
+func openSystemPage(url string) error {
+	select {
+	case err := <-openSystemBrowser(url):
+		return err
+	default:
+		return nil
+	}
 }
 
 // launch starts cmd and yields, once, its start failure or its exit status.

@@ -104,7 +104,26 @@ func validateProvider(fields map[string]any, opts Options) error {
 		validateProbe(api)
 	}
 	validateDoctor(root)
+	validateRotation(root)
 	return err
+}
+
+// validateRotation checks the optional rotation mapping: provider pages a person is sent to.
+func validateRotation(root fieldChecker) {
+	if root.fields["rotation"] == nil {
+		return
+	}
+	r, ok := root.mapping("rotation")
+	if !ok {
+		return
+	}
+	keys := []string{"app_access_url", "token_page_url", "client_console_url"}
+	r.onlyKeys(keys...)
+	for _, key := range keys {
+		if _, present := r.fields[key]; present {
+			r.pageURL(key)
+		}
+	}
 }
 
 // hostEntryPattern is a lowercase host name with an optional port: no scheme, userinfo or path.
@@ -279,15 +298,18 @@ func validateAPIKey(k fieldChecker, api map[string]any) {
 }
 
 // validateCreateURL checks that api_key.create_url is an https page to send the user to, with no credentials in it.
-func validateCreateURL(k fieldChecker) {
-	k.nonEmptyString("create_url")
-	raw, ok := k.fields["create_url"].(string)
+func validateCreateURL(k fieldChecker) { k.pageURL("create_url") }
+
+// pageURL checks key holds an https page to send the user to, with no credentials in it.
+func (c fieldChecker) pageURL(key string) {
+	c.nonEmptyString(key)
+	raw, ok := c.fields[key].(string)
 	if !ok || raw == "" {
 		return
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || strings.ContainsFunc(raw, isSpaceOrControl) {
-		k.fail("create_url", "must be an https URL without credentials, got %q", raw)
+		c.fail(key, "must be an https URL without credentials, got %q", raw)
 	}
 }
 

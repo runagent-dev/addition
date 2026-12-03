@@ -53,6 +53,30 @@ type Status struct {
 	Misbehaving []string   `json:"misbehaving"`
 	Exposed     []Exposure `json:"exposed"`
 	Refused     int        `json:"refused_ops"`
+	// Removals are the changes on the line that removed devices (removes and takeovers), oldest first.
+	Removals []Removal `json:"removals"`
+}
+
+// Removal is one change that removed devices: the rotation list is taken once per removal.
+type Removal struct {
+	Change  string   `json:"change"`
+	Devices []string `json:"devices"`
+}
+
+// removals lists the changes on the line that removed devices, with the devices each removed.
+func removals(res membership.Resolution) []Removal {
+	out := []Removal{}
+	for i, c := range res.Line {
+		if i == 0 || c.Kind != membership.Remove && c.Kind != membership.Takeover {
+			continue
+		}
+		r := Removal{Change: c.Hash()}
+		for _, p := range c.Removed[len(res.Line[i-1].Removed):] {
+			r.Devices = append(r.Devices, p.Device)
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 func (e *Engine) Status(ctx context.Context) (Status, error) {
@@ -70,7 +94,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	}
 	head := res.Head()
 	st := Status{Group: cfg.Group, Device: id.device.ID, Mailbox: cfg.Location, Membership: head.Seq, Epoch: head.Epoch,
-		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}}
+		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removals(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
 	if !cfg.LastPull.IsZero() {
 		t := cfg.LastPull

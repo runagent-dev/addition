@@ -99,6 +99,27 @@ Another machine, or a reinstall: `addition vault export -o vault.addb` seals the
 tokens (a ClickUp or GitHub token shown only once included) into one file under a passphrase shown once on your
 terminal; `addition vault import vault.addb` loads it there. Both need you at a terminal, never an agent.
 
+Several machines of your own: sync keeps one vault on each, end-to-end encrypted, through a mailbox folder they
+share (Syncthing, Dropbox, iCloud or a shared disk move it). The folder holds only signed, sealed blobs and never sees
+a token, account or provider name; nothing of ours is involved.
+
+```bash
+addition sync init --mailbox ~/Sync/addition   # first machine: shows a recovery kit once; keep it offline
+addition sync invite                           # on that machine: a one-time code
+addition sync join --mailbox ~/Sync/addition   # on the new one: type the code, then compare six words on both
+addition sync approve                          # back on the first, once the words match
+addition sync status                           # JSON: devices, unpushed changes, warnings, rotation steps left
+addition sync remove <device>                  # a lost or retired machine: cuts it off, lists what it could read
+addition sync rotate                           # then revokes, rotates and reconnects each of those, step by step
+```
+
+Commands push and pull on their own; `addition sync` does it now. Removing a device cannot take back what it already
+read, so `sync rotate` walks you through each credential: it revokes by API where the provider allows (the whole
+Google grant, with every app under it), opens the provider's page where only you can act (GitHub's authorized apps,
+token pages, OAuth client consoles), and reconnects; run it again to resume. An account whose refresh token rotates
+(Slack) refreshes only on one home device, which `addition sync home <app>:<alias>` moves. Like export, setting up
+and changing members needs you at a terminal, never an agent.
+
 What did my agents do? Every `addition call` is recorded before it is sent, request and response in full, sealed in
 the vault, hash-chained and never with a token; if the record cannot be written, the call is not sent.
 `addition log` lists the calls newest first (`--follow` tails them, `log show <id>` prints one in full, `log verify`

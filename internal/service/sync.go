@@ -176,8 +176,10 @@ func (s *Service) syncBeforeRead(ctx context.Context, c *catalog.Catalog, st *va
 	}
 	if _, err = eng.Pull(ctx); err != nil {
 		s.syncFailed.Store(true)
+		return false
 	}
-	return err == nil
+	s.settleMovedHomes(ctx, c, st)
+	return true
 }
 
 // SyncNotice is what a command that ran sync around its reads and writes must say on stderr: which of
@@ -765,18 +767,6 @@ const maxWordAttempts = 3
 
 func short(id string) string { return id[:min(8, len(id))] }
 
-// ExposureStep is one entry of the §5.4 list: something a removed device could have read, and what to do.
-type ExposureStep struct {
-	Account  string `json:"account,omitempty"`
-	Client   string `json:"client,omitempty"`
-	ClientID string `json:"client_id,omitempty"`
-	Identity string `json:"identity,omitempty"`
-	Stored   bool   `json:"stored"`
-	Step     string `json:"step"`
-	// records are the account or client records the entry stands for.
-	records []string
-}
-
 // RemoveSyncResult is `sync remove`'s output.
 type RemoveSyncResult struct {
 	Removed string         `json:"removed"`
@@ -810,67 +800,15 @@ func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncRes
 	if err != nil {
 		return nil, err
 	}
+	status, err := ss.engine.Status(ctx)
+	if err != nil {
+		return nil, syncError(err)
+	}
+	if _, err := refreshRotationPlan(ctx, ss.catalog, ss.store, status); err != nil {
+		return nil, err
+	}
 	return &RemoveSyncResult{Removed: id, Cutoff: removed.Seq, Epoch: removed.Epoch, Exposed: steps,
-		Next: "run `addition sync` on every remaining device before connecting anything new"}, nil
-}
-
-// exposureList is everything the group held, from the credential history and every OAuth client the op
-// log ever set, with the provider's step for each (docs/sync-plan.md §5.4). removed are the devices cut off.
-func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, removed map[string]bool) ([]ExposureStep, error) {
-	history, err := st.CredentialHistory(ctx)
-	if err != nil {
-		return nil, vaultError(err)
-	}
-	snap, err := st.Snapshot(ctx)
-	if err != nil {
-		return nil, vaultError(err)
-	}
-	current := map[string]vault.Account{}
-	for _, a := range snap.Accounts {
-		current[a.ConnectionID] = a
-	}
-	out := []ExposureStep{}
-	for _, h := range history {
-		ref := h.Provider + ":" + h.Alias
-		acct, stored := current[h.ConnectionID]
-		step := ExposureStep{Account: ref, Identity: h.Identity, Stored: stored, records: []string{h.AccountRecordID}}
-		p, _ := c.Provider(h.Provider)
-		cred := snap.Credentials[acct.ID]
-		homedThere := stored && removed[cred.RefreshHome]
-		for _, home := range h.RefreshHomes {
-			homedThere = homedThere || removed[home]
-		}
-		switch {
-		case homedThere:
-			step.Step = "its refresh token lived on the removed device: revoke the app's access on the provider's account page, then `addition connect " + h.Provider + " --as " + h.Alias + "`"
-		case h.Kind == vault.KindAPIKey && stored:
-			step.Step = "rotate the token on the provider's token page, then `addition connect " + h.Provider + " --as " + h.Alias + "` with the new one"
-		case h.Kind == vault.KindAPIKey:
-			step.Step = "no longer stored: delete every token ever connected to Addition on the provider's token page"
-		case !stored:
-			step.Step = "no longer stored: revoke the app's access wholesale on the provider's third-party access page"
-		case p != nil && p.OAuth2 != nil && p.OAuth2.RevokeURL == "":
-			step.Step = "the provider has no revoke endpoint: revoke the app on the provider's authorized-apps page, then reconnect"
-		case p != nil && p.OAuth2 != nil && p.OAuth2.RevokesGrant():
-			step.Step = "revoke the grant with `addition accounts remove " + ref + " --revoke --and-siblings` (it lists what it takes down), then reconnect each"
-		default:
-			step.Step = "`addition accounts remove " + ref + " --revoke`, then `addition connect " + h.Provider + " --as " + h.Alias + "`"
-		}
-		out = append(out, step)
-	}
-	clients, err := st.ClientHistory(ctx)
-	if err != nil {
-		return nil, vaultError(err)
-	}
-	for _, cl := range clients {
-		step := ExposureStep{Client: cl.Root, ClientID: cl.ClientID, Stored: cl.Current, records: cl.Records,
-			Step: "rotate the client secret in the provider's console, then `addition client add " + cl.Root + " --file client_secret.json` on any device; it syncs"}
-		if !cl.Current {
-			step.Step = "a replaced client whose secret the group held: rotate its secret in the provider's console, or delete the client there if nothing uses it"
-		}
-		out = append(out, step)
-	}
-	return out, nil
+		Next: "run `addition sync` on every remaining device before connecting anything new, then `addition sync rotate` at a terminal to work through this list"}, nil
 }
 
 // exposedSteps names the records the exposure rule listed, current, deleted or replaced, with their steps.
@@ -899,28 +837,11 @@ func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, expo
 	}
 	for _, x := range exposed {
 		if !named[x.Record] && x.Provider != "" {
-			out = append(out, stepFromExposure(x)) // the op never entered this device's history: its own body says what to rotate
+			out = append(out, stepFromExposure(c, x)) // the op never entered this device's history: its own body says what to rotate
 			named[x.Record] = true
 		}
 	}
 	return out, nil
-}
-
-func stepFromExposure(x syncengine.Exposure) ExposureStep {
-	if x.Kind == string(vault.OpClient) {
-		return ExposureStep{Client: x.Provider, ClientID: x.ClientID,
-			Step: "rotate this client's secret in the provider's console, or delete the client there if nothing uses it"}
-	}
-	step := ExposureStep{Step: "revoke the app's access on the provider's third-party access page, then reconnect if you use it"}
-	if x.Alias != "" {
-		step.Account = x.Provider + ":" + x.Alias
-	} else {
-		step.Account = x.Provider
-	}
-	if x.Credential == vault.KindAPIKey {
-		step.Step = "delete the token on the provider's token page and create a new one if you use it"
-	}
-	return step
 }
 
 // SyncPrimary hands the primary role to another device, or, with take, takes it with the recovery key.
@@ -978,6 +899,10 @@ func (s *Service) SyncNow(ctx context.Context) (*syncengine.Report, error) {
 	if err != nil {
 		return nil, syncError(err)
 	}
+	s.settleMovedHomes(ctx, ss.catalog, ss.store)
+	if status, err := ss.engine.Status(ctx); err == nil {
+		_, _ = refreshRotationPlan(ctx, ss.catalog, ss.store, status)
+	}
 	return &r, nil
 }
 
@@ -986,8 +911,10 @@ type SyncStatusResult struct {
 	syncengine.Status
 	ExposedAccounts []string       `json:"exposed_accounts"`
 	ExposedSteps    []ExposureStep `json:"exposed_steps"`
-	Conflicts       int            `json:"conflicts"`
-	Warnings        []string       `json:"warnings"`
+	// Rotation is what is left of the walk-through on this device (`addition sync rotate`).
+	Rotation  RotationSummary `json:"rotation"`
+	Conflicts int             `json:"conflicts"`
+	Warnings  []string        `json:"warnings"`
 }
 
 func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
@@ -1015,6 +942,13 @@ func (s *Service) SyncStatus(ctx context.Context) (*SyncStatusResult, error) {
 	if out.ExposedSteps, err = exposedSteps(ctx, ss.catalog, ss.store, st.Exposed); err != nil {
 		return nil, err
 	}
+	plan, err := refreshRotationPlan(ctx, ss.catalog, ss.store, st)
+	if err != nil { // a busy vault only delays taking a new list; show what is already planned
+		if plan, err = loadRotationPlan(ctx, ss.store); err != nil {
+			return nil, vaultError(err)
+		}
+	}
+	out.Rotation = plan.summary()
 	conflicts, err := ss.store.Conflicts(ctx)
 	if err != nil {
 		return nil, vaultError(err)
@@ -1042,6 +976,9 @@ func statusWarnings(st syncengine.Status, out *SyncStatusResult) []string {
 	}
 	if len(out.ExposedSteps) > 0 {
 		w = append(w, "some records were written under an epoch a removed device held; follow exposed_steps to rotate them")
+	}
+	if out.Rotation.Remaining > 0 {
+		w = append(w, fmt.Sprintf("%d rotation steps remain after a device removal; run `addition sync rotate` at a terminal", out.Rotation.Remaining))
 	}
 	if out.Conflicts > 0 {
 		w = append(w, "two devices created the same alias or client while apart; see `addition sync conflicts` and choose with `addition sync pick`")

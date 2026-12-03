@@ -92,7 +92,7 @@ that point, and it can be a folder, a bucket, one of your servers or H1.
 | 2 | S0 ships first, before U0. |
 | 3 | A mailbox never sees a token, client secret, alias, identity, provider name or scope. It does see the signed membership chain (device public keys) and blob metadata (§5.6). |
 | 4 | One vault format and one protocol for self-hosted and hosted. Moving between them is enrolling and removing devices, or moving blobs. |
-| 5 | Export, import, sync init, invite, approve, join, recovery, device removal, primary handover and takeover, mailbox moves and broker pairing are human-only: a terminal on stdin, as `docs/ui-plan.md` §5; on H2, a fresh passkey check in the account session. Like that gate, this stops mistakes and prompt injection, not an agent running as the same OS user that allocates a pty: such an agent can already read the data dir and keychain. Real isolation is OS-level separation. |
+| 5 | Export, import, sync init, invite, approve, join, recovery, device removal and its rotation walk-through (`sync rotate`), primary handover and takeover, mailbox moves and broker pairing are human-only: a terminal on stdin, as `docs/ui-plan.md` §5; on H2, a fresh passkey check in the account session. Like that gate, this stops mistakes and prompt injection, not an agent running as the same OS user that allocates a pty: such an agent can already read the data dir and keychain. Real isolation is OS-level separation. |
 | 6 | A credential whose refresh token rotates never leaves the device that connected it, by export or by sync. Other machines use it through a broker (§5.5). |
 | 7 | The call log and audit log stay on the device that wrote them. |
 | 8 | Removing a device rotates the group key and lists everything that device could have read, with how to revoke or rotate each. Removal alone does not take back what a device already read. |
@@ -442,7 +442,8 @@ remove the primary itself, hand the role over first, or take it over (which remo
   alone would be wrong.
 - **Refresh tokens:** `oauth2.refresh_token_rotates` (from S0; missing means `true`). Google does not rotate, and API
   tokens never refresh, so Google apps, GitHub and ClickUp replicate freely: each device refreshes its own access
-  token. Slack is classified in S1c from Slack's own documentation; until then it counts as rotating.
+  token. Slack is classified as rotating (S1c, §5.9): rotation is opt-in per Slack app and cannot be turned off, and an app
+  without it gets no refresh token at all, so the classification costs those nothing.
 - Rotation is about refresh tokens: a credential with no refresh token syncs like any non-refreshable one, whatever
   its provider. A rotating provider's account that has a refresh token syncs as metadata only, with its **home device**; its refresh token stays there
   (decision 6). Other devices get `refresh-owned-elsewhere` (exit 3) and use it through a broker (S2) on its home
@@ -599,8 +600,7 @@ independently of the Go code.
   `credentials.refresh_home`; a call that would need to refresh it fails with `refresh-owned-elsewhere` (exit 3).
   `sync home <app>:<alias>` is a fresh consent on this device; a grant without a refresh token is refused
   (`no-refresh-token`) and the home stays. The old home keeps its parked token sealed and marked superseded when it sees the move (a rebuild that voids the move
-  hands it back); revoking it where
-  the provider revokes per token is left to S1c's walk-through. The credential history records every device that ever
+  hands it back); S1c then revokes it where the provider revokes per token and drops it (§5.9). The credential history records every device that ever
   kept a connection's refresh token, and `sync remove` lists every account whose home ever was the removed device, every OAuth client the op log ever set
   (replaced ones too) and the accounts no longer stored, each with its step; `sync status` names the records the exposure
   rule listed the same way (`exposed_steps`).
@@ -643,6 +643,44 @@ independently of the Go code.
   device counts as not in a group, and running `sync join --recovery` again resumes. A `sync primary --take` that already
   made this device the only member only publishes and syncs when run again. `sync status` warns about a device unheard
   from for 7 days.
+
+### 5.9 What S1c pins
+
+S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
+
+- **Provider data:** each provider YAML may carry `rotation: {app_access_url, token_page_url, client_console_url}`,
+  https pages from the vendor's own documentation (cited in the YAML). The catalog refuses any other key and any URL
+  that is not https or holds credentials; every shipped provider has the pages its auth methods need (a missing token
+  page falls back to `api_key.create_url`). Which step applies still comes from the existing fields: `revoke_url`
+  present or not, `revoke_scope` (`token` or `grant`), `refresh_token_rotates`, and the credential's kind.
+- **Actions:** every list entry (`sync remove`'s `exposed`, `sync status`'s `exposed_steps`) carries an `action` and,
+  for page steps, its `url`: `revoke-and-reconnect` (per-token revoke endpoint), `revoke-grant-and-reconnect`
+  (grant-wide: `accounts remove --revoke --and-siblings`), `revoke-on-page-and-reconnect` (no revoke endpoint, or a
+  rotating account whose home is or was the removed device), `rotate-token-and-reconnect` (a stored API token),
+  `revoke-app-access` and `delete-tokens` (credentials no longer stored), `rotate-client-secret` (current and
+  replaced OAuth clients).
+- **`addition sync rotate`** is human-only. It syncs, then takes the list once per removal (a remove or takeover
+  change on the line, by its hash) and once per newly exposed record, and keeps it with each item's state
+  (`pending`, `revoked`, `done`) sealed in this device's `sync_state`, which never leaves it. Taking the list once means a
+  reconnect made while following it is not listed again; a later removal lists everything again. For each item not
+  done it shows the step and asks `y`, `d` (done already), `s` (skip) or `q`. `y` revokes by API (refusing to remove
+  the account unless the provider confirms the revocation, `revoke-failed`), marks grant siblings `revoked` so only
+  their reconnect is left, opens the provider page (`OpenPage`; the address is always printed) and asks the person to
+  confirm, and reconnects with `connect` (a fresh consent, or the new token at the prompt). Each state is stored as it
+  is reached, so an interrupted run resumes after the last step that finished. An item whose account was removed or
+  reconnected since the list was taken gets the app-access page instead of a revocation that would hit the new grant.
+  Its stdout is every item with its state, and `remaining`.
+- **`sync status`** adds `rotation: {remaining, steps}` and a warning while steps remain; `sync remove` and `sync`
+  take the list too, so it is fixed as soon as this device sees the removal.
+- **Old home:** after every pull (`sync`, `sync rotate`, the pull before a read), a refresh token this device kept for
+  an account whose home moved elsewhere is revoked where the provider revokes per token, never grant-wide, then
+  dropped, with an audit row when revoked. A network failure keeps it for the next pull; a provider's refusal drops it
+  unrevoked. A rebuild that later voids the move finds no token to hand back: the account needs a reconnect there.
+- **Slack:** `refresh_token_rotates: true`, explicitly. Token rotation is opt-in per Slack app and "may not be turned
+  off once it's turned on"; with it, each refresh returns a new refresh token and the redeemed one stops working
+  (docs.slack.dev, using token rotation). Without it Slack issues no refresh token and the access token never expires,
+  so such accounts sync like any non-refreshable credential. `auth.revoke` revokes the one token it is given, so
+  Slack stays a per-token revoker.
 
 ## 6. S2 — the broker
 
@@ -734,7 +772,7 @@ earlier ones.
 | S0 | Export / import | §4: `vault export` (`--only`, `--clients-only`), `vault import`, bundle fixture, human-only gate, `oauth2.refresh_token_rotates`, no-access-token refresh, guide topic |
 | S1a | Vault for sync | §5.2's vault changes (stable ids, client binding, `sync_conflicts`), device keys, local op log and state derived from it; no network |
 | S1b | Folder mailbox and pairing | mailbox interface, folder backend, membership chain with the primary (pending/accept/confirm, handover, takeover with its new epoch), epochs and the key chain, op headers and sealing, cutoffs and rebuilding state, the §5.4 list and exposure rule (takeovers remove devices), home devices and `sync home` for rotating accounts, equivocation, `sync conflicts` / `sync pick` for alias and client collisions, push after every local write, push-and-pull before account reads, invite/join/approve, `sync remove`, recovery key and recovery join, `sync`, `sync status`, `sync devices`; rotating refresh tokens kept out of every op |
-| S1c | Removal walk-through | the guided rotation steps of §5.4 per provider, Slack classified. First release with sync (decision 9) |
+| S1c | Removal walk-through | the guided rotation steps of §5.4 per provider (`sync rotate`, §5.9), provider rotation pages, Slack classified, the old home revoking per-token tokens. First release with sync (decision 9) |
 | S1d | Network mailboxes | `addition mailbox serve` (setup code, signatures, invite tokens), S3-compatible backend, `sync move` with rejoining |
 | S1e | Background sync | `sync watch` |
 | S2a | Broker | `addition serve`, `serve invite` (and `--unattended` for CI), `serve clients` (list, remove), the sealed channel, `remote login/logout`, forwarded `call` and tools, grants |
