@@ -138,3 +138,25 @@ func TestPageStepsNameTheReconnectMethod(t *testing.T) {
 		}
 	}
 }
+
+// A planned revocation is guided to `sync rotate`, which revokes by connection, never to an alias-only command.
+func TestRevocationStepsPointToTheWalkThrough(t *testing.T) {
+	c, st := exposureFixture(t)
+	ctx := context.Background()
+	for _, a := range []struct{ provider, alias string }{{"gmail", "work"}, {"slack", "team"}} {
+		acct, _ := st.CreateAccount(ctx, vault.Account{Provider: a.provider, Alias: a.alias, Identity: "x@example", Subject: a.alias})
+		_ = st.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: "t-" + a.alias, RefreshToken: "r-" + a.alias})
+	}
+	steps, err := exposureList(ctx, c, st, map[string]bool{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps {
+		if s.Action != ActionRevoke && s.Action != ActionRevokeGrant {
+			continue
+		}
+		if strings.Contains(s.Step, "accounts remove") || !strings.Contains(s.Step, "addition sync rotate") {
+			t.Errorf("%s: %q", s.Account, s.Step)
+		}
+	}
+}

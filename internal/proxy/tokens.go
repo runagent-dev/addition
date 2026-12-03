@@ -312,6 +312,10 @@ func (m *TokenManager) refresh(ctx context.Context, caller seen) (string, error)
 			failure = ErrNoRefreshToken // a provider that never refreshes is never sent a refresh token
 			return nil
 		}
+		if locked, err := tx.RevokeLocked(ctx, acct.RecordID); err != nil || locked {
+			failure = ErrRevocationInProgress // the token being revoked must not change under the revocation
+			return err
+		}
 		client, err := tx.GetOAuthClient(ctx, m.Provider.IdentityRoot)
 		if errors.Is(err, vault.ErrNotFound) {
 			failure = ErrNoOAuthClient

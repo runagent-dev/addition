@@ -60,11 +60,24 @@ func notRevoking(ctx context.Context, locks revokeLocks, provider, alias string)
 		return err
 	}
 	if locked {
-		return &Error{Code: "revocation-in-progress", Exit: ExitUsage, Message: fmt.Sprintf(
-			"`addition sync rotate` is revoking %s:%s; connect it once that finishes, or run `addition sync rotate` again to settle it",
-			acct.Provider, acct.Alias)}
+		return revocationInProgress(acct)
 	}
 	return nil
+}
+
+// notRevokingIdentity refuses a grant for subject under root while a grant-wide revocation of it is in flight:
+// a new alias would get a token the revocation takes down.
+func notRevokingIdentity(ctx context.Context, tx *vault.Tx, root, subject string, acct vault.Account) error {
+	if locked, err := tx.RevokeLockedIdentity(ctx, root, subject); err != nil || !locked {
+		return err
+	}
+	return revocationInProgress(acct)
+}
+
+func revocationInProgress(acct vault.Account) *Error {
+	return &Error{Code: "revocation-in-progress", Exit: ExitUsage, Message: fmt.Sprintf(
+		"`addition sync rotate` is revoking %s:%s; try again once it finishes, or run `addition sync rotate` again to settle it",
+		acct.Provider, acct.Alias)}
 }
 
 // ExpectedConnection names one connection of an account.
@@ -599,6 +612,9 @@ func saveAccount(ctx context.Context, tx *vault.Tx, t connectTarget, auth oauth.
 		return savedAccount{}, err
 	}
 	if err := notRevoking(ctx, tx, r.Provider, r.Alias); err != nil {
+		return savedAccount{}, err
+	}
+	if err := notRevokingIdentity(ctx, tx, t.provider.IdentityRoot, subject, vault.Account{Provider: r.Provider, Alias: r.Alias}); err != nil {
 		return savedAccount{}, err
 	}
 	if errors.Is(err, vault.ErrNotFound) {

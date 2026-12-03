@@ -289,6 +289,8 @@ func callFailure(acct vault.Account, provider *catalog.Provider, err error) *Err
 			"the credential of %s:%s changed while the call was running; repeat the command", acct.Provider, acct.Alias)}
 	case errors.Is(err, proxy.ErrNoCredential):
 		return notConnected(accountRef{provider: acct.Provider, alias: acct.Alias})
+	case errors.Is(err, proxy.ErrRevocationInProgress):
+		return revocationInProgress(acct)
 	case errors.Is(err, proxy.ErrNoOAuthClient):
 		return &Error{Code: "no-oauth-client", Exit: ExitUsage, Message: fmt.Sprintf(
 			"no OAuth client for %s; run `addition client add %s --file client_secret.json`", acct.Provider, provider.IdentityRoot)}

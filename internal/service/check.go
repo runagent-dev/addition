@@ -178,6 +178,8 @@ func liveTokenReason(err error) string {
 		return "no-credential"
 	case errors.Is(err, proxy.ErrNoOAuthClient):
 		return "no-oauth-client"
+	case errors.Is(err, proxy.ErrRevocationInProgress):
+		return "revocation-in-progress"
 	case errors.As(err, &refused):
 		return "refresh-rejected"
 	case errors.As(err, &unreachable):

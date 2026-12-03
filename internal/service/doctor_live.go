@@ -295,6 +295,8 @@ func probeFailure(provider *catalog.Provider, acct vault.Account, kind string, e
 		return probeNeedsReauth(provider, acct, kind, "the account's tokens cannot be refreshed; it must be reconnected"), nil
 	case errors.Is(err, proxy.ErrNoOAuthClient):
 		return DoctorCheck{Status: checkSkip, Summary: "not probed: no OAuth client is stored to refresh the token"}, nil
+	case errors.Is(err, proxy.ErrRevocationInProgress):
+		return DoctorCheck{Status: checkSkip, Summary: "not probed: `addition sync rotate` is revoking this account"}, nil
 	case errors.As(err, &refused) && refused.Status < 500:
 		return probeNeedsReauth(provider, acct, kind, "the provider refused to refresh the account's token"), nil
 	case errors.As(err, &refused), errors.As(err, &tokenNet), errors.As(err, &apiNet), errors.Is(err, proxy.ErrAccountChanged):

@@ -1170,11 +1170,11 @@ func TestAResumedGrantWithNewSiblingsIsConfirmedAgain(t *testing.T) {
 	r.deps.beforeRotationSend = cancel
 	r.walkWith(ctx, &person{grant: "yes", answers: map[string]string{"gmail:work": "y", "*": "q"}})
 	r.deps.beforeRotationSend = nil
-	r.connect("work", "google-calendar")
+	r.mustRun("accounts", "remove", "google-drive:work") // the grant's siblings change while the attempt is unsettled
 	_, p := r.walk(map[string]string{"gmail:work": "y", "*": "q"})
 	confirmed := false
 	for _, asked := range p.asked {
-		confirmed = confirmed || strings.Contains(asked, "Type yes to revoke the grant") && strings.Contains(asked, "google-calendar:work")
+		confirmed = confirmed || strings.Contains(asked, "Type yes to revoke the grant") && !strings.Contains(asked, "google-drive:work")
 	}
 	if !confirmed {
 		t.Errorf("the changed grant was not confirmed again: %q", p.asked)
@@ -1370,5 +1370,133 @@ func TestSyncCommandsNeverEchoAStrayArgument(t *testing.T) {
 		if res.code != ExitUsage || strings.Contains(res.stdout+res.stderr, stray) {
 			t.Errorf("addition %v: exit %d, output %s %s", args[:len(args)-1], res.code, res.stdout, res.stderr)
 		}
+	}
+}
+
+// One walk at a time on a vault: a second `sync rotate` while the first runs is refused with its own code.
+func TestASecondWalkWhileOneRunsIsRefused(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	var second result
+	r.deps.beforeRotationSend = func() {
+		r.deps.beforeRotationSend = nil
+		second = r.run("sync", "rotate")
+	}
+	r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if second.code != ExitUsage || !strings.Contains(second.stderr, "rotate-in-progress") {
+		t.Errorf("the second walk: exit %d %s", second.code, second.stderr)
+	}
+	if res, _ := r.walk(map[string]string{"*": "q"}); res.code != ExitOK {
+		t.Errorf("a walk after the first finished: exit %d %s", res.code, res.stderr)
+	}
+}
+
+// A lock lives only while its item is revoking: answering d to an unsettled item releases it, and a lock no
+// item owns is swept by the next walk.
+func TestNoRevocationLockOutlivesItsItem(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	r.deps.beforeRotationSend = func() { runtime.Goexit() } // the process dies with the request about to leave
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.walkWith(context.Background(), &person{answers: map[string]string{"acme:work": "y", "*": "s"}})
+	}()
+	<-done
+	r.deps.beforeRotationSend = nil
+	if res := r.run("connect", "acme", "--as", "work"); res.code != ExitUsage {
+		t.Fatalf("a connect while the attempt is unsettled: exit %d", res.code)
+	}
+	ctx := context.Background()
+	st := openVaultAt(t, r.deps.env, r.home)
+	gmail, _ := st.GetAccount(ctx, "gmail", "work")
+	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		locks, err := tx.RevokeLocks(ctx)
+		if err != nil {
+			return err
+		}
+		return tx.SetRevokeLocks(ctx, append(locks, vault.RevokeLock{Attempt: "orphan", Records: []string{gmail.RecordID}}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.walk(map[string]string{"acme:work": "d", "*": "s"})
+	if locks, err := st.RevokeLocks(ctx); err != nil || len(locks) != 0 {
+		t.Errorf("locks left after the walk: %+v, %v", locks, err)
+	}
+	r.mustRun("connect", "acme", "--as", "work")
+	r.mustRun("connect", "gmail", "--as", "work")
+}
+
+// A grant sibling moved to revoked must also come back with a new refresh token.
+func TestASiblingsReconnectMustBringANewRefreshToken(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	r.google.mu.Lock()
+	r.google.noRefreshToken = true
+	r.google.mu.Unlock()
+	res, _ := r.walk(map[string]string{"gmail:work": "y", "google-drive:work": "y", "*": "s"})
+	if out := decodeJSON[rotationOut](t, res); out.state("google-drive:work") != "revoked" {
+		t.Errorf("google-drive:work = %q, want revoked until a reconnect brings a new refresh token", out.state("google-drive:work"))
+	}
+}
+
+// While a grant revocation is out, a grant for the same person under the same root is refused, under any alias.
+func TestAFreshAliasUnderARevokingGrantIsRefused(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	var fresh result
+	r.deps.beforeRotationSend = func() {
+		r.deps.beforeRotationSend = nil
+		fresh = r.run("connect", "gmail", "--as", "fresh")
+	}
+	r.walk(map[string]string{"gmail:work": "y", "*": "q"})
+	if fresh.code != ExitUsage || !strings.Contains(fresh.stderr, "revocation-in-progress") {
+		t.Errorf("a fresh alias during the grant revocation: exit %d %s", fresh.code, fresh.stderr)
+	}
+}
+
+// While a revocation is out, its token is not refreshed: a call that would refresh it is refused.
+func TestARefreshRacingTheRevocationIsRefused(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	var call result
+	r.deps.beforeRotationSend = func() {
+		r.deps.beforeRotationSend = nil
+		r.clock.Advance(2 * time.Hour)
+		call = r.run("call", "acme", "-a", "work", "GET", "/v1/me")
+	}
+	r.google.mu.Lock()
+	before := len(r.google.refreshes)
+	r.google.mu.Unlock()
+	r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if call.code != ExitUsage || !strings.Contains(call.stderr, "revocation-in-progress") {
+		t.Errorf("the racing call: exit %d %s", call.code, call.stderr)
+	}
+	r.google.mu.Lock()
+	defer r.google.mu.Unlock()
+	if len(r.google.refreshes) != before {
+		t.Errorf("the token was refreshed during its revocation")
+	}
+}
+
+// A client given a new secret under the same id while the walk checks its file is checked again.
+func TestAClientSecretChangedMeanwhileIsCheckedAgain(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	file := r.newClientFile("GOCSPX-rotated-google-0005")
+	sameID := r.newClientFile("GOCSPX-concurrent-same-id-0001")
+	r.deps.beforeRotationClientAdd = func() {
+		r.deps.beforeRotationClientAdd = nil
+		r.mustRun("client", "add", "google", "--file", sameID)
+	}
+	r.walkWith(context.Background(), &person{answers: map[string]string{"client:google": "y", "*": "s"},
+		paths: map[string]string{"client:google": file}})
+	if !strings.Contains(r.tty.String(), "changed meanwhile") {
+		t.Errorf("the same-id secret change was not noticed: %q", r.tty.String())
+	}
+	st := openVaultAt(t, r.deps.env, r.home)
+	if c, err := st.GetOAuthClient(context.Background(), "google"); err != nil || c.ClientSecret != "GOCSPX-rotated-google-0005" {
+		t.Errorf("the google client after the walk is not the walk's file: %v", err)
 	}
 }

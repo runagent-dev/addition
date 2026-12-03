@@ -245,7 +245,7 @@ func TestRemovingADeviceListsWhatItCouldHaveReadAndCutsItOff(t *testing.T) {
 	for _, step := range steps {
 		m := step.(map[string]any)
 		joined += m["step"].(string) + "\n"
-		if m["account"] == "gmail:work" && !strings.Contains(m["step"].(string), "--and-siblings") {
+		if m["account"] == "gmail:work" && (m["action"] != "revoke-grant-and-reconnect" || !strings.Contains(m["step"].(string), "addition sync rotate")) {
 			t.Errorf("gmail's grant-wide revocation is not the step: %v", m)
 		}
 	}

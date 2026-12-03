@@ -314,30 +314,51 @@ func (t *Tx) RestoreParked(ctx context.Context, connectionID string) error {
 	return t.rebuild(ctx)
 }
 
-// revokeLockKey holds the account records a revocation in flight reaches, on this device only.
+// revokeLockKey holds the revocations in flight on this device and what each reaches.
 const revokeLockKey = "revoke-in-progress"
 
-// SetRevokeLock records the account records a revocation about to be sent reaches; nothing installs a new
-// credential for them here until ClearRevokeLock.
-func (o ops) SetRevokeLock(ctx context.Context, records []string) error {
-	data, err := json.Marshal(records)
+// RevokeLock is one revocation attempt in flight: the account records it reaches and, for a grant-wide one, the
+// identity root and subject whose every grant it takes down. Attempts coexist; each clears only its own.
+type RevokeLock struct {
+	Attempt string   `json:"attempt"`
+	Records []string `json:"records"`
+	Root    string   `json:"root,omitempty"`
+	Subject string   `json:"subject,omitempty"`
+}
+
+// RevokeLocks lists the revocations in flight here.
+func (o ops) RevokeLocks(ctx context.Context) ([]RevokeLock, error) {
+	raw, found, err := o.SyncValue(ctx, revokeLockKey)
+	if err != nil || !found {
+		return nil, err
+	}
+	var locks []RevokeLock
+	if err := json.Unmarshal([]byte(raw), &locks); err != nil {
+		return nil, fmt.Errorf("%w: the revocation locks are malformed", ErrCorrupt)
+	}
+	return locks, nil
+}
+
+// SetRevokeLocks stores the revocations in flight, all of them.
+func (o ops) SetRevokeLocks(ctx context.Context, locks []RevokeLock) error {
+	if len(locks) == 0 {
+		return o.DeleteSyncValue(ctx, revokeLockKey)
+	}
+	data, err := json.Marshal(locks)
 	if err != nil {
 		return err
 	}
 	return o.SetSyncValue(ctx, revokeLockKey, string(data))
 }
 
-func (o ops) ClearRevokeLock(ctx context.Context) error { return o.DeleteSyncValue(ctx, revokeLockKey) }
-
 // RevokeLocked reports whether a revocation in flight reaches the account record.
 func (o ops) RevokeLocked(ctx context.Context, record string) (bool, error) {
-	raw, found, err := o.SyncValue(ctx, revokeLockKey)
-	if err != nil || !found {
-		return false, err
-	}
-	var records []string
-	if err := json.Unmarshal([]byte(raw), &records); err != nil {
-		return false, fmt.Errorf("%w: the revocation lock is malformed", ErrCorrupt)
-	}
-	return slices.Contains(records, record), nil
+	locks, err := o.RevokeLocks(ctx)
+	return slices.ContainsFunc(locks, func(l RevokeLock) bool { return slices.Contains(l.Records, record) }), err
+}
+
+// RevokeLockedIdentity reports whether a grant-wide revocation in flight reaches every grant of subject under root.
+func (o ops) RevokeLockedIdentity(ctx context.Context, root, subject string) (bool, error) {
+	locks, err := o.RevokeLocks(ctx)
+	return subject != "" && slices.ContainsFunc(locks, func(l RevokeLock) bool { return l.Root == root && l.Subject == subject }), err
 }

@@ -661,6 +661,8 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
   already gone (RFC 7009's 400 `invalid_token`, Slack's `token_revoked` / `token_expired`), counts; a rate limit, a 5xx,
   a network failure, `invalid_client` or a malformed-request 400 leaves the item to do, in the first attempt, a resumed
   one and an old home's alike.
+- **Guidance:** a step that revokes by API points to `addition sync rotate`, which revokes the planned connection,
+  never to an alias-only command such as `accounts remove --revoke`.
 - **Actions:** every list entry (`sync remove`'s `exposed`, `sync status`'s `exposed_steps`) carries an `action` and,
   for page steps, its `url`: `revoke-and-reconnect`, `revoke-grant-and-reconnect`, `revoke-on-page-and-reconnect` (no
   revoke endpoint for a token held, or a rotating account whose home is or was the removed device),
@@ -690,10 +692,15 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
     one first lists every account it takes down, computed fresh, marking as unverified a sibling stamped by another
     OAuth client, and needs the word `yes`. One transaction stores `revoking` with that confirmed list after checking
     under the writer lock that the planned connection and the sibling list are unchanged (a changed list is shown and
-    confirmed again, nothing sent). The same transaction stores a device-local revocation lock on every account record
-    it reaches: until the walk commits or takes the attempt back, `connect` of those accounts fails with
-    `revocation-in-progress`, and a pull holds back any connection op for them (it waits unseen for the next pull);
-    a crash leaves the lock, and the next walk settles it. A `sent` marker is stored only once the provider confirmed
+    confirmed again, nothing sent; a credential refreshed meanwhile, by its revision, is read again). The same
+    transaction stores a device-local revocation lock for this attempt (its own id) on every account record it
+    reaches, and for a grant-wide one the identity root and subject: while it holds, `connect` of those accounts, or
+    of any alias that would get a grant for that root and subject, fails with `revocation-in-progress`, a refresh of
+    them is refused the same way, and a pull holds back any connection op for them (it waits unseen for the next
+    pull). Locks of different attempts coexist; a lock lives exactly while its item is `revoking`, so every way an
+    item settles (revoked, done, `d`, back to pending, a restored old-home token) releases it, and every plan update
+    sweeps locks no revoking item owns, including those a crash left. One `sync rotate` runs per vault at a time
+    (a claim renewed per item, lapsing after 15 minutes); another fails with `rotate-in-progress`. A `sent` marker is stored only once the provider confirmed
     the revocation (or said the token is already gone); a refused or failed request puts the item back to pending with
     no marker and no lock. `revoked` is stored in one
     transaction with marking each reached, verified account needs-reauth, matched by connection id, never alias;
@@ -708,10 +715,12 @@ S1c turns the §5.4 list into a walk-through (`internal/service/rotation.go`).
     otherwise, which counts as done): the record, subject and scopes stay, and a consent by another account is refused.
     Nothing is deleted first. When the revoked credential had a refresh token, the reconnect must bring a new one:
     a grant without one is refused (`no-refresh-token`), the item stays to do, and the revoked token is never kept.
+    Grant siblings moved to `revoked` carry their own connection id and whether they had a refresh token, so the
+    same holds for them.
   - A client item is done only once its exposed secret is no longer the vault's current one for that root. For the
     root's current client the walk can take the new `client_secret.json` and `client add` it there and then: the file
     is read once, a file of another client id replaces it only on the word `yes`, and the write checks in its
-    transaction that the root's client is still the one checked (else the person is asked again). A retired client
+    transaction that the root's client is still the one checked, id and secret (else the person is asked again). A retired client
     gets the console step alone.
 - **`sync status`** adds `rotation: {remaining, steps}` and a warning while steps remain; `sync remove` and `sync`
   refresh the plan too. `sync remove`'s `exposed` adds what the exposure rule already lists for the removed device
