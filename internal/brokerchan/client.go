@@ -23,11 +23,13 @@ var (
 	ErrUnreachable = errors.New("the broker could not be reached")
 	ErrDenied      = errors.New("the broker refused the request")
 	ErrInviteUsed  = errors.New("another request already used this invite")
-	ErrTooLarge    = errors.New("the request is larger than the broker takes")
-	ErrBusy        = errors.New("the broker is busy or limiting this client; try again shortly")
+	ErrTooLarge    = errors.New("the broker, or a proxy in front of it, found the request too large")
+	ErrBusy        = errors.New("the broker, or a proxy in front of it, is busy or limiting this client")
 	ErrFailed      = errors.New("the broker, or a proxy in front of it, answered with an error")
 	// ErrResponse is an answer that is not the pinned broker's to this request.
 	ErrResponse = errors.New("the answer did not come from the paired broker unchanged")
+	// ErrOversize is a request this side never sends.
+	ErrOversize = errors.New("the request is larger than the broker takes")
 )
 
 // The broker's deadlines: for one operation, and for a request body in or an answer out.
@@ -112,7 +114,7 @@ func (c *Client) Do(ctx context.Context, broker Identity, key ed25519.PrivateKey
 		return Response{}, err
 	}
 	if len(sealed.Body) > MaxSealedRequest {
-		return Response{}, ErrTooLarge
+		return Response{}, ErrOversize
 	}
 	header := http.Header{}
 	header.Set(HeaderClient, sealed.Header.Client)

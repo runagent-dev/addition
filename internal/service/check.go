@@ -68,8 +68,8 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 			if reason, err = a.liveCheck(ctx, s, o.Grant, acct); err != nil {
 				return nil, err
 			}
-			current, err := a.store.GetAccount(ctx, acct.Provider, acct.Alias)
-			if o.Grant != nil && (errors.Is(err, vault.ErrNotFound) || err == nil && current.RecordID != acct.RecordID) {
+			current, err := a.reread(ctx, o.Grant, acct)
+			if errors.Is(err, vault.ErrNotFound) && o.Grant != nil {
 				if len(o.Refs) > 0 {
 					return nil, notGranted()
 				}
@@ -97,6 +97,21 @@ func (s *Service) CheckAccounts(ctx context.Context, o CheckOptions) ([]AccountC
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// reread is acct as stored now. For a grant it is read by record id, so whatever took its alias is never read.
+func (a *accountSession) reread(ctx context.Context, g *Grant, acct vault.Account) (vault.Account, error) {
+	if g == nil {
+		return a.store.GetAccount(ctx, acct.Provider, acct.Alias)
+	}
+	now, err := a.store.AccountsByRecord(ctx, []string{acct.RecordID})
+	if err == nil && (len(now) == 0 || now[0].Alias != acct.Alias) {
+		err = vault.ErrNotFound
+	}
+	if err != nil {
+		return vault.Account{}, err
+	}
+	return now[0], nil
 }
 
 // checkTargets are the accounts a check names, or every one the caller may see.

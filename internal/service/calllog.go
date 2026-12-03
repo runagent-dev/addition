@@ -267,10 +267,10 @@ func (l *callLog) start(ctx context.Context, target *url.URL, token string) erro
 	defer cancel()
 	l.startAt = l.s.now()
 	if err := l.appendStarted(writeCtx, row); err != nil {
-		if typed, ok := errors.AsType[*Error](err); ok {
-			return typed
-		}
-		if ctx.Err() != nil {
+		switch {
+		case errors.Is(err, errClientGone):
+			return errClientGone
+		case ctx.Err() != nil:
 			return interrupted()
 		}
 		return logUnavailable(err)

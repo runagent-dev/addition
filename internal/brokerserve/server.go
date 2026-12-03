@@ -46,6 +46,9 @@ type Limits struct {
 	// Pairing and PairingPerAddress cap unproven pairing requests, which take none of the operations' places.
 	Pairing           int
 	PairingPerAddress int
+	// Checking and CheckingPerAddress cap the requests whose headers are being checked against the vault.
+	Checking           int
+	CheckingPerAddress int
 	// InFlight and PerClient cap operations in progress; InFlightBytes the bodies they hold; SealedRequest one body.
 	InFlight      int
 	PerClient     int
@@ -67,6 +70,7 @@ func (l Limits) withDefaults() Limits {
 		ClientPerSecond: orDefault(l.ClientPerSecond, 10), ClientBurst: orDefault(l.ClientBurst, 60),
 		InFlight: orDefault(l.InFlight, 8), PerClient: orDefault(l.PerClient, 4),
 		Pairing: orDefault(l.Pairing, 4), PairingPerAddress: orDefault(l.PairingPerAddress, 2),
+		Checking: orDefault(l.Checking, 16), CheckingPerAddress: orDefault(l.CheckingPerAddress, 8),
 		InFlightBytes: orDefault(l.InFlightBytes, 64<<20), SealedRequest: orDefault(l.SealedRequest, brokerchan.MaxSealedRequest),
 	}
 }
@@ -94,6 +98,7 @@ type Server struct {
 	mu         sync.Mutex
 	operations places
 	pairing    places
+	checking   places
 	bytes      int64
 	stopped    bool
 	running    sync.WaitGroup
@@ -117,9 +122,10 @@ func New(cfg Config) *Server {
 	s := &Server{
 		cfg: cfg, limits: limits,
 		operations: newPlaces(limits.InFlight, limits.PerClient), pairing: newPlaces(limits.Pairing, limits.PairingPerAddress),
-		address: netserve.NewRate(limits.PerSecond, limits.Burst, maxRateKeys),
-		clients: netserve.NewRate(limits.ClientPerSecond, limits.ClientBurst, maxRateKeys),
-		hosts:   map[string]bool{"localhost": true, "127.0.0.1": true}, // never [::1], the web UI's name
+		checking: newPlaces(limits.Checking, limits.CheckingPerAddress),
+		address:  netserve.NewRate(limits.PerSecond, limits.Burst, maxRateKeys),
+		clients:  netserve.NewRate(limits.ClientPerSecond, limits.ClientBurst, maxRateKeys),
+		hosts:    map[string]bool{"localhost": true, "127.0.0.1": true}, // never [::1], the web UI's name
 	}
 	for _, h := range cfg.AllowHosts {
 		s.hosts[netserve.HostName(h)] = true
@@ -251,7 +257,7 @@ func (s *Server) handle(r *http.Request, x *exchange) *refusal {
 	case "pair":
 		refused = s.pair(r, x, addr)
 	default:
-		refused = s.rpc(r, x)
+		refused = s.rpc(r, x, addr)
 	}
 	if refused == denied {
 		s.address.Take(addr, authFailureCost, s.cfg.Now())
@@ -343,7 +349,18 @@ func requestHeader(r *http.Request) (brokerchan.Header, []byte, bool) {
 	return header, signature, ok
 }
 
-func (s *Server) rpc(r *http.Request, x *exchange) *refusal {
+// authorize checks the headers in a place of its own, held only for that: nothing about the sender is proven yet.
+func (s *Server) authorize(r *http.Request, addr string, header brokerchan.Header, signature []byte) (*service.BrokerAccess, *refusal) {
+	release, ok := s.admit(&s.checking, addr, 0)
+	if !ok {
+		return nil, busy
+	}
+	defer release()
+	access, err := s.cfg.Broker.Authorize(r.Context(), header, signature)
+	return access, refusalFor(err)
+}
+
+func (s *Server) rpc(r *http.Request, x *exchange, addr string) *refusal {
 	if r.ContentLength > s.limits.SealedRequest {
 		return tooLarge
 	}
@@ -351,8 +368,8 @@ func (s *Server) rpc(r *http.Request, x *exchange) *refusal {
 	if !ok {
 		return denied
 	}
-	access, err := s.cfg.Broker.Authorize(r.Context(), header, signature)
-	if refused := refusalFor(err); refused != nil {
+	access, refused := s.authorize(r, addr, header, signature)
+	if refused != nil {
 		return refused
 	}
 	x.client = header.Client[:8]

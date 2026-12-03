@@ -23,14 +23,16 @@ const (
 	stateRemote = "remote"
 
 	cancelTimeout = 10 * time.Second
+	// statusTimeout bounds one pairing status poll, so a stalled one cannot long outlast the invite.
+	statusTimeout = 10 * time.Second
 )
 
 // Remote is a login to a broker: the commands that can be forwarded run there.
 type Remote struct {
 	s     *Service
 	login brokerchan.Remote
-	// stored is a login kept in the vault, which logout deletes; false when ADDITION_REMOTE named it.
-	stored bool
+	// stored is the login as the vault keeps it, which logout deletes; empty when ADDITION_REMOTE named it.
+	stored string
 }
 
 func invalidRemote(message string) *Error {
@@ -69,7 +71,11 @@ func (s *Service) storedRemote(ctx context.Context) (*Remote, error) {
 		return nil, vaultError(err)
 	}
 	defer st.Close()
-	value, found, err := st.BrokerValue(ctx, vault.BrokerState, stateRemote)
+	sealed, found, err := st.SealedBrokerValue(ctx, vault.BrokerState, stateRemote)
+	var value string
+	if err == nil && found {
+		value, err = st.OpenBrokerValue(vault.BrokerState, stateRemote, sealed)
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, vault.ErrBusy) {
 		return nil, vaultError(err)
 	}
@@ -77,7 +83,7 @@ func (s *Service) storedRemote(ctx context.Context) (*Remote, error) {
 	if err != nil || !found || parseErr != nil {
 		return nil, invalidRemote("the stored broker login is damaged; `addition remote logout --local` forgets it")
 	}
-	return &Remote{s: s, login: login, stored: true}, nil
+	return &Remote{s: s, login: login, stored: sealed}, nil
 }
 
 func (s *Service) brokerClient(url string) (*brokerchan.Client, error) {
@@ -88,8 +94,8 @@ func (s *Service) brokerClient(url string) (*brokerchan.Client, error) {
 	return client, nil
 }
 
-// channelError names a failure of the channel with addition's own words; unsure adds that the operation may
-// have run, for one that must not be repeated blindly.
+// channelError names a failure of the channel with addition's own words. unsure is for an operation that must
+// not be repeated blindly: no unsigned answer says whether it ran.
 func channelError(err error, unsure bool) *Error {
 	var typed *Error
 	switch {
@@ -97,10 +103,15 @@ func channelError(err error, unsure bool) *Error {
 		return interrupted()
 	case errors.Is(err, brokerchan.ErrDenied):
 		typed = remoteDenied() // unsigned, and access may have ended after the call went out
+	case errors.Is(err, brokerchan.ErrOversize):
+		return &Error{Code: "body-too-large", Exit: ExitUsage, Message: err.Error()}
 	case errors.Is(err, brokerchan.ErrTooLarge):
-		return &Error{Code: "body-too-large", Exit: ExitUsage, Message: brokerchan.ErrTooLarge.Error()}
+		typed = &Error{Code: "body-too-large", Exit: ExitUsage, Message: err.Error()}
 	case errors.Is(err, brokerchan.ErrBusy):
-		return &Error{Code: "broker-busy", Exit: ExitUpstreamServer, Message: brokerchan.ErrBusy.Error()}
+		typed = &Error{Code: "broker-busy", Exit: ExitUpstreamServer, Message: err.Error()}
+		if !unsure {
+			typed.Message += "; try again shortly"
+		}
 	case errors.Is(err, brokerchan.ErrResponse):
 		typed = &Error{Code: "broker-response-invalid", Exit: ExitUpstreamServer, Message: brokerchan.ErrResponse.Error()}
 	case errors.Is(err, brokerchan.ErrFailed):
@@ -342,7 +353,7 @@ func (s *Service) awaitGrant(ctx context.Context, tty io.Writer, remote *Remote,
 	var status brokerchan.Status
 	warned := false
 	for {
-		response, err := remote.do(ctx, brokerchan.OpStatus, nil)
+		response, err := remote.pollStatus(ctx)
 		if err == nil {
 			if response.Error != nil || json.Unmarshal(response.Stdout, &status) != nil {
 				return status, channelError(brokerchan.ErrResponse, false)
@@ -365,6 +376,12 @@ func (s *Service) awaitGrant(ctx context.Context, tty io.Writer, remote *Remote,
 			return status, interrupted()
 		}
 	}
+}
+
+func (r *Remote) pollStatus(ctx context.Context) (brokerchan.Response, error) {
+	ctx, done := context.WithTimeout(ctx, statusTimeout)
+	defer done()
+	return r.do(ctx, brokerchan.OpStatus, nil)
 }
 
 // unconfirmed is why a pairing ran out of time, given how the last try failed.
@@ -456,12 +473,12 @@ func (s *Service) RemoteLogout(ctx context.Context, local bool) (*LogoutResult, 
 		err = finish(response, io.Discard, nil)
 	}
 	if err != nil {
-		return nil, logoutRefused(err, remote.stored)
+		return nil, logoutRefused(err, remote.stored != "")
 	}
-	if !remote.stored {
+	if remote.stored == "" {
 		return logoutResult(true), nil
 	}
-	return s.forgetRemote(ctx, remote.login.ClientID(), true)
+	return s.forgetRemote(ctx, remote.stored, true)
 }
 
 var errNotLoggedIn = &Error{Code: "not-logged-in", Exit: ExitUsage, Message: "this machine does not use a broker"}
@@ -478,7 +495,7 @@ func (s *Service) logoutLocally(ctx context.Context) (*LogoutResult, error) {
 		}
 		return nil, errNotLoggedIn
 	}
-	return s.forgetRemote(ctx, "", false)
+	return s.forgetRemote(ctx, state.RemoteLogin, false)
 }
 
 // logoutRefused says what an unsigned refusal, which a proxy could have made, leaves the person to do.
@@ -497,25 +514,22 @@ func logoutRefused(err error, stored bool) error {
 	return refused
 }
 
-// forgetRemote deletes the stored login, and only that of client when one is named, never a newer one.
-func (s *Service) forgetRemote(ctx context.Context, client string, confirmed bool) (*LogoutResult, error) {
+// forgetRemote deletes the login the logout began with, as it was stored then; a newer one is kept. It need
+// not open, so a damaged login goes too.
+func (s *Service) forgetRemote(ctx context.Context, began string, confirmed bool) (*LogoutResult, error) {
 	st, err := s.openVault(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer st.Close()
 	err = st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
-		value, found, err := tx.BrokerValue(ctx, vault.BrokerState, stateRemote)
-		if err != nil && client != "" {
+		sealed, found, err := tx.SealedBrokerValue(ctx, vault.BrokerState, stateRemote)
+		if err != nil {
 			return err
 		}
-		forgotten := client
-		if login, parseErr := brokerchan.ParseRemoteValue(value); err == nil && found && parseErr == nil {
-			if client != "" && login.ClientID() != client {
-				return &Error{Code: "login-changed", Exit: ExitUsage,
-					Message: "another `remote login` replaced this one while it was logging out; the newer login is kept"}
-			}
-			forgotten = login.ClientID()
+		if found && sealed != began {
+			return &Error{Code: "login-changed", Exit: ExitUsage,
+				Message: "another `remote login` replaced this one while it was logging out; the newer login is kept"}
 		}
 		if err := tx.DeleteBrokerValue(ctx, vault.BrokerState, stateRemote); err != nil {
 			return err
@@ -523,12 +537,25 @@ func (s *Service) forgetRemote(ctx context.Context, client string, confirmed boo
 		if err := tx.SetRemoteLogin(ctx, false); err != nil {
 			return err
 		}
-		return tx.Audit(ctx, vault.BrokerEvent{Event: vault.AuditRemoteLogout, Client: forgotten})
+		return tx.Audit(ctx, vault.BrokerEvent{Event: vault.AuditRemoteLogout, Client: loggedClientID(tx, sealed)})
 	})
 	if err != nil {
 		return nil, txError(err)
 	}
 	return logoutResult(confirmed), nil
+}
+
+// loggedClientID is the client a stored login names, or "" when there is none that reads.
+func loggedClientID(tx *vault.Tx, sealed string) string {
+	value, err := tx.OpenBrokerValue(vault.BrokerState, stateRemote, sealed)
+	if err != nil {
+		return ""
+	}
+	login, err := brokerchan.ParseRemoteValue(value)
+	if err != nil {
+		return ""
+	}
+	return login.ClientID()
 }
 
 func logoutResult(confirmed bool) *LogoutResult {

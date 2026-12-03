@@ -230,8 +230,8 @@ func (s *Service) Call(ctx context.Context, f CallOptions, w io.Writer) (*SavedF
 		return nil, failure
 	}
 	if err := calls.start(ctx, target, token); err != nil {
-		if typed, ok := errors.AsType[*Error](err); ok && typed.Code == remoteDenied().Code {
-			calls.refuse(ctx, a.catalog, target, f.Path, typed)
+		if errors.Is(err, errClientGone) {
+			calls.refuse(ctx, a.catalog, target, f.Path, errClientGone)
 		}
 		return nil, err
 	}

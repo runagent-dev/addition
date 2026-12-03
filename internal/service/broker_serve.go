@@ -104,6 +104,8 @@ func (b *Broker) Pair(ctx context.Context, body []byte) (reply, signature []byte
 // BrokerAccess is a request whose headers were accepted; its body is not read yet.
 type BrokerAccess struct {
 	Header brokerchan.Header
+	// admitted is the grant the headers were accepted under; no later one serves this request.
+	admitted clientRecord
 }
 
 // Authorize judges a request on its headers alone: a known client's signature, a date inside the window and a
@@ -126,7 +128,7 @@ func (b *Broker) Authorize(ctx context.Context, header brokerchan.Header, signat
 	case !fresh:
 		return nil, ErrBrokerDenied
 	}
-	return &BrokerAccess{Header: header}, nil
+	return &BrokerAccess{Header: header, admitted: client}, nil
 }
 
 // Execute opens an authorized request, spends its nonce, runs it and seals the answer.
@@ -138,27 +140,54 @@ func (b *Broker) Execute(ctx context.Context, access *BrokerAccess, body []byte)
 	if err != nil {
 		return nil, nil, ErrBrokerDenied
 	}
-	client, err := b.spend(ctx, access.Header, request.Op)
+	client, err := b.spend(ctx, access, request.Op)
 	if err != nil {
 		return nil, nil, err
 	}
+	var response brokerchan.Response
+	if request.Op == brokerchan.OpLogout {
+		err = b.end(ctx, client)
+	} else {
+		response, err = b.perform(ctx, client, request)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return b.keys.SealResponse(nil, access.Header.Hash(), request.ReplyKey, response)
+}
+
+// perform runs an operation; a client removed or expired while it ran gets nothing of it.
+func (b *Broker) perform(ctx context.Context, client clientRecord, request brokerchan.Request) (brokerchan.Response, error) {
 	one := b.forRequest()
 	defer one.s.Close()
 	response := one.run(ctx, client, request)
 	one.addSyncNotice(ctx, request.Op, &response)
 	if f := response.Error; f != nil && storageFailure(f.Code) {
-		return nil, nil, errBrokerStorage
+		return response, errBrokerStorage
 	}
-	// A client removed or expired while its operation ran gets nothing of it.
-	if request.Op != brokerchan.OpLogout {
-		switch err := b.live(client)(context.WithoutCancel(ctx), b.store); {
-		case errors.Is(err, errClientGone):
-			return nil, nil, ErrBrokerDenied
-		case err != nil:
-			return nil, nil, err
+	_, err := b.current(context.WithoutCancel(ctx), b.store, client)
+	return response, err
+}
+
+// end removes the grant the request came under, and never a later one of the same key.
+func (b *Broker) end(ctx context.Context, admitted clientRecord) error {
+	return b.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		client, err := b.current(ctx, tx, admitted)
+		if err != nil {
+			return err
 		}
+		return removeClient(ctx, tx, client)
+	})
+}
+
+// current reads the admitted grant as it is now, refusing once it was removed or its time is over. Pairing the
+// same key again makes another grant.
+func (b *Broker) current(ctx context.Context, r BrokerReader, admitted clientRecord) (clientRecord, error) {
+	client, found, err := readRecord[clientRecord](ctx, r, vault.BrokerClient, admitted.ID)
+	if err == nil && (!found || client.Serial != admitted.Serial || client.expired(b.s.now())) {
+		err = ErrBrokerDenied
 	}
-	return b.keys.SealResponse(nil, access.Header.Hash(), request.ReplyKey, response)
+	return client, err
 }
 
 // storageFailure reports an error code that says the broker's own vault failed, not the request.
@@ -196,10 +225,11 @@ func (b *Broker) addSyncNotice(ctx context.Context, op string, response *brokerc
 	}
 }
 
-// spend records the nonce, checks the client again and uses up a single-use identity, in one transaction.
+// spend records the nonce, checks the grant again and uses up a single-use identity, in one transaction.
 // logout costs nothing; it and status are all an unconfirmed client may do.
-func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string) (clientRecord, error) {
+func (b *Broker) spend(ctx context.Context, access *BrokerAccess, op string) (clientRecord, error) {
 	var client clientRecord
+	header := access.Header
 	err := b.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		fresh, err := tx.SpendNonce(ctx, header.Client, header.Nonce, time.UnixMilli(header.Date), b.s.now().Add(-nonceRetention))
 		switch {
@@ -208,13 +238,8 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 		case !fresh:
 			return ErrBrokerDenied
 		}
-		var found bool
-		client, found, err = readRecord[clientRecord](ctx, tx, vault.BrokerClient, header.Client)
-		switch {
-		case err != nil:
+		if client, err = b.current(ctx, tx, access.admitted); err != nil {
 			return err
-		case !found || client.expired(b.s.now()):
-			return ErrBrokerDenied
 		}
 		switch {
 		case op == brokerchan.OpLogout || client.Pending && op == brokerchan.OpStatus:
@@ -232,15 +257,14 @@ func (b *Broker) spend(ctx context.Context, header brokerchan.Header, op string)
 
 var errClientGone = remoteDenied()
 
-// live fails once the grant was removed or its time is over.
-func (b *Broker) live(granted clientRecord) func(context.Context, BrokerReader) error {
+// live is current for a command, in its own errors.
+func (b *Broker) live(admitted clientRecord) func(context.Context, BrokerReader) error {
 	return func(ctx context.Context, r BrokerReader) error {
-		client, found, err := readRecord[clientRecord](ctx, r, vault.BrokerClient, granted.ID)
-		if err != nil {
-			return vaultError(err)
-		}
-		if !found || client.Serial != granted.Serial || client.expired(b.s.now()) {
+		switch _, err := b.current(ctx, r, admitted); {
+		case errors.Is(err, ErrBrokerDenied):
 			return errClientGone
+		case err != nil:
+			return vaultError(err)
 		}
 		return nil
 	}
@@ -317,7 +341,7 @@ type describeArgs struct{ brokerchan.DescribeArgs }
 
 func (a *describeArgs) tooLong() bool { return len(a.Op) > maxArgumentName }
 
-// run does one listed operation; there is no other.
+// run does one listed operation besides logout; there is no other.
 func (b *Broker) run(ctx context.Context, client clientRecord, request brokerchan.Request) brokerchan.Response {
 	grant := b.grant(client)
 	var value any
@@ -327,8 +351,6 @@ func (b *Broker) run(ctx context.Context, client clientRecord, request brokercha
 		return b.call(ctx, grant, request)
 	case brokerchan.OpStatus:
 		value, err = b.status(ctx, client)
-	case brokerchan.OpLogout:
-		err = txError(b.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return removeClient(ctx, tx, client) }))
 	case brokerchan.OpAccountsList:
 		value, err = b.s.ListGranted(ctx, grant)
 	case brokerchan.OpAccountsShow:
@@ -358,10 +380,8 @@ func (b *Broker) run(ctx context.Context, client clientRecord, request brokercha
 		return brokerchan.Response{Error: failureFor(err)}
 	}
 	var stdout bytes.Buffer
-	if request.Op != brokerchan.OpLogout {
-		if err := writeJSON(&stdout, value); err != nil {
-			return brokerchan.Response{Error: failureFor(err)}
-		}
+	if err := writeJSON(&stdout, value); err != nil {
+		return brokerchan.Response{Error: failureFor(err)}
 	}
 	return brokerchan.Response{Stdout: stdout.Bytes()}
 }
@@ -385,11 +405,11 @@ func (b *Broker) status(ctx context.Context, client clientRecord) (brokerchan.St
 	if client.Pending {
 		return brokerchan.Status{State: brokerchan.StatePending, Accounts: []string{}}, nil
 	}
-	accts, err := b.store.AccountsByRecord(ctx, client.Accounts)
+	names, err := accountNames(ctx, b.store, client.Accounts)
 	if err != nil {
-		return brokerchan.Status{}, vaultError(err)
+		return brokerchan.Status{}, err
 	}
-	return brokerchan.Status{State: brokerchan.StateActive, Accounts: grantedNames(client.Accounts, namesByRecord(accts))}, nil
+	return brokerchan.Status{State: brokerchan.StateActive, Accounts: grantedNames(client.Accounts, names)}, nil
 }
 
 // call is `addition call` for a client: the same engine and call log, its output held for sealing.
@@ -418,8 +438,15 @@ func (b *Broker) call(ctx context.Context, grant *Grant, request brokerchan.Requ
 }
 
 // reportedCaller is what the client says about who ran it; the log scrubs and bounds it like any caller.
+// A field longer than any real one is dropped whole, since a cut could leave the start of a secret.
 func reportedCaller(c brokerchan.Caller) *Caller {
-	return &Caller{ClaimedAgent: c.Agent, Cwd: c.Cwd, ParentProcess: c.Parent, ParentPID: c.PID}
+	bound := func(field string) string {
+		if len(field) > maxArgumentText {
+			return ""
+		}
+		return field
+	}
+	return &Caller{ClaimedAgent: bound(c.Agent), Cwd: bound(c.Cwd), ParentProcess: bound(c.Parent), ParentPID: c.PID}
 }
 
 // passedOn are the errors whose text is the same on the broker as it would be on the client's own machine and
@@ -432,8 +459,13 @@ var passedOn = map[string]bool{
 	"refresh-owned-elsewhere": true, "no-refresh-token": true, "not-connected": true, "no-oauth-client": true,
 	"revocation-in-progress": true, "refresh-rejected": true, "network": true, "upstream-error": true,
 	"unsupported-encoding": true, "binary-response": true, "credential-echo": true, "response-too-large": true,
-	"interrupted": true, "log-unavailable": true, "log-tampered": true, "unknown-operation": true,
+	"interrupted": true, "log-tampered": true, "unknown-operation": true,
 	"remote-denied": true, "not-allowed": true,
+}
+
+// reworded are errors whose local text names a command the client cannot run.
+var reworded = map[string]string{
+	"log-unavailable": "the broker could not record the call in its log, so it was not sent; check the log on the broker",
 }
 
 func failureFor(err error) *brokerchan.Failure {
@@ -441,8 +473,12 @@ func failureFor(err error) *brokerchan.Failure {
 	if !ok {
 		typed = &Error{Code: "internal", Exit: ExitInternal}
 	}
-	message := typed.Message
-	if !passedOn[typed.Code] {
+	message, ok := reworded[typed.Code]
+	switch {
+	case ok:
+	case passedOn[typed.Code]:
+		message = typed.Message
+	default:
 		message = "the broker could not do this (" + typed.Code + "); check it on the broker"
 	}
 	return &brokerchan.Failure{Code: typed.Code, Message: message, Exit: typed.Exit}

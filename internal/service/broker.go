@@ -564,28 +564,24 @@ func (in *inviteSession) activate(ctx context.Context, inviteID, clientID string
 }
 
 func (in *inviteSession) view(ctx context.Context, record clientRecord) (BrokerClient, error) {
-	names, err := accountNames(ctx, in.store)
+	names, err := accountNames(ctx, in.store, record.Accounts)
 	if err != nil {
 		return BrokerClient{}, err
 	}
 	return viewClient(record, names, in.s.now()), nil
 }
 
-// accountNames maps each account's record id to app:alias.
-func accountNames(ctx context.Context, st *vault.Store) (map[string]string, error) {
-	accts, err := st.ListAccounts(ctx, "")
+// accountNames maps the record ids of those accounts that still exist to app:alias; no other account is read.
+func accountNames(ctx context.Context, st *vault.Store, records []string) (map[string]string, error) {
+	accts, err := st.AccountsByRecord(ctx, records)
 	if err != nil {
 		return nil, vaultError(err)
 	}
-	return namesByRecord(accts), nil
-}
-
-func namesByRecord(accts []vault.Account) map[string]string {
 	names := map[string]string{}
 	for _, a := range accts {
 		names[a.RecordID] = a.Provider + ":" + a.Alias
 	}
-	return names
+	return names, nil
 }
 
 // grantedNames are the accounts of a grant that still exist.
@@ -628,7 +624,11 @@ func (s *Service) BrokerClients(ctx context.Context) ([]BrokerClient, error) {
 	if err != nil {
 		return nil, vaultError(err)
 	}
-	names, err := accountNames(ctx, st)
+	var granted []string
+	for _, r := range records {
+		granted = append(granted, r.Accounts...)
+	}
+	names, err := accountNames(ctx, st, granted)
 	if err != nil {
 		return nil, err
 	}
@@ -655,10 +655,6 @@ func (s *Service) BrokerRemoveClient(ctx context.Context, ref string) (*BrokerRe
 		return nil, err
 	}
 	defer st.Close()
-	names, err := accountNames(ctx, st)
-	if err != nil {
-		return nil, err
-	}
 	var removed clientRecord
 	err = st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		records, err := allRecords[clientRecord](ctx, tx, vault.BrokerClient)
@@ -678,6 +674,8 @@ func (s *Service) BrokerRemoveClient(ctx context.Context, ref string) (*BrokerRe
 	if err != nil {
 		return nil, txError(err)
 	}
+	// Access has ended by now, so an account that no longer reads only goes unnamed.
+	names, _ := accountNames(ctx, st, removed.Accounts)
 	return &BrokerRemoved{Removed: viewClient(removed, names, s.now())}, nil
 }
 

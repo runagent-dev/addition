@@ -511,7 +511,11 @@ func TestACallThatCannotBeLoggedIsNotSent(t *testing.T) {
 	rawExec(t, b.home, `UPDATE call_log SET status = 500 WHERE event = 'finished'`)
 	sent := len(b.api.requests())
 
-	b.wantError(c.run("call", "gmail", "GET", profilePath), ExitInternal, "log-unavailable")
+	env := b.wantError(c.run("call", "gmail", "GET", profilePath), ExitInternal, "log-unavailable")
+
+	if !containsEvery(env.Error.Message, "not sent", "on the broker") || strings.Contains(env.Error.Message, "`addition") {
+		t.Errorf("message = %q", env.Error.Message)
+	}
 
 	if len(b.api.requests()) != sent {
 		t.Error("an unlogged call reached the provider")

@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS broker_nonces (
     PRIMARY KEY (client, nonce)
 );
 
--- A thin client's vault takes no account, credential or sync state, whichever code writes it. An upsert fires these too.
+-- A thin client's vault takes no account, credential, sync state or logged call, whichever code writes it. An upsert
+-- fires these too.
 CREATE TRIGGER IF NOT EXISTS thin_client_accounts BEFORE INSERT ON accounts
 WHEN EXISTS (SELECT 1 FROM meta WHERE key = 'remote_login') BEGIN SELECT RAISE(ABORT, 'thin-client-vault'); END;
 CREATE TRIGGER IF NOT EXISTS thin_client_oauth_clients BEFORE INSERT ON oauth_clients
@@ -53,4 +54,6 @@ WHEN EXISTS (SELECT 1 FROM meta WHERE key = 'remote_login') BEGIN SELECT RAISE(A
 CREATE TRIGGER IF NOT EXISTS thin_client_sync_record_groups BEFORE INSERT ON sync_record_groups
 WHEN EXISTS (SELECT 1 FROM meta WHERE key = 'remote_login') BEGIN SELECT RAISE(ABORT, 'thin-client-vault'); END;
 CREATE TRIGGER IF NOT EXISTS thin_client_sync_connection_owners BEFORE INSERT ON sync_connection_owners
+WHEN EXISTS (SELECT 1 FROM meta WHERE key = 'remote_login') BEGIN SELECT RAISE(ABORT, 'thin-client-vault'); END;
+CREATE TRIGGER IF NOT EXISTS thin_client_call_log BEFORE INSERT ON call_log
 WHEN EXISTS (SELECT 1 FROM meta WHERE key = 'remote_login') BEGIN SELECT RAISE(ABORT, 'thin-client-vault'); END;

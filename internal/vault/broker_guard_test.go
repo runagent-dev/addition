@@ -47,7 +47,11 @@ func TestAThinClientVaultStoresNothingOfItsOwn(t *testing.T) {
 		"an outbox entry": func() error {
 			return s.PutOutbox(ctx, vault.OutboxEntry{Group: "g", Device: "d", Seq: 1, Blob: []byte("b")})
 		},
-		"a seen blob":         func() error { return s.MarkBlobSeen(ctx, "name") },
+		"a seen blob": func() error { return s.MarkBlobSeen(ctx, "name") },
+		"a logged call": func() error {
+			_, err := s.AppendCall(ctx, vault.CallRecord{CallID: "0011223344556677", Event: vault.CallRefused, Method: "GET"})
+			return err
+		},
 		"another device's op": func() error { return s.MergeOps(ctx, theirs, func(string) bool { return false }) },
 	} {
 		if err := write(); !errors.Is(err, vault.ErrRemoteLogin) {

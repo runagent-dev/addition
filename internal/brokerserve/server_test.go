@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,15 @@ import (
 type clock struct {
 	mu sync.Mutex
 	t  time.Time
+	// stall, when set, holds up the next time the broker itself asks the time.
+	stall atomic.Pointer[func()]
+}
+
+func (c *clock) brokerNow() time.Time {
+	if stall := c.stall.Swap(nil); stall != nil {
+		(*stall)()
+	}
+	return c.Now()
 }
 
 func (c *clock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
@@ -85,7 +95,7 @@ func newRig(t *testing.T, limits ...brokerserve.Limits) *rig {
 	}
 	c := &clock{t: time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)}
 	env := vault.OSEnv()
-	env.Now = c.Now
+	env.Now = c.brokerNow
 	env.LookupEnv = func(key string) (string, bool) {
 		if key == "ADDITION_HOME" {
 			return filepath.Join(dir, "addition"), true
@@ -583,5 +593,29 @@ func TestSlowPairingRequestsDoNotBlockPairedClients(t *testing.T) {
 
 	if r.heldPairing() {
 		t.Error("one address took a third pairing place")
+	}
+}
+
+func TestHeaderChecksHavePlacesOfTheirOwn(t *testing.T) {
+	for name, limits := range map[string]brokerserve.Limits{"per address": {CheckingPerAddress: 1}, "in all": {Checking: 1}} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, limits)
+			remote := r.client()
+			first, second := r.seal(remote, "accounts.list"), r.seal(remote, "accounts.list")
+			checking, release := make(chan struct{}), make(chan struct{})
+			stall := func() { close(checking); <-release }
+			r.clock.stall.Store(&stall)
+			held := make(chan int, 1)
+			go func() { held <- r.post(first).status }()
+			<-checking
+
+			r.wantStatus(r.post(second), http.StatusTooManyRequests)
+
+			close(release)
+			if status := <-held; status != http.StatusOK {
+				t.Errorf("the held request = %d", status)
+			}
+			r.wantStatus(r.post(r.seal(remote, "accounts.list")), http.StatusOK)
+		})
 	}
 }

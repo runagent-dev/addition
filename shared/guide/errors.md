@@ -57,7 +57,7 @@ Branch on `code` (stable), not `message`. Exit: 1 internal, 2 usage, 3 needs (re
 | `remote-denied` | 3 | The broker removed or expired this client: ask the user for a new invite |
 | `not-granted`, `not-allowed` | 6 | Outside this client's grant: `addition accounts list`; ask the user |
 | `response-too-large` | 2 | Over 16 MiB through a broker: ask for less |
-| `broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` | 5 | Retry reads; before repeating a write, ask the user to check the broker's log |
+| `broker-unreachable`, `broker-error`, `broker-busy`, `broker-response-invalid` | 5 | Retry reads; before repeating a write, ask the user to check the broker's log. The same for any error that says the call may have run |
 | `login-changed` | 2 | Another login replaced this one during `remote logout`; the newer one is kept |
 | `vault-not-empty`, `broker-not-configured`, `serve-running`, `ui-running`, `unknown-client`, `client-exists`, `too-many-clients`, `invite-expired` | 2 | The user's broker setup: do what the message says |
 | `broker-mismatch`, `invite-used`, `pairing-denied` | 6 | Pairing refused: the user makes a new invite on the broker |

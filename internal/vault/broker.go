@@ -34,19 +34,29 @@ func brokerSlot(kind BrokerKind, key string) slot { return slot{string(kind), ke
 
 // BrokerValue reads a sealed value; found is false when there is none.
 func (o ops) BrokerValue(ctx context.Context, kind BrokerKind, key string) (value string, found bool, err error) {
+	sealed, found, err := o.SealedBrokerValue(ctx, kind, key)
+	if err != nil || !found {
+		return "", false, err
+	}
+	value, err = o.OpenBrokerValue(kind, key, sealed)
+	return value, err == nil, err
+}
+
+// SealedBrokerValue reads a value as stored, which differs after every write of it.
+func (o ops) SealedBrokerValue(ctx context.Context, kind BrokerKind, key string) (sealed string, found bool, err error) {
 	if !kind.valid() {
 		return "", false, fmt.Errorf("unknown broker table %q", kind)
 	}
-	var sealed string
 	err = o.q.QueryRowContext(ctx, `SELECT body_encrypted FROM `+string(kind)+` WHERE key = ?`, key).Scan(&sealed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
-	if err != nil {
-		return "", false, err
-	}
-	value, err = o.open(brokerSlot(kind, key), sealed)
-	return value, err == nil, err
+	return sealed, err == nil, err
+}
+
+// OpenBrokerValue opens what SealedBrokerValue read.
+func (o ops) OpenBrokerValue(kind BrokerKind, key, sealed string) (string, error) {
+	return o.open(brokerSlot(kind, key), sealed)
 }
 
 func (o ops) SetBrokerValue(ctx context.Context, kind BrokerKind, key, value string) error {
@@ -182,6 +192,8 @@ type LocalState struct {
 	Clients      int
 	Synced       bool
 	RemoteMarked bool
+	// RemoteLogin is the stored broker login as sealed, which tells it from any later one.
+	RemoteLogin string
 	// Broker says `addition serve` has run on it.
 	Broker bool
 	// History says it once held an account or recorded a call.
@@ -254,6 +266,13 @@ func inspect(ctx context.Context, db *sql.DB) (LocalState, error) {
 		return state, err
 	}
 	state.Initialized, state.RemoteMarked, state.Synced, state.Broker = vaultID > 0, marked > 0, synced > 0, broker > 0
+	if state.RemoteMarked {
+		err := db.QueryRowContext(ctx, `SELECT coalesce((SELECT body_encrypted FROM broker_state WHERE key = 'remote'), '')`).
+			Scan(&state.RemoteLogin)
+		if err != nil {
+			return state, err
+		}
+	}
 	for _, table := range historyTables {
 		rows, err := count(table, `SELECT EXISTS (SELECT 1 FROM `+table+`)`)
 		if err != nil {

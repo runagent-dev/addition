@@ -67,10 +67,15 @@ func TestASyncJoinStartedBeforeARemoteLoginStoresNothing(t *testing.T) {
 
 func TestALiveCheckNeverReportsAnAccountOutsideTheGrant(t *testing.T) {
 	const scope = "https://scope.example/ungranted"
-	for name, args := range map[string][]string{
-		"every account": {"accounts", "check", "--live"},
-		"one named":     {"accounts", "check", "--live", "gmail:work"},
+	for name, tc := range map[string]struct {
+		args    []string
+		damaged bool
+	}{
+		"every account":          {args: []string{"accounts", "check", "--live"}},
+		"one named":              {args: []string{"accounts", "check", "--live", "gmail:work"}},
+		"a damaged one in place": {args: []string{"accounts", "check", "--live"}, damaged: true},
 	} {
+		args := tc.args
 		t.Run(name, func(t *testing.T) {
 			b := newBrokerHarness(t)
 			b.shutdown()
@@ -79,6 +84,9 @@ func TestALiveCheckNeverReportsAnAccountOutsideTheGrant(t *testing.T) {
 				if reassigned.CompareAndSwap(false, true) {
 					b.mustAdmin("accounts", "remove", "gmail:work")
 					b.seedAccountWithScopes("gmail", "work", "9009", []string{scope}, vault.Credential{AccessToken: "ya29.fake-access-token-0001-new"})
+					if tc.damaged {
+						rawExec(t, b.home, `UPDATE accounts SET scopes = 'not json' WHERE alias = 'work'`)
+					}
 				}
 			}
 			b.serve()

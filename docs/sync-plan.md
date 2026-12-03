@@ -1135,7 +1135,8 @@ in first the words differ and the invite is spent. `serve invite` waits in the f
 the expiry deletes the invite and the pending client.
 While `remote login` waits, only a signed answer ends the wait before the invite expires: a 401, a proxy's 403 or any
 other failure keeps the new key and it asks again. So after a `no` on the broker, whose refusals are unsigned, the
-person presses Ctrl-C or the client reports `pairing-denied` at the expiry.
+person presses Ctrl-C or the client reports `pairing-denied` at the expiry. Each status poll is given 10 seconds,
+so a stalled one cannot hold the client long past it.
 
 **Channel.** A request is `POST /broker/v1/rpc` with headers `Addition-Client`, `Addition-Date` (unix ms),
 `Addition-Nonce` (16 random bytes, hex), `Addition-Body-Hash` and `Addition-Signature`; the body is the sealed bytes.
@@ -1149,10 +1150,11 @@ person presses Ctrl-C or the client reports `pairing-denied` at the expiry.
   hash`; `Addition-Signature` is the broker's, domain `addition-broker-response/v1`, over
   `request hash NUL hex(sha256(body))`. Plaintext: `{"v":1,"stdout":…,"notices":…,"error":{"code","message","exit"},
   "file":{"status","content_type","body"}}`; absent fields are empty.
-- The broker takes a request in this order: `Host`; the address's rate; the headers (known client, signature, date
-  within 2 minutes of its clock, nonce unseen) before any body is read; a place in flight; the body, which must
-  match the signed hash; the seal; then, in one transaction, the nonce is stored, the client is checked again and a
-  limited client's use is spent. Only then does anything run.
+- The broker takes a request in this order: `Host`; the address's rate; a place to be checked in, held only while
+  the headers are (known client, signature, date within 2 minutes of its clock, nonce unseen), before any body is
+  read; a place in flight; the body, which must match the signed hash; the seal; then, in one transaction, the nonce
+  is stored, the grant the headers were accepted under is checked again and a limited client's use is spent. Only
+  then does anything run.
 - Seen nonces are kept in the vault until twice the window has passed. Pruning them raises a stored floor to the
   newest date pruned, and no request dated at or before the floor is taken, so neither a restart nor a clock set
   back reopens a nonce.
@@ -1161,7 +1163,9 @@ person presses Ctrl-C or the client reports `pairing-denied` at the expiry.
   can make one, so a client treats it as advice only and never deletes a stored login or a key waiting to be
   confirmed on it. The broker never answers 403; a client takes one as a proxy's (`broker-error`).
 - A refused connection is closed without reading the rest of its body.
-- Access may end after a call went out, and a refusal is unsigned, so every refused `call` warns that it may have run.
+- No unsigned answer says whether a `call` ran (access may end after it went out, and a proxy may answer 413, 429 or
+  anything else after the broker did it), so every `call` that gets one warns that it may have run. A request too
+  large to send never left, and carries no warning.
 - The client uses a fresh connection per request, follows no redirect, never retries, and reaches https through
   `HTTPS_PROXY`/`NO_PROXY` like provider calls (loopback http through none). It waits 10 minutes, longer than the
   broker's deadlines for one request together. A proxy sees the client id, a time, a
@@ -1176,7 +1180,7 @@ tools` and `providers` list the local catalog on either side.
 against the accounts as they are at each request:
 
 - Only granted accounts are ever read: they are selected by record id, so another account's row, damaged or not,
-  plays no part. An alias outside the grant, an account that does not exist, and an app
+  plays no part. `serve clients remove` ends access before it reads any account. An alias outside the grant, an account that does not exist, and an app
   with nothing granted give the same `not-granted` (exit 6) text.
 - Without `-a`: the app's default if it is granted, else the only granted account, else `account-required` naming
   granted aliases only.
@@ -1188,7 +1192,7 @@ against the accounts as they are at each request:
   other credential the vault knows is withheld (`credential-echo`). A token an API itself creates in a response
   passes, as it would locally.
 - Access ends at once: removal, expiry or logout of that grant (pairing the same key again is a new grant, which an
-  earlier request does not get) is checked again in the transaction that writes `started`, under
+  earlier request neither runs under nor, as a logout, removes) is checked again in the transaction that writes `started`, under
   the writer lock before any token exchange (so a 401 renews nothing for an ended client), before a 429 or 401
   retry, before each `accounts check --live` probe and its identity request, and before the response is sealed.
 - `accounts check --live` reports an account only while its alias still names the granted record; one reassigned
@@ -1198,10 +1202,12 @@ against the accounts as they are at each request:
   words that name nothing of the broker's.
 - Errors keep their code and exit status. A message that could name a path or another of the broker's records is
   replaced by a fixed one. A failure of the broker's own vault is not sealed as the command's error: it answers 500.
+  The exception is a `started` row that cannot be written: the answer is the sealed `log-unavailable` (exit 1) a local
+  call gives, so the client learns that nothing was sent, in words that name no command it cannot run.
 
 **Call log.** The broker writes the log, and its `started` row is committed before anything goes to the provider. The
 sealed details gain `client: {id, name}`; `cwd`, `parent_process`, `parent_pid` and the claimed agent are what the
-client reports, scrubbed and then capped. `addition log` shows `client`. A row whose details are withheld keeps the
+client reports, scrubbed and then capped; a reported field over 16 KiB is dropped whole. `addition log` shows `client`. A row whose details are withheld keeps the
 client. The thin client writes no log.
 
 **`--unattended`** relaxes exactly one thing: no second screen. A person at the broker's terminal creates the
@@ -1231,16 +1237,16 @@ sealed, and marks the vault. While marked, or while `ADDITION_REMOTE` is set:
 - `ADDITION_REMOTE` (set but empty is `invalid-remote`) names the broker without any vault and creates none. If the
   data dir meanwhile holds accounts, a client, a sync group or a stored remote login, the commands above fail with
   `remote-ambiguous` rather than choose.
-- A marked vault refuses to store an account, OAuth client, credential, credential history or sync state (database triggers, so every
-  write path), so a `connect`, UI or `sync join` left running cannot add any.
+- A marked vault refuses to store an account, OAuth client, credential, credential history, sync state or logged call
+  (database triggers, so every write path), so a `connect`, UI, `sync join` or `call` left running cannot add any.
 - Of two `remote login`s running at once, the first to finish is kept; the other fails with `remote-logged-in` and
   ends its own grant.
 - Output and exit codes match the local commands: stdout is the bytes the broker's command produced, notices and the
   error envelope go to stderr. `-o` is checked before anything is sent and written by the client.
 - `remote logout` ends the client at the broker, then forgets its keys, and only the broker's sealed and signed
   answer counts. Anything else is an error that keeps them: a broker that cannot be reached, and a 401, which is
-  unsigned even from the broker that already removed the client. A logout never deletes a login stored after it
-  began (`login-changed`).
+  unsigned even from the broker that already removed the client. A logout, `--local` or not, never deletes a login
+  stored after it began (`login-changed`).
 - `remote logout --local` sends nothing and forgets the stored login (`broker_confirmed` false), leaving the person to
   check `serve clients list` on the broker. It does not need to read the login, so it also clears one that no longer
   opens (`invalid-remote`).
@@ -1265,7 +1271,7 @@ login, not `ADDITION_REMOTE`.
 reads it, and allocates nothing of the response's size. A decoder runs only from an escape until it reads like the
 text again. A scan cancelled before its end withholds the response (`interrupted`).
 
-**Limits.** Call request body 8 MiB (`body-too-large`), sealed request 12 MiB, upstream response body 16 MiB
+**Limits.** Header checks 16 at once, 8 per address. Call request body 8 MiB (`body-too-large`), sealed request 12 MiB, upstream response body 16 MiB
 (`response-too-large`, exit 2). 8 operations in flight, 4 per client, 64 MiB of request bodies in flight; pairing
 requests, unproven until their MAC is read, have places of their own (4, 2 per address); a token
 bucket per address (20 a second, burst 120, a refused credential costs 5) and per client (10 a second, burst 60);

@@ -25,8 +25,9 @@ addition serve invite --unattended --allow github:ci --reusable --expires 720h
 ```
 
 You may run `addition remote logout` on a thin client when its work is done. Never print `ADDITION_REMOTE`.
-`remote-denied` means the client was removed or expired: ask the user for a new invite. A `call` refused that way may
-still have run, so check before repeating a write. A logout refused that way keeps the login, since the refusal is
+`remote-denied` means the client was removed or expired: ask the user for a new invite. A `call` that gets no signed
+answer from the broker (refused, busy, too large for a proxy, unreachable) may still have run, so check before
+repeating a write. A logout refused that way keeps the login, since the refusal is
 unsigned: the user checks `serve clients list` on the broker, then `addition remote logout --local` forgets it
 without contacting the broker. A `sync-pending` or `sync-unavailable` notice on stderr is about the
 broker's copy.
