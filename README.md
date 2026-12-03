@@ -129,7 +129,8 @@ addition sync move https://box.tailnet.ts.net        # move the group; each othe
 `--plain-http` behind `tailscale serve`). Only the setup code creates a group there; after that every request is
 signed by a device of the group, and a removed device can only read that it was removed. A bucket's credentials stay
 sealed in each device's vault and never sync; when `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (and
-`AWS_SESSION_TOKEN`) are set, they win and replace the sealed copy, so a renewed session token takes over. Keep the mailbox off your only machine: after a loss it may be the
+`AWS_SESSION_TOKEN`) are set, they win and replace the sealed copy, so a renewed session token takes over; a
+`--s3-credentials <file>` given to a command wins over both for that command. Keep the mailbox off your only machine: after a loss it may be the
 last copy.
 
 Commands push and pull on their own; `addition sync` does it now. Removing a device cannot take back what it already

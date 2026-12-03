@@ -120,21 +120,22 @@ type Joining struct {
 }
 
 const (
-	keyConfig      = "config"
-	keyChanges     = "changes"
-	keyHead        = "head"
-	keyInvites     = "invites"
-	keyProofs      = "proofs"
-	keyExposed     = "exposed"
-	keyHeard       = "heard"
-	keyObserved    = "observed"
-	keyRepublish   = "republished"
-	keyRefused     = "refused"
-	keyClaim       = "claim"
-	keyMove        = "move"
-	keyMoveLock    = "move-lock"
-	keyLeftBehind  = "left-behind"
-	keyJoinPending = "join-pending"
+	keyConfig       = "config"
+	keyChanges      = "changes"
+	keyHead         = "head"
+	keyInvites      = "invites"
+	keyProofs       = "proofs"
+	keyExposed      = "exposed"
+	keyHeard        = "heard"
+	keyObserved     = "observed"
+	keyRepublish    = "republished"
+	keyRefused      = "refused"
+	keyClaim        = "claim"
+	keyMove         = "move"
+	keyMoveLock     = "move-lock"
+	keyLeftBehind   = "left-behind"
+	keyJoinPending  = "join-pending"
+	keyPastRemovals = "past-removals"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
@@ -256,6 +257,9 @@ func (e *Engine) groupKeys(res membership.Resolution, id identity) map[int64]syn
 // readChanges reads every membership change in the mailbox.
 func (e *Engine) readChanges(ctx context.Context, group string) ([]membership.Change, []string, error) {
 	names, _, err := e.box.List(ctx, group, "")
+	if errors.Is(err, mailbox.ErrNotFound) {
+		return nil, nil, ErrNoChain
+	}
 	if err != nil {
 		return nil, nil, err
 	}

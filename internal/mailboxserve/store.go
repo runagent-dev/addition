@@ -58,6 +58,10 @@ type group struct {
 	head    string
 	res     *membership.Resolution
 	invites []invite
+	// memberMod is the directory's time when the membership was last checked against the blobs on disk.
+	memberMod time.Time
+	// resolves counts whole-chain resolutions, for tests.
+	resolves *atomic.Int64
 
 	loaded bool
 	names  []string
@@ -117,6 +121,9 @@ func parseAccept(data []byte) (membership.Accept, bool) {
 // rules every device applies: it never moves back, and past a fork it takes nothing more.
 func (g *group) resolution() (membership.Resolution, bool) {
 	if g.res == nil {
+		if g.resolves != nil {
+			g.resolves.Add(1)
+		}
 		res, err := membership.Resolve(g.id, g.changes, g.head)
 		if errors.Is(err, membership.ErrUnknownHead) {
 			res, err = membership.Resolve(g.id, g.changes, "")
@@ -194,6 +201,12 @@ func (g *group) addChange(c membership.Change) bool {
 		return false
 	}
 	g.changes = append(g.changes, c)
+	if g.res != nil {
+		if next, ok := g.res.Extend(c); ok {
+			g.res = &next // the line grew by one: no need to resolve it all again
+			return true
+		}
+	}
 	g.res = nil
 	return true
 }
@@ -204,9 +217,10 @@ type disk struct {
 	folder *mailbox.Folder
 	// fail is for tests: it can fail a write at a named step ("blob", "index", "invites", "parent-sync").
 	fail func(step string) error
-	// reads counts blobs read from disk, for tests.
-	reads atomic.Int64
-	lock  *os.File
+	// reads counts blobs read from disk, and resolves whole-chain resolutions, for tests.
+	reads    atomic.Int64
+	resolves atomic.Int64
+	lock     *os.File
 }
 
 func (d *disk) failAt(step string) error {
@@ -280,7 +294,7 @@ type chainRecord struct {
 // loadMembership reads a group's membership and invites: two small files and no blob. A group stored
 // without a chain record gets one built from its blobs, once.
 func (d *disk) loadMembership(ctx context.Context, id string) (*group, error) {
-	g := newGroup(id)
+	g := d.newGroup(id)
 	raw, err := os.ReadFile(path.Join(d.dir, id, chainFile))
 	switch {
 	case err == nil:
@@ -342,6 +356,71 @@ func (d *disk) loadData(ctx context.Context, g *group) error {
 	}
 	g.loaded = true
 	return d.reconcile(ctx, g)
+}
+
+func (d *disk) newGroup(id string) *group {
+	g := newGroup(id)
+	g.resolves = &d.resolves
+	return g
+}
+
+// refreshMembership takes into the membership any change on disk the chain record lacks: one a crash left
+// between storing it and recording it, or one put there by hand. It reads the index and the directory only
+// when the directory changed, and a blob only when neither the chain nor the index accounts for it.
+func (d *disk) refreshMembership(ctx context.Context, g *group) error {
+	info, err := os.Stat(path.Join(d.dir, g.id))
+	if err != nil || info.ModTime().Equal(g.memberMod) {
+		return nil
+	}
+	known := map[string]bool{}
+	for _, c := range g.changes {
+		known[identityKey("change "+c.Hash())] = true
+	}
+	raw, err := os.ReadFile(path.Join(d.dir, g.id, indexFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	indexed := map[string]bool{}
+	var unknown []string
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || !mailbox.ValidName(fields[0]) {
+			continue
+		}
+		indexed[fields[0]] = true
+		if fields[1] == kindChange && (len(fields) < 5 || !known[fields[4]]) {
+			unknown = append(unknown, fields[0])
+		}
+	}
+	names, _, err := d.folder.List(ctx, g.id, "")
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		if !indexed[n] {
+			unknown = append(unknown, n)
+		}
+	}
+	added := false
+	for _, n := range unknown {
+		data, err := d.readBlob(ctx, g.id, n)
+		if err != nil || blobKind(data) != kindChange {
+			continue
+		}
+		if c, ok := parseChange(data); ok && g.addChange(c) {
+			added = true
+		}
+	}
+	if added {
+		if err := d.saveChain(g); err != nil {
+			return err
+		}
+	}
+	if info, err := os.Stat(path.Join(d.dir, g.id)); err == nil {
+		g.memberMod = info.ModTime()
+	}
+	return nil
 }
 
 // take records a blob read from disk in both parts of the group.
@@ -407,7 +486,7 @@ func (d *disk) store(ctx context.Context, g *group, kind, signer, identity strin
 		}
 	}
 	if info, err := os.Stat(path.Join(d.dir, g.id)); err == nil {
-		g.modTime = info.ModTime()
+		g.modTime, g.memberMod = info.ModTime(), info.ModTime()
 	}
 	return name, nil
 }
@@ -499,7 +578,7 @@ func (d *disk) create(id string, c membership.Change, data []byte) (g *group, co
 		_ = root.RemoveAll(tmp)
 		return nil, false, err
 	}
-	g = newGroup(id)
+	g = d.newGroup(id)
 	g.addChange(c)
 	g.head = c.Hash()
 	g.loaded = true

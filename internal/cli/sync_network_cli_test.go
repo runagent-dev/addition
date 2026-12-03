@@ -110,6 +110,10 @@ func (f *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/bucket/")
 	switch {
+	case r.Method == http.MethodHead:
+		if _, ok := f.objects[key]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
 	case r.Method == http.MethodPut:
 		body, _ := io.ReadAll(r.Body)
 		f.objects[key] = body
@@ -276,5 +280,115 @@ func TestARenewedSessionTokenInTheEnvironmentReplacesTheSealedOne(t *testing.T) 
 	withEnv = false
 	if r := s.run("sync"); r.code != ExitOK {
 		t.Fatalf("sync on the sealed copy the renewed token replaced: exit %d %s", r.code, r.stderr)
+	}
+}
+
+func TestGivenBucketCredentialsWinOverTheEnvironmentForThatCommand(t *testing.T) {
+	s := newSyncHarness(t)
+	bucket := &fakeBucket{objects: map[string][]byte{}}
+	ts := httptest.NewServer(bucket)
+	t.Cleanup(ts.Close)
+	s.secrets = append(s.secrets, s3TestSecret, "env-secret-WRONG-0003")
+	file := filepath.Join(privateTempDir(t), "credentials")
+	if err := os.WriteFile(file, []byte("[default]\naws_access_key_id = "+s3TestKeyID+"\naws_secret_access_key = "+s3TestSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lookup := s.deps.env.LookupEnv
+	s.deps.env.LookupEnv = func(key string) (string, bool) {
+		switch key {
+		case "AWS_ACCESS_KEY_ID":
+			return "AKIDWRONGENV0003", true
+		case "AWS_SECRET_ACCESS_KEY":
+			return "env-secret-WRONG-0003", true
+		}
+		return lookup(key)
+	}
+	location := "s3://bucket/sync?endpoint=" + url.QueryEscape(ts.URL) + "&region=us-east-1"
+	s.tty.Reset()
+	s.atTerminal()
+	if r := s.run("sync", "init", "--mailbox", location, "--s3-credentials", file); r.code != ExitOK {
+		t.Fatalf("init with the credentials file given: exit %d %s", r.code, r.stderr)
+	}
+	s.secrets = append(s.secrets, recoveryKeyText.FindString(s.tty.String()))
+}
+
+// recordingMailbox is mailbox serve behind a handler that remembers every request's invite header.
+type recordingMailbox struct {
+	http.Handler
+	mu      sync.Mutex
+	invites int
+}
+
+func (r *recordingMailbox) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	if req.Header.Get("Addition-Invite") != "" {
+		r.invites++
+	}
+	r.mu.Unlock()
+	r.Handler.ServeHTTP(w, req)
+}
+
+func TestAWaitingJoinsInviteGoesToNoOtherMailbox(t *testing.T) {
+	s := newSyncHarness(t)
+	srv, base, _ := s.serveMailbox()
+	s.initSyncAt(base, s.setupCode(srv))
+	s.mustRun("sync", "invite")
+	code := inviteCodeText.FindString(s.tty.String())
+	s.secrets = append(s.secrets, code)
+	s.atTerminal(code)
+	if r := s.runAt(s.other, "sync", "join", "--key-file"); r.code != ExitOK || state(t, r) != "waiting-for-approval" {
+		t.Fatalf("join: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	otherDir := privateTempDir(t)
+	otherSrv, err := mailboxserve.New(mailboxserve.Config{Dir: otherDir, Now: s.clock.Now, Log: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherSrv.Close() })
+	rec := &recordingMailbox{Handler: otherSrv}
+	other := httptest.NewServer(rec)
+	t.Cleanup(other.Close)
+	s.atTerminal()
+	s.wantError(s.runAt(s.other, "sync", "join", "--mailbox", other.URL), ExitUsage, "usage")
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.invites != 0 {
+		t.Fatalf("the waiting join's invite token went to another mailbox %d times", rec.invites)
+	}
+}
+
+func TestAJoinPendingWhenTheGroupMovedIsCheckedWhereItWasMade(t *testing.T) {
+	s := newSyncHarness(t)
+	srvA, baseA, _ := s.serveMailbox()
+	s.initSyncAt(baseA, s.setupCode(srvA))
+	s.tty.Reset()
+	s.atTerminal()
+	s.mustRun("sync", "invite")
+	code := inviteCodeText.FindString(s.tty.String())
+	s.secrets = append(s.secrets, code)
+	s.atTerminal(code)
+	if r := s.runAt(s.other, "sync", "join", "--key-file"); r.code != ExitOK || state(t, r) != "waiting-for-approval" {
+		t.Fatalf("join: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	s.atTerminal()
+	s.mustRun("sync", "approve") // enrolled, waiting for the words
+	srvB, baseB, _ := s.serveMailbox()
+	s.tty.Reset()
+	s.atTerminal(s.setupCode(srvB))
+	s.mustRun("sync", "move", baseB)
+	s.secrets = append(s.secrets, recoveryKeyText.FindString(s.tty.String()))
+	s.tty.Reset()
+	s.atTerminal()
+	s.mustRun("sync", "invite")
+	code = inviteCodeText.FindString(s.tty.String())
+	s.secrets = append(s.secrets, code)
+	s.atTerminal(code)
+	r := s.runAt(s.other, "sync", "join", "--mailbox", baseB)
+	if r.code != ExitOK || state(t, r) != "waiting-for-approval" {
+		t.Fatalf("a join pending when the group moved, given the new mailbox: exit %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	s.atTerminal()
+	if r := s.mustRun("sync", "approve"); state(t, r) == "no-requests" {
+		t.Fatal("the new group got no join request")
 	}
 }

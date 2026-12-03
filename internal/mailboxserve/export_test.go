@@ -23,3 +23,6 @@ func Listed(s *Server) int {
 	defer s.mu.Unlock()
 	return s.listed
 }
+
+// Resolves is how many times the server resolved a group's whole chain.
+func Resolves(s *Server) int64 { return s.disk.resolves.Load() }

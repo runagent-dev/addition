@@ -73,15 +73,18 @@ type ExposureStep struct {
 // rotationTarget names what a step acts on: one connection of an account, one client of a root, or one
 // superseded token. Key is the item's identity: an account's (record, connection), a client's (root, client id).
 type rotationTarget struct {
-	Key        string                 `json:"key"`
-	Provider   string                 `json:"provider,omitempty"`
-	Alias      string                 `json:"alias,omitempty"`
-	Kind       string                 `json:"kind,omitempty"`
-	Record     string                 `json:"record,omitempty"`
-	Connection string                 `json:"connection,omitempty"`
-	ClientOps  []syncengine.OpRef     `json:"client_ops,omitempty"`
-	Home       bool                   `json:"home,omitempty"`
-	Revoking   []revokingConnectionID `json:"revoking,omitempty"`
+	Key        string             `json:"key"`
+	Provider   string             `json:"provider,omitempty"`
+	Alias      string             `json:"alias,omitempty"`
+	Kind       string             `json:"kind,omitempty"`
+	Record     string             `json:"record,omitempty"`
+	Connection string             `json:"connection,omitempty"`
+	ClientOps  []syncengine.OpRef `json:"client_ops,omitempty"`
+	// ClientSecrets fingerprint every secret the item's client ops set: the evidence the item is judged on,
+	// kept with it, so it holds after the ops leave the log (a move retires them).
+	ClientSecrets []string               `json:"client_secrets,omitempty"`
+	Home          bool                   `json:"home,omitempty"`
+	Revoking      []revokingConnectionID `json:"revoking,omitempty"`
 	// Sent records that the provider confirmed this item's revocation, before revoked is committed.
 	Sent bool `json:"sent,omitempty"`
 	// HadRefresh records that the revoked credential had a refresh token: its reconnect must bring a new one.
@@ -190,14 +193,16 @@ func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, remo
 	}
 	for _, cl := range clients {
 		var ops []syncengine.OpRef
+		var secrets []string
 		if readable != nil {
 			if ops = readable.Clients[cl.Root+"\x00"+cl.ClientID]; len(ops) == 0 {
 				continue
 			}
+			secrets = readable.ClientSecrets[cl.Root+"\x00"+cl.ClientID]
 		}
 		p, _ := c.Provider(cl.Root)
 		step := clientStep(p, cl.Root, cl.ClientID, cl.Current)
-		step.Stored, step.target.ClientOps = cl.Current, ops
+		step.Stored, step.target.ClientOps, step.target.ClientSecrets = cl.Current, ops, secrets
 		out = append(out, step)
 	}
 	return out, nil
@@ -492,6 +497,17 @@ func refreshRotationPlan(ctx context.Context, eng *syncengine.Engine, c *catalog
 		}
 		steps = append(steps, more...)
 	}
+	for _, r := range status.PastRemovals { // a group this vault moved from: what its removed devices read stays readable
+		removed := map[string]bool{}
+		for _, d := range r.Devices {
+			removed[d] = true
+		}
+		more, err := exposureList(ctx, c, st, removed, &r.Readable)
+		if err != nil {
+			return rotationPlan{}, err
+		}
+		steps = append(steps, more...)
+	}
 	if len(status.Exposed) > 0 {
 		more, err := exposedSteps(ctx, c, st, status.Exposed)
 		if err != nil {
@@ -523,7 +539,9 @@ func refreshRotationPlan(ctx context.Context, eng *syncengine.Engine, c *catalog
 			if existing := plan.find(entry.ID); existing != nil { // a client whose secret more ops exposed
 				fresh := newOps(existing.Target.ClientOps, step.target.ClientOps)
 				existing.Target.ClientOps = mergeOps(existing.Target.ClientOps, fresh)
-				if existing.State == rotationDone && clientOpInUse(ctx, st, fresh) {
+				freshSecrets := newSecrets(existing.Target.ClientSecrets, step.target.ClientSecrets)
+				existing.Target.ClientSecrets = append(existing.Target.ClientSecrets, freshSecrets...)
+				if existing.State == rotationDone && (clientOpInUse(ctx, st, fresh) || secretInUse(ctx, st, existing.Client, freshSecrets)) {
 					existing.State = rotationPending // the secret it was rotated to is exposed now
 				}
 			} else {
@@ -541,7 +559,24 @@ func (p rotationPlan) needs(step ExposureStep) bool {
 	if existing == nil {
 		return true
 	}
-	return len(mergeOps(existing.Target.ClientOps, step.target.ClientOps)) > len(existing.Target.ClientOps)
+	return len(mergeOps(existing.Target.ClientOps, step.target.ClientOps)) > len(existing.Target.ClientOps) ||
+		len(newSecrets(existing.Target.ClientSecrets, step.target.ClientSecrets)) > 0
+}
+
+func newSecrets(have, more []string) []string {
+	var out []string
+	for _, fp := range more {
+		if !slices.Contains(have, fp) && !slices.Contains(out, fp) {
+			out = append(out, fp)
+		}
+	}
+	return out
+}
+
+// secretInUse reports whether the root's client uses now a secret one of fingerprints names.
+func secretInUse(ctx context.Context, st clientState, root string, fingerprints []string) bool {
+	client, err := st.GetOAuthClient(ctx, root)
+	return err == nil && slices.Contains(fingerprints, syncengine.ClientFingerprint(client.ClientID, client.ClientSecret))
 }
 
 func newOps(have, more []syncengine.OpRef) []syncengine.OpRef {
@@ -969,6 +1004,9 @@ type clientState interface {
 }
 
 func clientStillExposed(ctx context.Context, st clientState, it rotationEntry) (bool, error) {
+	if len(it.Target.ClientSecrets) > 0 { // judged on the secrets the removed device could read, not on ops that may be gone
+		return secretInUse(ctx, st, it.Client, it.Target.ClientSecrets), nil
+	}
 	for _, op := range it.Target.ClientOps {
 		current, err := st.ClientOpIsCurrent(ctx, op.Author, op.Seq)
 		if err != nil || current {

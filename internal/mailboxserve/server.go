@@ -135,6 +135,10 @@ type Server struct {
 	perIP    map[string]int
 	// listed counts the names list requests went through, for tests.
 	listed int
+
+	logMu       sync.Mutex
+	lastRefusal time.Time
+	suppressed  int
 }
 
 func New(cfg Config) (*Server, error) {
@@ -243,11 +247,16 @@ type call struct {
 	date     int64
 	nonce    string
 	signer   string
+	// release gives back the request's place in flight.
+	release func()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := call{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, signer: "-"}
 	status, out, err := s.handle(r, &c)
+	if c.release != nil {
+		defer c.release() // the place is held until the answer is written, however slowly the client reads
+	}
 	if err != nil {
 		var ae apiError
 		if !errors.As(err, &ae) {
@@ -271,7 +280,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
+// loggedMethods are the methods a log line names; any other is OTHER, so no client string reaches the log.
+var loggedMethods = map[string]bool{http.MethodGet: true, http.MethodPut: true, http.MethodPost: true, http.MethodDelete: true, http.MethodHead: true}
+
+// refusalQuiet is how long after one logged refusal others are only counted, then reported with the next.
+const refusalQuiet = time.Second
+
 func (s *Server) logf(c call, status int) {
+	method := c.method
+	if !loggedMethods[method] {
+		method = "OTHER"
+	}
 	route := "/v1/groups/" + short(c.group)
 	switch c.route {
 	case "list":
@@ -283,7 +302,22 @@ func (s *Server) logf(c call, status int) {
 	case "":
 		route = "-"
 	}
-	_, _ = fmt.Fprintf(s.cfg.Log, "%s %s %s %d %s\n", s.cfg.Now().UTC().Format(time.RFC3339), c.method, route, status, c.signer)
+	now := s.cfg.Now()
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	suffix := ""
+	if status >= 400 {
+		if now.Sub(s.lastRefusal) < refusalQuiet {
+			s.suppressed++
+			return
+		}
+		s.lastRefusal = now
+		if s.suppressed > 0 {
+			suffix = fmt.Sprintf(" (+%d refusals not logged)", s.suppressed)
+			s.suppressed = 0
+		}
+	}
+	_, _ = fmt.Fprintf(s.cfg.Log, "%s %s %s %d %s%s\n", now.UTC().Format(time.RFC3339), method, route, status, c.signer, suffix)
 }
 
 func short(id string) string { return id[:min(8, len(id))] }
@@ -335,11 +369,12 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	if r.ContentLength >= 0 {
 		reserve = r.ContentLength
 	}
+	reserve = max(reserve, answerReserve(c, r.Method)) // the answer is held too until it is written
 	release, ok := s.admit(addr, reserve)
 	if !ok {
 		return 0, nil, errBusy
 	}
-	defer release()
+	c.release = release
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return 0, nil, errBadRequest
@@ -388,6 +423,9 @@ func (s *Server) preauth(r *http.Request, c *call) error {
 		}
 		return errNotFound
 	}
+	if err := s.disk.refreshMembership(r.Context(), g); err != nil {
+		return err
+	}
 	res, ok := g.resolution()
 	if !ok {
 		return errStorage
@@ -397,6 +435,17 @@ func (s *Server) preauth(r *http.Request, c *call) error {
 	}
 	c.signer = "-"
 	return nil
+}
+
+// answerReserve is the most memory a route's answer holds.
+func answerReserve(c *call, method string) int64 {
+	switch {
+	case c.route == "blob" && method == http.MethodGet:
+		return mailbox.MaxBlob
+	case c.route == "list":
+		return listPage * 80
+	}
+	return 4 << 10
 }
 
 // admit holds a place for one request's body: one of its address's concurrent slots and reserve bytes of
@@ -772,6 +821,13 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 	if g.has(c.name) {
 		return http.StatusOK, nil, nil // the same bytes again: a retry after a lost answer
 	}
+	signer := a.quotaKey() // the cheap refusals first
+	if signer != "-" && g.bySigner[signer] >= s.limits.ReaderBlobs {
+		return 0, nil, errFull
+	}
+	if g.bytes+int64(len(c.body)) > s.limits.GroupBytes {
+		return 0, nil, errFull
+	}
 	info, err := inspect(g.id, &res, c.body)
 	if err != nil {
 		return 0, nil, errBadRequest
@@ -782,8 +838,7 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 	spendsInvite := false
 	switch info.kind {
 	case kindChange:
-		next, err := membership.Resolve(g.id, append(slices.Clone(g.changes), info.change), "")
-		if err != nil || !slices.ContainsFunc(next.Valid(), func(v membership.Change) bool { return v.Hash() == info.change.Hash() }) {
+		if res.Accepts(info.change) != nil { // judged on its parent's state alone, as the chain judges it
 			return 0, nil, errBadRequest
 		}
 	case kindOp:
@@ -811,13 +866,6 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 		case a.pending == nil || info.accept.Device != a.pending.ID:
 			return 0, nil, errForbidden
 		}
-	}
-	signer := a.quotaKey()
-	if signer != "-" && g.bySigner[signer] >= s.limits.ReaderBlobs {
-		return 0, nil, errFull
-	}
-	if g.bytes+int64(len(c.body)) > s.limits.GroupBytes {
-		return 0, nil, errFull
 	}
 	if spendsInvite { // spent durably first: a crash after it leaves a retry of these same bytes possible, nothing else
 		spent := slices.Clone(g.invites)

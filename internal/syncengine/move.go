@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"time"
@@ -278,6 +279,24 @@ func (e *Engine) AbandonMove(ctx context.Context, to mailbox.Mailbox) error {
 	return remains
 }
 
+// pastRemovals is every removal of the group this vault is leaving, with what its devices could read, taken
+// while the group's chain and ops are still here.
+func (e *Engine) pastRemovals(ctx context.Context) ([]PastRemoval, error) {
+	st, err := e.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []PastRemoval
+	for _, r := range st.Removals {
+		readable, err := e.Readable(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, PastRemoval{Group: st.Group, Change: r.Change, Devices: r.Devices, Readable: readable})
+	}
+	return out, nil
+}
+
 // moveSuperseded reports whether the old group's line, as this device holds it, went on without the move:
 // a takeover won over the head the moved change was signed on.
 func (e *Engine) moveSuperseded(ctx context.Context, plan movePlan) (bool, error) {
@@ -323,6 +342,9 @@ func (e *Engine) moveIsOut(ctx context.Context, plan movePlan) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if len(names) == 0 { // a group always holds its create: an empty answer is no answer
+		return false, ErrNoChain
+	}
 	if slices.Contains(names, mailbox.Name(ChangeBlob(moved))) {
 		if _, err := e.box.Get(ctx, plan.OldGroup, mailbox.Name(ChangeBlob(moved))); err != nil {
 			return false, err
@@ -362,6 +384,22 @@ func (e *Engine) finishMove(ctx context.Context, to mailbox.Mailbox, plan movePl
 	pushed, err := e.Push(ctx)
 	if err != nil {
 		return Moved{}, err // the plan stays: --resume uploads the rest of the seed
+	}
+	if left, err := e.Unpushed(ctx); err != nil || left > 0 {
+		if err != nil {
+			return Moved{}, err
+		}
+		st, err := e.Status(ctx)
+		if err != nil {
+			return Moved{}, err
+		}
+		if st.Role == RoleRemoved { // a takeover of the new group went ahead of its seed: the move is over
+			if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
+				return Moved{}, err
+			}
+			return Moved{}, ErrMoveSuperseded
+		}
+		return Moved{}, fmt.Errorf("%w: %d of the seed's changes are not in the new mailbox yet", ErrIncomplete, left)
 	}
 	if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
 		return Moved{}, err
@@ -412,7 +450,18 @@ func (e *Engine) switchToMoved(ctx context.Context, plan movePlan) error {
 	if err != nil {
 		return err
 	}
+	past, err := e.pastRemovals(ctx)
+	if err != nil {
+		return err
+	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var kept []PastRemoval
+		if _, err := getJSON(ctx, tx, keyPastRemovals, &kept); err != nil {
+			return err
+		}
+		if err := putJSON(ctx, tx, keyPastRemovals, append(kept, past...)); err != nil {
+			return err
+		}
 		var cfg Config
 		if _, err := getJSON(ctx, tx, keyConfig, &cfg); err != nil {
 			return err

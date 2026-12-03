@@ -74,6 +74,9 @@ func (s *Service) openMailbox(ctx context.Context, st *vault.Store, location, se
 // (with AWS_SESSION_TOKEN) when the environment sets them, which also replace the sealed copy so a renewed
 // session token outlives this command; otherwise the sealed copy.
 func (s *Service) currentBucketCredentials(ctx context.Context, st *vault.Store, location string) (mailbox.S3Credentials, error) {
+	if given, ok := s.givenBucket.Load(location); ok {
+		return given.(mailbox.S3Credentials), nil
+	}
 	if env, ok := s.environmentBucketCredentials(); ok {
 		if stored, err := syncengine.MailboxCredentials(ctx, st, location); err != nil || stored != env {
 			if err := syncengine.SaveMailboxCredentials(ctx, st, location, env); err != nil {
@@ -105,6 +108,9 @@ func (s *Service) prepareMailbox(ctx context.Context, tty io.Writer, st *vault.S
 		creds, err := s.bucketCredentials(tty, o)
 		if err != nil {
 			return "", err
+		}
+		if o.S3Credentials != "" {
+			s.givenBucket.Store(location, creds)
 		}
 		if err := syncengine.SaveMailboxCredentials(ctx, st, location, creds); err != nil {
 			return "", vaultError(err)

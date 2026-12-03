@@ -179,7 +179,7 @@ func (r *Remote) List(ctx context.Context, group, cursor string) ([]string, stri
 			return nil, "", err
 		}
 		if status == http.StatusNotFound {
-			return names, cursor, nil
+			return nil, "", ErrNotFound // the mailbox holds no such group: never an empty one
 		}
 		if status != http.StatusOK {
 			return nil, "", statusError(status)

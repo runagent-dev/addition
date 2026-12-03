@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/runagent-dev/addition/internal/mailbox"
@@ -194,5 +197,94 @@ func TestLeftBehindForgetsWhatItsWriterRepublished(t *testing.T) {
 	}
 	if _, _, found := b.account("github", "late"); !found {
 		t.Fatal("the re-published write did not arrive")
+	}
+}
+
+func TestAMoveRightAfterATakeoverKeepsWhatTheEvictedDevicesCouldRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorld(t)
+	a, b, c := w.node("a"), w.node("b"), w.node("c")
+	a.must(a.store.PutOAuthClient(ctx, vault.OAuthClient{Provider: "google", ClientID: "client-a", ClientSecret: clientSecretA}))
+	a.connect("gmail", "work", gmailCred())
+	rk := a.init()
+	w.pair(a, b)
+	w.pair(a, c)
+	b.sync()
+	b.must(b.eng.Take(ctx, rk))
+	dst := w.destination(backendFolder)
+	_, box, err := b.move(dst)
+	b.must(err)
+	b.box = box
+	b.sync()
+	st := b.status()
+	if len(st.Removals) != 0 || len(st.PastRemovals) != 1 {
+		t.Fatalf("removals %+v, past removals %+v", st.Removals, st.PastRemovals)
+	}
+	past := st.PastRemovals[0]
+	if !slices.Contains(past.Devices, a.id()) || !slices.Contains(past.Devices, c.id()) || len(past.Readable.Connections) == 0 {
+		t.Fatalf("the takeover's removal was not kept: %+v", past)
+	}
+	if fps := past.Readable.ClientSecrets["google\x00client-a"]; !slices.Contains(fps, ClientFingerprint("client-a", clientSecretA)) {
+		t.Fatalf("the exposed client secret's fingerprint was not kept: %v", past.Readable.ClientSecrets)
+	}
+}
+
+func TestAbandonNeedsTheOldMailboxToShowTheGroup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorldOn(t, backendServe)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	dst := w.destination(backendFolder)
+	a.box.failPuts = true
+	_, box, err := a.move(dst)
+	if err == nil {
+		t.Fatal("the interrupted move succeeded")
+	}
+	group := newGroupDir(t, dst)
+	empty := startMailboxNet(t, t.TempDir(), w.clock.Now) // answers 404 for the old group
+	a.box = &adversary{Mailbox: empty.client(t), hidden: map[string]bool{}}
+	a.eng = New(Options{Store: a.store, Mailbox: a.box, Rotates: rotation, Now: w.clock.Now, Random: rand.Reader})
+	if err := a.eng.AbandonMove(ctx, box); err == nil {
+		t.Fatal("abandoning went ahead on a mailbox that does not show the old group")
+	}
+	if _, err := os.Stat(filepath.Join(dst.folder, group)); err != nil {
+		t.Fatalf("the new group was deleted: %v", err)
+	}
+}
+
+func TestASeedATakeoverCutOffIsReportedNotTakenForDone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.connect("github", "base", vault.Credential{AccessToken: githubToken})
+	a.init()
+	w.pair(a, b)
+	dst := w.destination(backendFolder)
+	box := &adversary{Mailbox: dst.newBox(), hidden: map[string]bool{}}
+	puts := 0
+	box.onPut = func([]byte) error {
+		if puts++; puts > 1 {
+			return errors.New("connection reset")
+		}
+		return nil
+	}
+	rk, _ := syncrypto.NewRecoveryKey(rand.Reader)
+	moved, err := a.eng.Move(ctx, box, dst.location(), rk, func(string) error { return nil })
+	if err == nil {
+		t.Fatal("the seed upload that failed succeeded")
+	}
+	r := dst.node("r")
+	r.must(r.eng.Recover(ctx, rk, newGroupDir(t, dst), dst.location()))
+	_ = moved
+	box.onPut = nil
+	if _, err := a.eng.ResumeMove(ctx, box); !errors.Is(err, ErrMoveSuperseded) {
+		t.Fatalf("resuming a seed a takeover cut off = %v", err)
+	}
+	if st := a.status(); st.MovePending != "" {
+		t.Fatalf("the plan stayed: %+v", st)
 	}
 }

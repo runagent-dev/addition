@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/syncrypto"
 	"github.com/runagent-dev/addition/internal/vault"
@@ -133,6 +134,9 @@ const maxEnforceRounds = 4
 // scan reads every blob this device has not handled for good: membership changes and ops.
 func (e *Engine) scan(ctx context.Context, cfg Config) ([]string, []membership.Change, []incomingOp, error) {
 	names, _, err := e.box.List(ctx, cfg.Group, "")
+	if errors.Is(err, mailbox.ErrNotFound) {
+		return nil, nil, nil, ErrNoChain
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}

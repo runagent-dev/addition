@@ -248,6 +248,10 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 		if status == http.StatusOK {
 			return s.present(ctx, group, name)
 		}
+		if status != http.StatusNotFound { // not knowing whether it is there, never write it blind
+			lastErr = s3Error(status)
+			continue
+		}
 		var conditional http.Header
 		if !s.unconditional.Load() {
 			conditional = http.Header{"If-None-Match": {"*"}}
@@ -394,7 +398,10 @@ func (s *S3) DeleteGroup(ctx context.Context, group string) error {
 		}
 		switch status {
 		case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
-		case http.StatusForbidden:
+		case http.StatusForbidden: // versions this device may not delete: the current objects go all the same
+			if err := s.deleteCurrent(ctx, group); err != nil {
+				return err
+			}
 			return ErrOldVersionsRemain
 		default:
 			return s3Error(status)
@@ -442,7 +449,13 @@ func (s *S3) versions(ctx context.Context, group string) ([]s3Version, error) {
 		if page.NextKeyMarker == "" {
 			return nil, errors.New("mailbox: the bucket cut its version listing short without saying where it goes on")
 		}
-		keyMarker, versionMarker = page.NextKeyMarker, page.NextVersionIDMarker
+		// With encoding-type=url the markers come encoded too: decoded once here, encoded once when sent.
+		if keyMarker, err = url.QueryUnescape(page.NextKeyMarker); err != nil {
+			return nil, errors.New("mailbox: a malformed version listing")
+		}
+		if versionMarker, err = url.QueryUnescape(page.NextVersionIDMarker); err != nil {
+			return nil, errors.New("mailbox: a malformed version listing")
+		}
 	}
 	return nil, errors.New("mailbox: the version listing did not end")
 }

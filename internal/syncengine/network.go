@@ -3,6 +3,8 @@ package syncengine
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 
 	"github.com/runagent-dev/addition/internal/mailbox"
@@ -46,27 +48,22 @@ func (e *Engine) withRecovery(signer ed25519.PrivateKey) func() {
 	return func() { e.recoverySigner = nil }
 }
 
-const keyMailboxCredentials = "mailbox-credentials"
-
 type storedCredentials struct {
 	Location string                `json:"location"`
 	S3       mailbox.S3Credentials `json:"s3"`
 }
 
+// credentialsKey is the sync-state row of one location's credentials: one row each, so saving one never
+// rewrites another's.
+func credentialsKey(location string) string {
+	sum := sha256.Sum256([]byte(location))
+	return "mailbox-credentials/" + hex.EncodeToString(sum[:])
+}
+
 // SaveMailboxCredentials keeps this device's own bucket credentials for location, sealed in its vault's sync
 // state, which never leaves the device.
 func SaveMailboxCredentials(ctx context.Context, store *vault.Store, location string, creds mailbox.S3Credentials) error {
-	var all []storedCredentials
-	if _, err := getJSON(ctx, store, keyMailboxCredentials, &all); err != nil {
-		return err
-	}
-	kept := all[:0]
-	for _, c := range all {
-		if c.Location != location {
-			kept = append(kept, c)
-		}
-	}
-	return putJSON(ctx, store, keyMailboxCredentials, append(kept, storedCredentials{Location: location, S3: creds}))
+	return putJSON(ctx, store, credentialsKey(location), storedCredentials{Location: location, S3: creds})
 }
 
 // ErrNoMailboxCredentials is a bucket this device holds no credentials for.
@@ -74,14 +71,13 @@ var ErrNoMailboxCredentials = errors.New("this device has no credentials for tha
 
 // MailboxCredentials are this device's bucket credentials for location.
 func MailboxCredentials(ctx context.Context, store *vault.Store, location string) (mailbox.S3Credentials, error) {
-	var all []storedCredentials
-	if _, err := getJSON(ctx, store, keyMailboxCredentials, &all); err != nil {
+	var c storedCredentials
+	found, err := getJSON(ctx, store, credentialsKey(location), &c)
+	if err != nil {
 		return mailbox.S3Credentials{}, err
 	}
-	for _, c := range all {
-		if c.Location == location {
-			return c.S3, nil
-		}
+	if !found || c.Location != location {
+		return mailbox.S3Credentials{}, ErrNoMailboxCredentials
 	}
-	return mailbox.S3Credentials{}, ErrNoMailboxCredentials
+	return c.S3, nil
 }

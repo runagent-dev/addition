@@ -521,10 +521,8 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, syncError(err)
 	}
 	if found && cfg.Joining != nil {
-		if location == "" {
-			location = cfg.Location
-		}
-		eng, err := s.newEngine(ctx, c, st, location)
+		// The waiting join is judged where it was made: its invite token goes to no other mailbox.
+		eng, err := s.newEngine(ctx, c, st, cfg.Location)
 		if err != nil {
 			return nil, syncError(err)
 		}
@@ -533,6 +531,10 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 			return nil, syncError(err)
 		}
 		if !stale {
+			if location != "" && location != cfg.Location {
+				return nil, &Error{Code: "usage", Exit: ExitUsage, Message: "this device's join is waiting on " + mailboxText(cfg.Location) +
+					"; run `addition sync join` without --mailbox to continue it there"}
+			}
 			return s.continueJoin(ctx, tty, eng)
 		}
 		_, _ = fmt.Fprintln(tty, "The earlier join request expired or was cancelled, or the group moved; type a new invite code from the primary.")

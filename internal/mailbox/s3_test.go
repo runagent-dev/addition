@@ -57,6 +57,12 @@ type fakeS3 struct {
 	// noVersionAPI refuses to list versions.
 	noVersionAPI bool
 	listQueries  []url.Values
+	// headFails answers every HEAD with a 500.
+	headFails bool
+	// forbidVersionDelete refuses to delete a version by its id.
+	forbidVersionDelete bool
+	// versionPage, when set, pages version listings that many entries at a time.
+	versionPage int
 }
 
 type fakeVersion struct {
@@ -114,6 +120,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case r.Method == http.MethodHead && key != "":
+		if f.headFails {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if _, ok := f.objects[key]; !ok {
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -126,6 +136,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 	case r.Method == http.MethodDelete && key != "":
 		if id := r.URL.Query().Get("versionId"); id != "" {
+			if f.forbidVersionDelete {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			f.history[key] = slices.DeleteFunc(f.history[key], func(v fakeVersion) bool { return v.id == id })
 			if len(f.history[key]) == 0 {
 				delete(f.history, key)
@@ -211,23 +225,51 @@ func (f *fakeS3) listVersions(w http.ResponseWriter, q url.Values) {
 		VersionId string
 	}
 	out := struct {
-		XMLName      xml.Name `xml:"ListVersionsResult"`
-		Version      []entry
-		DeleteMarker []entry
-		IsTruncated  bool
+		XMLName             xml.Name `xml:"ListVersionsResult"`
+		Version             []entry
+		DeleteMarker        []entry
+		IsTruncated         bool
+		NextKeyMarker       string `xml:",omitempty"`
+		NextVersionIdMarker string `xml:",omitempty"`
 	}{}
-	for key, vs := range f.history {
-		if !strings.HasPrefix(key, q.Get("prefix")) {
-			continue
+	var all []entry
+	var markers []bool
+	var keys []string
+	for key := range f.history {
+		if strings.HasPrefix(key, q.Get("prefix")) {
+			keys = append(keys, key)
 		}
-		for _, v := range vs {
-			e := entry{Key: url.QueryEscape(key), VersionId: v.id}
-			if v.marker {
-				out.DeleteMarker = append(out.DeleteMarker, e)
-			} else {
-				out.Version = append(out.Version, e)
-			}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		for _, v := range f.history[key] {
+			all = append(all, entry{Key: key, VersionId: v.id})
+			markers = append(markers, v.marker)
 		}
+	}
+	start := 0
+	if km := q.Get("key-marker"); km != "" {
+		start = slices.IndexFunc(all, func(e entry) bool { return e.Key == km && e.VersionId == q.Get("version-id-marker") })
+		if start < 0 {
+			w.WriteHeader(http.StatusBadRequest) // a marker this listing never gave
+			return
+		}
+	}
+	end := len(all)
+	if f.versionPage > 0 {
+		end = min(start+f.versionPage, len(all))
+	}
+	for i := start; i < end; i++ {
+		e := entry{Key: url.QueryEscape(all[i].Key), VersionId: all[i].VersionId}
+		if markers[i] {
+			out.DeleteMarker = append(out.DeleteMarker, e)
+		} else {
+			out.Version = append(out.Version, e)
+		}
+	}
+	if end < len(all) {
+		out.IsTruncated = true
+		out.NextKeyMarker, out.NextVersionIdMarker = url.QueryEscape(all[end].Key), all[end].VersionId
 	}
 	_ = xml.NewEncoder(w).Encode(out)
 }
@@ -674,5 +716,56 @@ func TestS3ListingAsksForURLEncodedKeysAndDecodesThem(t *testing.T) {
 		if q.Get("encoding-type") != "url" {
 			t.Fatalf("a listing asked for raw keys: %v", q)
 		}
+	}
+}
+
+func TestS3PutNeverWritesBlindWhenItCannotTellWhatIsThere(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.headFails, fake.rejectConditional = true, true
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	if _, err := box.Put(ctx, group, []byte("blind")); err == nil {
+		t.Fatal("a put went through though every HEAD failed")
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.objects) != 0 {
+		t.Fatalf("a put wrote without knowing whether the object was there: %v", fake.objects)
+	}
+}
+
+func TestS3DeleteGroupDeletesTheCurrentObjectsWhenVersionsMayNotBeDeleted(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.forbidVersionDelete = true
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	if _, err := box.Put(ctx, group, []byte("kept-version")); err != nil {
+		t.Fatal(err)
+	}
+	if err := box.DeleteGroup(ctx, group); !errors.Is(err, mailbox.ErrOldVersionsRemain) {
+		t.Fatalf("DeleteGroup = %v; want old versions reported", err)
+	}
+	if names, _, err := box.List(ctx, group, ""); err != nil || len(names) != 0 {
+		t.Fatalf("the current objects remain: %v, %v", names, err)
+	}
+}
+
+func TestS3VersionPagesFollowTheMarkersDecodedOnce(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	fake.versionPage = 2
+	box := openS3(t, "s3://vault-mailbox/odd(prefix)?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	for i := range 5 {
+		if _, err := box.Put(ctx, group, fmt.Appendf(nil, "page %d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := box.DeleteGroup(ctx, group); err != nil {
+		t.Fatalf("deleting a group whose versions span pages = %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.history) != 0 {
+		t.Fatalf("%d keys keep versions", len(fake.history))
 	}
 }
