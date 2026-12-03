@@ -26,6 +26,10 @@ var errSessionEnded = errors.New("session ended")
 // client secret, because the service returns none.
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(r.URL.Path, "/api/v1/operations/") {
+		// Nothing has been sent to a provider until the call handler says otherwise.
+		w.Header().Set(notSentHeader, "1")
+	}
 	if r.URL.Path == "/api/v1/events" && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		writeAPIError(w, http.StatusBadRequest, "body-not-allowed", "the event stream takes no request body")
 		return

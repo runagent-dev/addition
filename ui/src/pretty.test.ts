@@ -20,3 +20,25 @@ test("a body whose indented form would be far larger is left as it arrived", () 
   const wide = nested(60, "1,".repeat(100_000) + "1");
   expect(pretty(wide)).toBe(wide);
 });
+
+test("values are shown as they arrived, not as JavaScript would write them back", () => {
+  expect(pretty('{"id":12345678901234567890,"n":1.50,"id":-0,"s":"a\\u0041, {b}: [c]","e":{ },"l":[ ]}')).toBe(
+    [
+      "{",
+      '  "id": 12345678901234567890,',
+      '  "n": 1.50,',
+      '  "id": -0,',
+      '  "s": "a\\u0041, {b}: [c]",',
+      '  "e": {},',
+      '  "l": []',
+      "}",
+    ].join("\n"),
+  );
+});
+
+test("a cut body full of escaped quotes is left as it arrived without delay", () => {
+  const cut = '{"a":"' + '\\"'.repeat(128 * 1024);
+  const started = performance.now();
+  expect(pretty(cut)).toBe(cut);
+  expect(performance.now() - started).toBeLessThan(500);
+});

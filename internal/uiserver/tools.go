@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +21,9 @@ import (
 
 // uiCallTimeout bounds one "Try it" call, retries and reading the response included.
 const uiCallTimeout = 2 * time.Minute
+
+// notSentHeader marks an answer to a call that certainly reached no provider, so repeating it is safe.
+const notSentHeader = "Addition-Not-Sent"
 
 // uiCaller is what the call log records for a call made from the page.
 func uiCaller() service.Caller {
@@ -100,13 +106,35 @@ func (s *Server) describeOperation(id string) handler {
 
 // operationForm is what the "Try it" form sends; the server alone turns it into a method, path and query.
 type operationForm struct {
-	Account string              `json:"account"`
-	Params  map[string][]string `json:"params"`
-	Body    string              `json:"body"`
+	Account string                `json:"account"`
+	Params  map[string]formValues `json:"params"`
+	Body    string                `json:"body"`
+}
+
+// formValues is one parameter's values. A null is refused, not read as an empty value and dropped.
+type formValues []string
+
+func (v *formValues) UnmarshalJSON(data []byte) error {
+	var values []*string
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	if values == nil || slices.Contains(values, nil) {
+		return errors.New("a parameter cannot be null")
+	}
+	*v = make(formValues, len(values))
+	for i, value := range values {
+		(*v)[i] = *value
+	}
+	return nil
 }
 
 func (s *Server) buildRequest(id string, form operationForm) (service.OperationRequest, error) {
-	built, err := s.svc.OperationRequest(id, service.OperationInput{Params: form.Params, Body: form.Body})
+	params := make(map[string][]string, len(form.Params))
+	for name, values := range form.Params {
+		params[name] = values
+	}
+	built, err := s.svc.OperationRequest(id, service.OperationInput{Params: params, Body: form.Body})
 	if err == nil && form.Account == "" {
 		err = &service.Error{Code: "account-required", Exit: service.ExitUsage, Message: "pick the account to call with"}
 	}
@@ -114,15 +142,25 @@ func (s *Server) buildRequest(id string, form operationForm) (service.OperationR
 }
 
 type operationPreview struct {
-	Op      string `json:"op"`
-	App     string `json:"app"`
-	Account string `json:"account"`
-	Effect  string `json:"effect"`
-	Method  string `json:"method"`
-	URL     string `json:"url"`
-	Body    string `json:"body,omitempty"`
-	// Connection is what a confirmed call sends back, so it reaches only the account that was previewed.
+	Op       string `json:"op"`
+	App      string `json:"app"`
+	Account  string `json:"account"`
+	Identity string `json:"identity"`
+	Effect   string `json:"effect"`
+	Method   string `json:"method"`
+	URL      string `json:"url"`
+	Body     string `json:"body,omitempty"`
+	// Connection and Digest are what a confirmed call sends back, so it is only the request that was previewed,
+	// through the account that was shown.
 	Connection string `json:"connection"`
+	Digest     string `json:"digest"`
+}
+
+// previewDigest names exactly what a call would send, and the connection it would use.
+func previewDigest(built service.OperationRequest, target, connection string) string {
+	data, _ := json.Marshal([]string{built.Op, built.Method, target, built.Body, connection})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // previewOperation answers what a call would send and through which connection, without sending anything.
@@ -133,15 +171,17 @@ func (s *Server) previewOperation(id string) handler {
 			return
 		}
 		built, err := s.buildRequest(id, form)
-		var target, connection string
+		var target string
+		var connected service.Connected
 		if err == nil {
 			target, err = s.svc.TargetURL(built.App, built.Path, built.Query)
 		}
 		if err == nil {
-			connection, err = s.svc.Connection(r.Context(), built.App, form.Account)
+			connected, err = s.svc.Connection(r.Context(), built.App, form.Account)
 		}
-		s.respondOperation(w, r, operationPreview{Op: built.Op, App: built.App, Account: form.Account, Effect: built.Effect,
-			Method: built.Method, URL: target, Body: built.Body, Connection: connection}, err)
+		s.respondOperation(w, r, operationPreview{Op: built.Op, App: built.App, Account: form.Account, Identity: connected.Identity,
+			Effect: built.Effect, Method: built.Method, URL: target, Body: built.Body, Connection: connected.ID,
+			Digest: previewDigest(built, target, connected.ID)}, err)
 	}
 }
 
@@ -166,13 +206,14 @@ type callError struct {
 }
 
 // callOperation runs an operation through the same service.Call as `addition call`. One that changes the account
-// needs confirm and the previewed connection.
+// needs confirm, and the connection and digest of its preview.
 func (s *Server) callOperation(id string) handler {
 	return func(w http.ResponseWriter, r *http.Request, _ string) {
 		var form struct {
 			operationForm
 			Confirm    bool   `json:"confirm"`
 			Connection string `json:"connection"`
+			Digest     string `json:"digest"`
 		}
 		if !decodeBody(w, r, &form) {
 			return
@@ -182,17 +223,33 @@ func (s *Server) callOperation(id string) handler {
 			s.respondOperation(w, r, nil, err)
 			return
 		}
-		if built.Changes() && (!form.Confirm || form.Connection == "") {
-			writeAPIError(w, http.StatusBadRequest, "confirmation-required", "this operation changes the account; confirm it first")
-			return
+		if built.Changes() {
+			if !form.Confirm || form.Connection == "" || form.Digest == "" {
+				writeAPIError(w, http.StatusBadRequest, "confirmation-required", "this operation changes the account; confirm it first")
+				return
+			}
+			target, err := s.svc.TargetURL(built.App, built.Path, built.Query)
+			if err != nil {
+				s.respondOperation(w, r, nil, err)
+				return
+			}
+			if form.Digest != previewDigest(built, target, form.Connection) {
+				writeAPIError(w, http.StatusBadRequest, "confirmation-mismatch",
+					"this is not the request that was previewed; nothing was sent, so review it again")
+				return
+			}
 		}
-		result, err := s.send(r.Context(), form.Account, form.Connection, built)
+		w.Header().Del(notSentHeader)
+		result, sent, err := s.send(r.Context(), form.Account, form.Connection, built)
+		if !sent {
+			w.Header().Set(notSentHeader, "1")
+		}
 		s.respondRedacted(w, r, result, err)
 	}
 }
 
-// send makes the call; the error is for a call that got no response.
-func (s *Server) send(requestCtx context.Context, account, connection string, built service.OperationRequest) (callResult, error) {
+// send makes the call; the error is for a call that got no response, and sent is false if it certainly never left.
+func (s *Server) send(requestCtx context.Context, account, connection string, built service.OperationRequest) (result callResult, sent bool, err error) {
 	ctx, done := s.callContext(requestCtx)
 	defer done()
 	reply := &service.Reply{Limit: maxShownBody}
@@ -202,16 +259,16 @@ func (s *Server) send(requestCtx context.Context, account, connection string, bu
 	if built.Body != "" {
 		options.Body = func(context.Context, int64) ([]byte, error) { return []byte(built.Body), nil }
 	}
-	_, err := s.svc.Call(ctx, options, io.Discard)
+	_, err = s.svc.Call(ctx, options, io.Discard)
 	if reply.Status == 0 {
-		return callResult{}, err
+		return callResult{}, reply.Sent, err
 	}
-	result := callResult{Request: sentCall{Method: built.Method, URL: reply.URL}, Status: reply.Status, Headers: reply.Headers,
+	result = callResult{Request: sentCall{Method: built.Method, URL: reply.URL}, Status: reply.Status, Headers: reply.Headers,
 		Body: reply.Body, Notices: noticeCodes(&notices)}
 	if typed, ok := errors.AsType[*service.Error](err); ok {
 		result.Error = &callError{Code: typed.Code, Message: typed.Message}
 	}
-	return result, nil
+	return result, true, nil
 }
 
 // callContext is a call's own life. It outlasts the browser's connection, since what was sent cannot be taken back

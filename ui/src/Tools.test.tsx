@@ -91,6 +91,8 @@ function answerFor(method: string, path: string, body: any): Promise<Response> {
       app: "gmail",
       account: body.account,
       connection: "connection-1",
+      identity: "server-says@example.com",
+      digest: "digest-1",
       effect: "write",
       method: "POST",
       url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
@@ -242,6 +244,7 @@ test("a write shows what will be sent and waits for confirmation", async () => {
   expect(confirm).toContain("POST");
   expect(confirm).toContain("https://gmail.googleapis.com/gmail/v1/users/me/messages/send");
   expect(confirm).toContain("gmail:work");
+  expect(confirm).toContain("server-says@example.com");
   expect(confirm).toContain('"raw"');
 
   await type(field("Body"), '{"raw":"other"}');
@@ -256,7 +259,7 @@ test("a write shows what will be sent and waits for confirmation", async () => {
   await click(button("Confirm and send"));
   expect(posts().at(-1)).toMatchObject({
     path: `/api/v1/operations/${sendOp.op}/call`,
-    body: { account: "work", params: {}, body: '{"raw":"other"}', confirm: true, connection: "connection-1" },
+    body: { account: "work", params: {}, body: '{"raw":"other"}', confirm: true, connection: "connection-1", digest: "digest-1" },
   });
   expect(container.querySelector(".confirm")).toBeNull();
 });
@@ -325,6 +328,31 @@ test("a lost connection warns that the call may still have been sent", async () 
   await click(button("Send"));
   expect(container.textContent).toContain("Failed to fetch");
   expect(container.textContent).toContain("check Activity before sending again");
+});
+
+async function confirmAgainst(answer: () => Promise<Response>) {
+  await openOperation(sendOp.op);
+  await click(button("Review"));
+  vi.stubGlobal("fetch", vi.fn(answer));
+  await click(button("Confirm and send"));
+}
+
+const failure = (status: number, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify({ error: { code: "network", message: "the connection broke" } }), { status, headers });
+
+test.each([
+  ["a provider that stopped answering", () => Promise.resolve(failure(502))],
+  ["a gateway in front of the server", () => Promise.resolve(new Response("<html>timeout</html>", { status: 504 }))],
+  ["an answer cut off on the way", () => Promise.resolve(new Response('{"status":', { status: 200 }))],
+])("a write that failed after %s warns before it is sent again", async (_, answer) => {
+  await confirmAgainst(answer);
+  expect(container.textContent).toContain("check Activity before sending again");
+});
+
+test("a write known not to have been sent does not warn", async () => {
+  await confirmAgainst(() => Promise.resolve(failure(409, { "Addition-Not-Sent": "1" })));
+  expect(container.textContent).toContain("the connection broke");
+  expect(container.textContent).not.toContain("check Activity before sending again");
 });
 
 test("a preview in progress does not claim to be sending", async () => {

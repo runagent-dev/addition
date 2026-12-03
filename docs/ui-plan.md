@@ -115,6 +115,9 @@ Plain columns, so filtering needs no decryption: call id, event kind, account id
 maps to one), method, host, status, duration, request and response byte counts, truncation flags, claimed agent
 name, timestamp, and the hash chain fields.
 
+The operation id is the one whose method, path template and parameter patterns match the request, preferring the most
+literal text; it is left empty when none, or more than one equally, matches.
+
 One sealed blob per event (AES-256-GCM, AAD binding vault id, table, row id and column, as for every vault secret):
 path, query, request and response headers and bodies, working directory, parent process name and pid, and the error
 text for a failure.
@@ -232,20 +235,28 @@ All routes need the session like the rest of the API, and every answer passes th
   `confirm`) and never a method, path or header. The server builds the request: a param named in `{}` is consumed by
   the path with everything but unreserved characters percent-encoded; one whose pattern spans segments
   (`^spaces/[^/]+$`) keeps its slashes and must match; empty, `.` and `..` segments are refused. Other params go to
-  the query, a list repeating its name. `account` is required, as an alias of the operation's app.
+  the query, a list repeating its name. A parameter that is `null`, or holds one, is refused (`bad-request`).
+  `account` is required, as an alias of the operation's app.
 - The built request must still be the chosen operation: a value that makes the path, percent-decoded, spell the
   literal text of another route of the app (any method) is refused. A file id `trash` would otherwise turn a one-file
   delete into emptying the trash.
-- `preview` answers the method, URL and body that would be sent and the account's `connection`, and sends and logs
-  nothing. The page shows it before any operation whose effect is not `read`; `/call` refuses such an operation without
-  `confirm: true` and that `connection` (`confirmation-required`), and refuses, logged and unsent, an alias that now
-  names another connection (`account-changed`). The page withdraws a confirmation when the inputs or accounts change.
+- `preview` answers the method, URL and body that would be sent, the account's `identity` and `connection`, and a
+  `digest` (SHA-256 over the operation id, method, URL, body and connection), and sends and logs nothing. The page
+  shows it, with the identity the server answered, before any operation whose effect is not `read`.
+- `/call` refuses such an operation without `confirm: true`, that `connection` and that `digest`
+  (`confirmation-required`), refuses a request that no longer gives the digest (`confirmation-mismatch`), and refuses,
+  logged and unsent, an alias that now names another connection (`account-changed`). The page withdraws a confirmation
+  when the inputs or accounts change.
+- An error from `/call` that certainly reached no provider carries the header `Addition-Not-Sent: 1`. For a write that
+  fails without it, whatever the failure, the page says to check Activity before sending again; for a read, only when
+  the server's answer never arrived or could not be read.
 - `/call` goes through the same `service.Call` as `addition call`. A response answers
   `{"request","status","headers","body","error","notices"}`, including a `401` whose token could not be renewed; a
   call that got none answers the error envelope. `request.url` is scrubbed of every credential seen during the call.
   Text bodies are capped at 256 KiB, binary ones give their size only, and a body not read to its end is `partial`,
   its `bytes` counting what was read. Nothing is written to a file and no file is uploaded. The request is limited to
-  64 KiB like every API request. The page indents JSON only while the result stays within 4 MiB and 64 levels.
+  64 KiB like every API request. The page indents JSON only while the result stays within 4 MiB and 64 levels, and
+  changes only its whitespace: numbers and repeated keys are shown as they arrived.
 - An error message that cannot be checked against the vault's credentials is withheld; its code stays.
 - The call log records the claimed agent `addition-ui`, and as observed the server's own process (`addition ui` and
   its pid), with no working directory.

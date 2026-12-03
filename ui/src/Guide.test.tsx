@@ -109,6 +109,12 @@ test("renders what the guide uses", async () => {
   expect(all("td")).toEqual(["x | y", "z"]);
 });
 
+test("an empty table cell keeps its place", async () => {
+  await render(["| A | B | C |", "|---|---|---|", "|  | two | |", "| one || three |"].join("\n"));
+  expect(all("th")).toEqual(["A", "B", "C"]);
+  expect(all("td")).toEqual(["", "two", "", "one", "", "three"]);
+});
+
 test("only https links are clickable, no image is loaded and no markup is interpreted", async () => {
   await render(
     [

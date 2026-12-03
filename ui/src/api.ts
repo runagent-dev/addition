@@ -105,6 +105,8 @@ export class APIError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    // notSent is the server's word that no provider received anything; without it, one may have.
+    readonly notSent = false,
   ) {
     super(message);
   }
@@ -131,8 +133,10 @@ async function request<T>(method: string, path: string, body?: unknown, backgrou
   const answer = await response.json().catch(() => null);
   if (!response.ok) {
     const error = answer?.error ?? {};
-    throw new APIError(response.status, error.code ?? "internal", error.message ?? `HTTP ${response.status}`);
+    const notSent = response.headers.get("Addition-Not-Sent") === "1";
+    throw new APIError(response.status, error.code ?? "internal", error.message ?? `HTTP ${response.status}`, notSent);
   }
+  if (answer === null && response.status !== 204) throw new Error("The server's answer could not be read");
   return answer as T;
 }
 
@@ -336,11 +340,13 @@ export interface Preview {
   op: string;
   app: string;
   account: string;
+  identity: string;
   effect: Effect;
   method: string;
   url: string;
   body?: string;
   connection: string;
+  digest: string;
 }
 
 export interface CallResult {
@@ -364,7 +370,8 @@ export function searchOperations(q: string, app: string, effect: string): Promis
 const operationPath = (id: string) => `/api/v1/operations/${encodeURIComponent(id)}`;
 export const getOperation = (id: string) => getJSON<Operation>(operationPath(id), false);
 export const previewOperation = (id: string, form: OperationForm) => request<Preview>("POST", `${operationPath(id)}/preview`, form);
-export const callOperation = (id: string, form: OperationForm & { confirm?: boolean; connection?: string }) =>
+export type Confirmation = Pick<Preview, "connection" | "digest">;
+export const callOperation = (id: string, form: OperationForm & Partial<Confirmation> & { confirm?: boolean }) =>
   request<CallResult>("POST", `${operationPath(id)}/call`, form);
 
 export interface Guide {

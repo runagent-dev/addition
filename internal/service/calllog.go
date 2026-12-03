@@ -132,7 +132,7 @@ func (l *callLog) aimAt(c *catalog.Catalog, target *url.URL) {
 	if l.provider == nil {
 		return
 	}
-	l.row.OperationID = operationFor(c, l.provider.ID, l.row.Method, target.Path)
+	l.row.OperationID = operationFor(c, l.provider.ID, l.row.Method, asRouted(target.EscapedPath()))
 	l.grant = isGrantEndpoint(l.provider, target)
 }
 
@@ -496,8 +496,8 @@ func (c *bodyCapture) recorded(contentType string, secrets *secretMatcher, textA
 
 var pathParam = regexp.MustCompile(`\{[^}]*\}`)
 
-// operationFor names the imported operation a request maps to: the one whose path template matches with
-// the most literal text. It is empty when no operation, or more than one equally, matches.
+// operationFor names the imported operation a request maps to: the one whose path template and param patterns
+// match with the most literal text. It is empty when no operation, or more than one equally, matches.
 func operationFor(c *catalog.Catalog, provider, method, path string) string {
 	set, ok, err := c.Operations(provider)
 	if !ok || err != nil {
@@ -505,11 +505,14 @@ func operationFor(c *catalog.Catalog, provider, method, path string) string {
 	}
 	best, bestScore, tied := "", -1, false
 	for _, op := range set.Operations {
-		if op.Method != method {
+		if op.Method != method || !sharesEnds(op.Path, path) {
 			continue
 		}
 		literal := len(pathParam.ReplaceAllString(op.Path, ""))
-		if literal < bestScore || !templateMatches(op.Path, path) {
+		if literal < bestScore {
+			continue
+		}
+		if _, matches := valuesIn(op, path); !matches {
 			continue
 		}
 		if literal == bestScore {
@@ -524,12 +527,12 @@ func operationFor(c *catalog.Catalog, provider, method, path string) string {
 	return best
 }
 
-func templateMatches(template, path string) bool {
-	literals := pathParam.Split(template, -1)
-	pattern := make([]string, len(literals))
-	for i, lit := range literals {
-		pattern[i] = regexp.QuoteMeta(lit)
+// sharesEnds reports a path with the template's text before its first param and after its last, which spares
+// compiling the templates that cannot match.
+func sharesEnds(template, path string) bool {
+	first, last := strings.IndexByte(template, '{'), strings.LastIndexByte(template, '}')
+	if first < 0 {
+		return template == path
 	}
-	re, err := regexp.Compile("^" + strings.Join(pattern, "[^?#]+") + "$")
-	return err == nil && re.MatchString(path)
+	return strings.HasPrefix(path, template[:first]) && strings.HasSuffix(path, template[last+1:])
 }

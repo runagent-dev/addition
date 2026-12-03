@@ -59,8 +59,9 @@ function blocks(lines: string[]): ReactNode[] {
   return out;
 }
 
-// A pipe inside a code span belongs to its cell.
-const cells = (row: string) => (row.trim().replace(/^\||\|$/g, "").match(/(?:`[^`]*`|[^|])+/g) ?? []).map((c) => c.trim());
+// Each pipe starts a cell, empty or not; one inside a code span belongs to its cell.
+const cells = (row: string) =>
+  ("|" + row.trim().replace(/^\||\|$/g, "")).match(/\|(?:`[^`]*`|[^|])*/g)!.map((c) => c.slice(1).trim());
 
 const isRule = (row: string) => /^[|\s:-]+$/.test(row);
 

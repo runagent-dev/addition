@@ -211,11 +211,17 @@ func getInto(t *testing.T, b *browser, path string, v any) {
 func TestAPreviewShowsWhatWouldBeSentAndSendsNothing(t *testing.T) {
 	f := newToolsFixture(t)
 	status, text := f.post("/api/v1/operations/"+sendMessage+"/preview", `{"account":"work","body":"{\"raw\":\"aGk\"}"}`)
-	var preview struct{ Op, App, Account, Effect, Method, URL, Body string }
+	var preview struct{ Op, App, Account, Identity, Effect, Method, URL, Body string }
 	if status != http.StatusOK || json.Unmarshal([]byte(text), &preview) != nil {
 		t.Fatalf("preview: %d %s", status, text)
 	}
-	want := struct{ Op, App, Account, Effect, Method, URL, Body string }{sendMessage, "gmail", "work", "write", "POST",
+	st := f.store()
+	defer st.Close()
+	acct, err := st.GetAccount(context.Background(), "gmail", "work")
+	if err != nil || acct.Identity == "" {
+		t.Fatalf("account: %+v %v", acct, err)
+	}
+	want := struct{ Op, App, Account, Identity, Effect, Method, URL, Body string }{sendMessage, "gmail", "work", acct.Identity, "write", "POST",
 		"https://gmail.googleapis.com/gmail/v1/users/me/messages/send", `{"raw":"aGk"}`}
 	if preview != want {
 		t.Errorf("preview = %+v, want %+v", preview, want)
@@ -269,7 +275,7 @@ func TestAWriteOrDestructiveCallNeedsConfirmation(t *testing.T) {
 		t.Fatalf("an unconfirmed write sent %d requests", n)
 	}
 	f.wantError("/api/v1/operations/"+sendMessage+"/call", `{"account":"work","body":"{}","confirm":true}`, 400, "confirmation-required")
-	f.call(sendMessage, `{"account":"work","body":"{\"raw\": \"aGk\"}","confirm":true,"connection":"`+f.previewedConnection(sendMessage)+`"}`)
+	f.call(sendMessage, f.confirmed(sendMessage, `{"account":"work","body":"{\"raw\": \"aGk\"}"}`))
 	sent := f.requests()
 	if len(sent) != 1 || sent[0].method != "POST" || sent[0].body != `{"raw": "aGk"}` || sent[0].contentType != "application/json" {
 		t.Errorf("sent %+v", sent)
@@ -611,19 +617,24 @@ func TestServesTheEmbeddedGuide(t *testing.T) {
 	}
 }
 
-func (f *toolsFixture) previewedConnection(op string) string {
+// confirmed is form as the page sends it once the person confirms its preview.
+func (f *toolsFixture) confirmed(op, form string) string {
 	f.t.Helper()
-	status, text := f.post("/api/v1/operations/"+op+"/preview", `{"account":"work","body":"{}"}`)
-	var preview struct{ Connection string }
-	if status != http.StatusOK || json.Unmarshal([]byte(text), &preview) != nil || preview.Connection == "" {
+	status, text := f.post("/api/v1/operations/"+op+"/preview", form)
+	var preview struct{ Connection, Digest string }
+	if status != http.StatusOK || json.Unmarshal([]byte(text), &preview) != nil || preview.Connection == "" || preview.Digest == "" {
 		f.t.Fatalf("preview: %d %s", status, text)
 	}
-	return preview.Connection
+	return withFields(form, `"confirm":true,"connection":"`+preview.Connection+`","digest":"`+preview.Digest+`"`)
+}
+
+func withFields(object, fields string) string {
+	return strings.TrimSuffix(object, "}") + "," + fields + "}"
 }
 
 func TestAConfirmedCallRefusesAnAliasThatNowNamesAnotherConnection(t *testing.T) {
 	f := newToolsFixture(t)
-	confirmed := `{"account":"work","body":"{}","confirm":true,"connection":"` + f.previewedConnection(sendMessage) + `"}`
+	confirmed := f.confirmed(sendMessage, `{"account":"work","body":"{}"}`)
 	st := f.store()
 	defer st.Close()
 	ctx := context.Background()
@@ -718,5 +729,87 @@ func TestABodyOverTheReadCapSaysItsSizeIsOnlyWhatWasRead(t *testing.T) {
 		if body == nil || body.Binary != binary || !body.Truncated || !body.Partial || body.Bytes >= 3<<20 {
 			t.Errorf("%s: body = %d %v %v %v", contentType, body.Bytes, body.Binary, body.Truncated, body.Partial)
 		}
+	}
+}
+
+func TestAConfirmationHoldsOnlyForTheRequestThatWasPreviewed(t *testing.T) {
+	f := newToolsFixture(t)
+	const (
+		deleteMessage = "gmail.users.messages.delete"
+		sendBody      = `{"account":"work","body":"{\"raw\":\"aGk\"}"}`
+		trashOne      = `{"account":"work","params":{"id":["m1"]}}`
+	)
+	sendConfirmed, trashConfirmed := f.confirmed(sendMessage, sendBody), f.confirmed(trashMessage, trashOne)
+	for name, c := range map[string]struct{ op, form string }{
+		"another body":      {sendMessage, strings.Replace(sendConfirmed, "aGk", "Ynll", 1)},
+		"another URL":       {trashMessage, strings.Replace(trashConfirmed, `"m1"`, `"m2"`, 1)},
+		"another operation": {deleteMessage, trashConfirmed},
+	} {
+		status, text := f.post("/api/v1/operations/"+c.op+"/call", c.form)
+		var env envelope
+		if status != http.StatusBadRequest || json.Unmarshal([]byte(text), &env) != nil || env.Error.Code != "confirmation-mismatch" {
+			t.Errorf("%s: %d %s", name, status, text)
+		}
+	}
+	var preview struct{ Connection string }
+	_, text := f.post("/api/v1/operations/"+sendMessage+"/preview", sendBody)
+	if err := json.Unmarshal([]byte(text), &preview); err != nil {
+		t.Fatal(err)
+	}
+	f.wantError("/api/v1/operations/"+sendMessage+"/call",
+		withFields(sendBody, `"confirm":true,"connection":"`+preview.Connection+`"`), 400, "confirmation-required")
+	if n := len(f.requests()); n != 0 {
+		t.Fatalf("sent %d requests that were not previewed", n)
+	}
+	f.call(sendMessage, sendConfirmed)
+	if n := len(f.requests()); n != 1 {
+		t.Errorf("sent %d requests", n)
+	}
+}
+
+func TestOnlyAFailureBeforeSendingIsMarkedUnsent(t *testing.T) {
+	f := newToolsFixture(t)
+	unsent := func(path, form string) (int, bool) {
+		t.Helper()
+		resp := f.b.doBody(http.MethodPost, path, form, "Origin", f.srv.URL)
+		assertNoSecret(t, path, readBody(t, resp))
+		return resp.StatusCode, resp.Header.Get("Addition-Not-Sent") == "1"
+	}
+	call := "/api/v1/operations/" + sendMessage + "/call"
+	confirmed := f.confirmed(sendMessage, `{"account":"work","body":"{}"}`)
+	for name, form := range map[string]string{
+		"unconfirmed": `{"account":"work","body":"{}"}`,
+		"mismatched":  strings.Replace(confirmed, `"body":"{}"`, `"body":"[]"`, 1),
+		"no account":  `{}`,
+		"not JSON":    `[`,
+	} {
+		if status, marked := unsent(call, form); status == http.StatusOK || !marked {
+			t.Errorf("%s: status %d, marked unsent %v", name, status, marked)
+		}
+	}
+	f.answers(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	if status, marked := unsent(call, confirmed); status != http.StatusBadGateway || marked {
+		t.Errorf("a connection dropped after the request arrived: status %d, marked unsent %v", status, marked)
+	}
+	f.expire()
+	f.answers(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+	})
+	if status, marked := unsent(call, confirmed); status == http.StatusOK || !marked {
+		t.Errorf("a refused refresh: status %d, marked unsent %v", status, marked)
+	}
+}
+
+func TestANullParameterIsRefused(t *testing.T) {
+	f := newToolsFixture(t)
+	for _, given := range []string{`{"q":null}`, `{"q":[null]}`, `{"labelIds":["INBOX",null]}`} {
+		for _, action := range []string{"preview", "call"} {
+			f.wantError("/api/v1/operations/"+listMessages+"/"+action, `{"account":"work","params":`+given+`}`, 400, "bad-request")
+		}
+	}
+	if n := len(f.requests()); n != 0 {
+		t.Errorf("sent %d requests", n)
 	}
 }

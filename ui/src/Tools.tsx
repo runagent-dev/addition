@@ -9,6 +9,7 @@ import {
   type Account,
   type AppCount,
   type CallResult,
+  type Confirmation,
   type Effect,
   type Operation,
   type OperationForm,
@@ -253,19 +254,20 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
     try {
       await step();
     } catch (e) {
-      // With no answer from the server the call may be running there still.
-      const unanswered = doing === "Sending…" && !(e instanceof APIError);
-      setError(unanswered ? `${message(e)}. The call may have been sent: check Activity before sending again.` : message(e));
+      // A write is repeated only knowingly; a read only when the server never answered, as it may still be running.
+      const maybeSent = doing === "Sending…" && (e instanceof APIError ? changes && !e.notSent : true);
+      setError(maybeSent ? `${message(e)}. The call may have been sent: check Activity before sending again.` : message(e));
     } finally {
       inFlight.current = false;
       setBusy(undefined);
     }
   };
-  const send = (form: OperationForm, connection?: string) =>
+  const send = (form: OperationForm, confirmed?: Confirmation) =>
     run("Sending…", async () => {
       setReview(undefined);
       setResult(undefined);
-      setResult(await callOperation(operation.op, connection ? { ...form, confirm: true, connection } : form));
+      const confirmation = confirmed && { confirm: true, connection: confirmed.connection, digest: confirmed.digest };
+      setResult(await callOperation(operation.op, { ...form, ...confirmation }));
     });
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -325,7 +327,7 @@ function TryIt({ operation, accounts }: { operation: Operation; accounts: Accoun
       {confirmable && (
         <Confirm
           preview={confirmable.preview}
-          onConfirm={() => void send(confirmable.form, confirmable.preview.connection)}
+          onConfirm={() => void send(confirmable.form, confirmable.preview)}
           onCancel={() => setReview(undefined)}
         />
       )}
@@ -377,7 +379,8 @@ function Confirm({ preview, onConfirm, onCancel }: { preview: Preview; onConfirm
     <div className="confirm">
       <p>
         <strong>
-          This {preview.effect === "destructive" ? "deletes or destroys data" : "changes data"} in {preview.app}:{preview.account}.
+          This {preview.effect === "destructive" ? "deletes or destroys data" : "changes data"} in {preview.app}:{preview.account} (
+          {preview.identity || "identity unknown"}).
         </strong>
       </p>
       <p>

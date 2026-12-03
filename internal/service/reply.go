@@ -12,10 +12,12 @@ import (
 )
 
 // Reply is a response kept for a caller that shows it rather than piping it: every credential is replaced, at most
-// Limit bytes of a text body are held and a binary body is only counted. Status is 0 when no response arrived.
+// Limit bytes of a text body are held and a binary body is only counted. Status is 0 when no response arrived;
+// Sent is false only when the request certainly never left.
 type Reply struct {
 	Limit   int
 	Status  int
+	Sent    bool
 	URL     string
 	Headers http.Header
 	Body    *ReplyBody
