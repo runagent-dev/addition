@@ -88,10 +88,9 @@ func TestRedactorReadsTheSecretsAgainOnlyAfterTheVaultChanges(t *testing.T) {
 	}
 }
 
-func TestSecretFormsCoverJSONEscapes(t *testing.T) {
+func TestASecretIsRedactedInEveryJSONSpelling(t *testing.T) {
 	t.Parallel()
 	secret := "ab/c<é"
-	forms := secretForms([]string{secret})
 	for _, spelled := range []string{
 		`ab\/c<é`,
 		`ab/c<é`,
@@ -100,7 +99,7 @@ func TestSecretFormsCoverJSONEscapes(t *testing.T) {
 		`ab/c<é`,
 		`ab/c<é`,
 	} {
-		if scrub("<"+spelled+">", forms) != "<[redacted]>" {
+		if ScrubSecrets("<"+spelled+">", secret) != "<[redacted]>" {
 			t.Errorf("the JSON spelling %s of the secret is not redacted", spelled)
 		}
 	}

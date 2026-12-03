@@ -1,12 +1,9 @@
 package uiserver
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -54,7 +51,7 @@ func (s *Server) listCalls(w http.ResponseWriter, r *http.Request, _ string) {
 		answer.Calls = []service.CallSummary{}
 	}
 	if page.Next > 0 {
-		next := strconv.FormatInt(page.Next, 10)
+		next := strconv.FormatInt(page.Next, 10) + "." + strconv.FormatInt(page.Newest, 10)
 		answer.Next = &next
 	}
 	s.respondRedacted(w, r, answer, err)
@@ -110,11 +107,13 @@ func logFilter(rawQuery string) (service.LogFilter, error) {
 				return f, errBadLimit
 			}
 		case "cursor":
-			cursor, err := canonicalInt(value)
-			if err != nil || cursor < 1 {
+			before, seen, _ := strings.Cut(value, ".")
+			cursor, cursorErr := canonicalInt(before)
+			newest, newestErr := canonicalInt(seen)
+			if cursorErr != nil || newestErr != nil || cursor < 1 || newest < cursor {
 				return f, errBadCursor
 			}
-			f.Before = int64(cursor)
+			f.Before, f.Seen = int64(cursor), int64(newest)
 		default:
 			return f, errUnknownParam
 		}
@@ -143,81 +142,70 @@ func (s *Server) showCall(callID string) handler {
 			writeAPIError(w, http.StatusNotFound, typed.Code, typed.Message)
 			return
 		}
-		var trim func(string) string
+		var trim, name func(string) string
 		if err == nil {
 			trim, err = s.svc.SecretTailTrimmer(r.Context())
 		}
-		s.respondScrubbed(w, r, call, err, func(tree any, redact func(string) string) { capBodies(tree, redact, trim) }, nil)
+		if err == nil {
+			name, err = s.svc.NameRedactor(r.Context())
+		}
+		s.respondScrubbed(w, r, call, err, func(tree any, _ func(string) string) { shapeDetails(tree, trim, name) }, nil)
 	}
 }
 
-// capBodies scrubs each event's whole body text, a JSON body once decoded so no escaped spelling of a token
-// survives the page's pretty-printing, then cuts it to maxShownBody on a character boundary, marking it
-// truncated and how much is shown. trim drops a fragment of a secret the end of the text may hold.
-func capBodies(tree any, redact, trim func(string) string) {
+// shapeDetails finishes an already scrubbed call: header names are scrubbed again whatever their case, and
+// each body is cut to maxShownBody on a character boundary, marked truncated with how much is shown. A body
+// cut here or when it was captured loses what the cut left of a secret.
+func shapeDetails(tree any, trim, name func(string) string) {
 	call, _ := tree.(map[string]any)
 	events, _ := call["events"].([]any)
 	for _, e := range events {
 		event, _ := e.(map[string]any)
 		details, _ := event["details"].(map[string]any)
+		for _, key := range []string{"request_headers", "response_headers"} {
+			if headers, ok := details[key].(map[string]any); ok {
+				details[key] = renameHeaders(headers, name)
+			}
+		}
 		for _, key := range []string{"request_body", "response_body"} {
 			body, _ := details[key].(map[string]any)
-			text, ok := body["text"].(string)
-			if !ok {
-				continue
-			}
-			text = scrubBody(text, redact)
-			whole := len(text)
-			if len(text) > maxShownBody {
-				cut := maxShownBody
-				for cut > 0 && !utf8.RuneStart(text[cut]) {
-					cut--
-				}
-				text = text[:cut]
-			}
-			text = trim(text)
-			body["text"] = text
-			if len(text) < whole {
-				body["truncated"], body["shown_bytes"] = true, len(text)
+			if text, ok := body["text"].(string); ok {
+				capBody(body, text, trim)
 			}
 		}
 	}
 }
 
-// scrubBody scrubs a body as JSON when it is one JSON value: decoded, every key and string scrubbed, encoded
-// again. Other text, such as JSON the log cut short, has each whole string literal in it scrubbed once
-// decoded, and the text scrubbed as written.
-func scrubBody(text string, redact func(string) string) string {
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	var value any
-	if dec.Decode(&value) == nil && dec.Decode(new(any)) == io.EOF {
-		var b strings.Builder
-		enc := json.NewEncoder(&b)
-		enc.SetEscapeHTML(false)
-		if enc.Encode(redactStrings(value, redact)) == nil {
-			return redact(strings.TrimSuffix(b.String(), "\n"))
+func renameHeaders(headers map[string]any, name func(string) string) map[string]any {
+	renamed := make(map[string]any, len(headers))
+	for key, values := range headers {
+		key = name(key)
+		if earlier, ok := renamed[key].([]any); ok {
+			more, _ := values.([]any)
+			values = append(earlier, more...)
 		}
+		renamed[key] = values
 	}
-	return redact(stringLiteral.ReplaceAllStringFunc(text, func(literal string) string {
-		var decoded string
-		if json.Unmarshal([]byte(literal), &decoded) != nil {
-			return literal
-		}
-		scrubbed := redact(decoded)
-		if scrubbed == decoded {
-			return literal
-		}
-		var b strings.Builder
-		enc := json.NewEncoder(&b)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(scrubbed)
-		return strings.TrimSuffix(b.String(), "\n")
-	}))
+	return renamed
 }
 
-// stringLiteral matches one complete JSON string literal.
-var stringLiteral = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+func capBody(body map[string]any, text string, trim func(string) string) {
+	whole := len(text)
+	if len(text) > maxShownBody {
+		cut := maxShownBody
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut]
+	}
+	if captured, _ := body["truncated"].(bool); captured || len(text) < whole {
+		text = trim(text)
+	}
+	body["text"] = text
+	if len(text) < whole {
+		body["truncated"], body["shown_bytes"] = true, len(text)
+	}
+}
 
 // logVerification is the chain check as the page shows it: a tampered log is an answer, not a failure.
 type logVerification struct {

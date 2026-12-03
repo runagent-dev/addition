@@ -384,3 +384,73 @@ test("a live refresh drops the cursor of the list it replaces", async () => {
   await release("/api/v1/log");
   expect(button("Load more").disabled).toBe(false);
 });
+
+async function logged(times = 1) {
+  for (let i = 0; i < times; i++) await act(async () => FakeEventSource.last?.emit("call-log"));
+  await settle();
+}
+
+const shownRows = () => [...container.querySelectorAll("[data-call]")].map((r) => r.getAttribute("data-call"));
+
+test("a burst of live events keeps one request in flight and queues one follow-up", async () => {
+  await open();
+  holding.add("/api/v1/log");
+  const before = logRequests().length;
+  pages.set("", { calls: [call("first"), call("json")], next: null });
+  await logged(3);
+  expect(logRequests().length).toBe(before + 1);
+
+  pages.set("", { calls: [call("second"), call("first"), call("json")], next: null });
+  await release("/api/v1/log");
+  expect(shownRows()).toEqual(["first", "json"]);
+  expect(logRequests().length).toBe(before + 2);
+
+  await logged(2);
+  await release("/api/v1/log");
+  expect(shownRows()).toEqual(["second", "first", "json"]);
+  expect(logRequests().length).toBe(before + 3);
+});
+
+test("events during the first load do not keep the list from showing", async () => {
+  holding.add("/api/v1/log");
+  await open();
+  await logged(2);
+  expect(logRequests().length).toBe(1);
+  await release("/api/v1/log");
+  expect(shownRows()).toEqual(["json", "binary"]);
+});
+
+test("turning live tail off drops the queued follow-up", async () => {
+  await open();
+  holding.add("/api/v1/log");
+  const before = logRequests().length;
+  await logged(2);
+  await click(field("Live tail"));
+  await release("/api/v1/log");
+  expect(logRequests().length).toBe(before + 1);
+});
+
+test("an open call renders under a stream of events with slow answers", async () => {
+  const started = (details.json as { events: object[] }).events[0];
+  details.open = { call_id: "open", outcome: "incomplete", events: [started] };
+  pages.set("", { calls: [call("open", { outcome: "incomplete", status: 0 })], next: null });
+  await open();
+  holding.add("/api/v1/log/open");
+  await openCall("open");
+  await logged(3);
+  const asked = () => requests.filter((r) => r.path === "/api/v1/log/open").length;
+  expect(asked()).toBe(1);
+  await release("/api/v1/log/open");
+  expect(container.textContent).toContain("Only the start was logged");
+  expect(asked()).toBe(2);
+  delete details.open;
+});
+
+test("a call listed again on a further page replaces the row already shown", async () => {
+  pages.set("", { calls: [call("json"), call("slow", { outcome: "incomplete", status: 0 })], next: "17.20" });
+  pages.set("cursor=17.20", { calls: [call("slow", { start_purged: true }), call("old")], next: null });
+  await open();
+  await click(button("Load more"));
+  expect(shownRows()).toEqual(["json", "slow", "old"]);
+  expect(container.textContent).toContain("start purged");
+});

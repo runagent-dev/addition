@@ -437,7 +437,7 @@ func TestLogQueryErrorsAreStrictAndEchoNothing(t *testing.T) {
 	for _, query := range []string{
 		"?" + marker + "=1", "?app=" + marker + "&app=x", "?status=" + marker, "?since=" + marker, "?until=" + marker,
 		"?limit=" + marker, "?cursor=" + marker, "?app=%zz" + marker, "?app=a;" + marker + "=b",
-		"?cursor=+5", "?cursor=05", "?limit=+2", "?limit=02", "?cursor=0", "?app=a&app=a",
+		"?cursor=+5", "?cursor=05", "?limit=+2", "?limit=02", "?cursor=0", "?cursor=5", "?cursor=5.05", "?cursor=5.4", "?app=a&app=a",
 	} {
 		resp := l.b.get("/api/v1/log" + query)
 		body := readBody(t, resp)
@@ -469,11 +469,12 @@ func TestLogReadsNeverPruneAnExpiredLog(t *testing.T) {
 	}
 	before := state()
 	l.clock.Advance(200 * 24 * time.Hour)
-	for _, path := range []string{"/api/v1/log", "/api/v1/log/a", "/api/v1/log/verify", "/api/v1/log?app=gmail"} {
+	for _, path := range []string{"/api/v1/log", "/api/v1/log/verify", "/api/v1/log?app=gmail"} {
 		if resp := l.b.get(path); resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s: status %d", path, resp.StatusCode)
 		}
 	}
+	wantAPIError(t, l.b.get("/api/v1/log/a"), http.StatusNotFound, "unknown-call")
 	if after := state(); after != before {
 		t.Errorf("reading an expired log changed it: %s, was %s", after, before)
 	}

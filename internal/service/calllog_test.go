@@ -1,7 +1,6 @@
 package service
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -12,18 +11,10 @@ func TestABodyIsKeptAsADigestWhenTheSecretsAreUnknown(t *testing.T) {
 	}
 }
 
-func TestSecretFormsCoverEveryEncoding(t *testing.T) {
-	forms := secretForms([]string{"1//a b"})
-	for _, want := range []string{"1//a b", "1%2F%2Fa+b", "1%2F%2Fa%20b", "1%2f%2fa+b", "1%2f%2fa%20b"} {
-		found := false
-		for _, f := range forms {
-			found = found || f == want
+func TestASecretIsRedactedInEveryURLEncoding(t *testing.T) {
+	for _, spelled := range []string{"1//a b", "1%2F%2Fa+b", "1%2F%2Fa%20b", "1%2f%2fa+b", "1%2f%2fa%20b"} {
+		if got := ScrubSecrets("x="+spelled+"&y", "1//a b"); got != "x=[redacted]&y" {
+			t.Errorf("%q: scrubbed = %q", spelled, got)
 		}
-		if !found {
-			t.Errorf("forms %v lack %q", forms, want)
-		}
-	}
-	if scrubbed := scrub("x=1%2f%2fa+b", forms); strings.Contains(scrubbed, "a+b") {
-		t.Errorf("scrub left %q", scrubbed)
 	}
 }

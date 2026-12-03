@@ -384,57 +384,69 @@ func (o ops) CallSummary(ctx context.Context, id int64) (summary []byte, found b
 	return []byte(plaintext), true, nil
 }
 
-// callSummaryBatch is the most rows one backfill transaction summarises.
-const callSummaryBatch = 500
+// callSummaryBatch is the most summaries one backfill transaction writes.
+const callSummaryBatch = 100
+
+type lateSummary struct {
+	id               int64
+	rowHash, summary string
+}
 
 // BackfillCallSummaries gives each row stored with details but no summary the summary derive makes of its
-// details. A summary is outside the hash chain, so this changes nothing verify checks.
+// details. Details are read and opened one row at a time outside any transaction, so the writer lock is held
+// only to store summaries. A summary is outside the hash chain, so this changes nothing verify checks.
 func (s *Store) BackfillCallSummaries(ctx context.Context, derive func(details []byte) []byte) (int, error) {
 	total := 0
+	var after int64
 	for {
-		done := 0
-		err := s.WithImmediateTx(ctx, func(tx *Tx) error {
-			rows, err := tx.q.QueryContext(ctx, `SELECT id, sealed FROM call_log WHERE summary = '' AND sealed != '' ORDER BY id LIMIT ?`, callSummaryBatch)
+		var batch []lateSummary
+		for len(batch) < callSummaryBatch {
+			next, found, err := s.deriveSummary(ctx, after, derive)
 			if err != nil {
-				return err
+				return total, err
 			}
-			type pending struct {
-				id     int64
-				sealed string
+			if !found {
+				break
 			}
-			var batch []pending
-			for rows.Next() {
-				var p pending
-				if err := rows.Scan(&p.id, &p.sealed); err != nil {
-					_ = rows.Close()
-					return err
-				}
-				batch = append(batch, p)
-			}
-			if err := rows.Close(); err != nil {
-				return err
-			}
-			for _, p := range batch {
-				details, err := tx.open(callSlot(p.id), p.sealed)
-				if err != nil {
-					return fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, p.id)
-				}
-				summary, err := tx.seal(summarySlot(p.id), string(derive([]byte(details))))
-				if err != nil {
-					return err
-				}
-				if _, err := tx.q.ExecContext(ctx, `UPDATE call_log SET summary = ? WHERE id = ?`, summary, p.id); err != nil {
-					return err
-				}
-			}
-			done = len(batch)
-			return nil
-		})
-		total += done
-		if err != nil || done < callSummaryBatch {
+			batch, after = append(batch, next), next.id
+		}
+		if len(batch) == 0 {
+			return total, nil
+		}
+		if err := s.WithImmediateTx(ctx, func(tx *Tx) error { return tx.storeSummaries(ctx, batch) }); err != nil {
 			return total, err
 		}
+		total += len(batch)
 	}
+}
+
+// deriveSummary makes the sealed summary of the first row after the given one that lacks it.
+func (s *Store) deriveSummary(ctx context.Context, after int64, derive func([]byte) []byte) (next lateSummary, found bool, err error) {
+	var sealed string
+	err = s.q.QueryRowContext(ctx, `SELECT id, sealed, row_hash FROM call_log WHERE id > ? AND summary = '' AND sealed != '' ORDER BY id LIMIT 1`,
+		after).Scan(&next.id, &sealed, &next.rowHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return next, false, nil
+	}
+	if err != nil {
+		return next, false, err
+	}
+	details, err := s.open(callSlot(next.id), sealed)
+	if err != nil {
+		return next, false, fmt.Errorf("%w: call log row %d does not open", ErrCorrupt, next.id)
+	}
+	next.summary, err = s.seal(summarySlot(next.id), string(derive([]byte(details))))
+	return next, err == nil, err
+}
+
+// storeSummaries writes each summary to the row it was derived from, if that row is still there.
+func (o ops) storeSummaries(ctx context.Context, batch []lateSummary) error {
+	for _, l := range batch {
+		if _, err := o.q.ExecContext(ctx, `UPDATE call_log SET summary = ? WHERE id = ? AND row_hash = ?`, l.summary, l.id, l.rowHash); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SecretsVersion changes, in the same transaction, with every write to a table that holds a secret.
@@ -645,6 +657,24 @@ func (s *Store) PruneCalls(ctx context.Context) (int64, error) {
 		}
 		return tx.now().AddDate(0, 0, -days), err
 	})
+}
+
+// ExpiredCallsThrough is the last row a prune would remove now, 0 for none, so a read that may not prune
+// can still leave those rows out.
+func (o ops) ExpiredCallsThrough(ctx context.Context) (int64, error) {
+	days, authentic, err := o.callLogRetention(ctx)
+	if err != nil || !authentic {
+		return 0, err
+	}
+	end, err := o.purgeEnd(ctx, o.now().AddDate(0, 0, -days))
+	if err != nil {
+		return 0, err
+	}
+	var first sql.NullInt64
+	if err := o.q.QueryRowContext(ctx, `SELECT min(id) FROM call_log`).Scan(&first); err != nil || !first.Valid || first.Int64 > end {
+		return 0, err
+	}
+	return o.purgeBoundary(ctx, end)
 }
 
 // PurgeStoppedError is a purge that earlier batches had already advanced, Removed rows, when Err stopped it.

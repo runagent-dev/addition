@@ -211,7 +211,8 @@ func (s *Service) openForReading(ctx context.Context) (*vault.Store, error) {
 }
 
 // PrepareVault applies once what a read-only caller's reads never do: migrations, refresh-token classification,
-// leftover key files, and summaries for call-log rows stored without one. A vault not initialised yet needs none.
+// leftover key files, the call log's retention, and summaries for rows stored without one. A vault not
+// initialised yet needs none.
 func (s *Service) PrepareVault(ctx context.Context) error {
 	st, err := s.openVault(ctx)
 	if typed, ok := errors.AsType[*Error](err); ok && typed.Code == "not-initialized" {
@@ -221,6 +222,9 @@ func (s *Service) PrepareVault(ctx context.Context) error {
 		return err
 	}
 	defer st.Close()
+	if err := pruneExpiredCalls(ctx, st); err != nil {
+		return err
+	}
 	if _, err := st.BackfillCallSummaries(ctx, summarizeDetails); err != nil {
 		return vaultError(err)
 	}

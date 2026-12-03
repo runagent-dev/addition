@@ -10,47 +10,56 @@ import (
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
-// Redactor returns a function that replaces, in any text, every credential the vault holds, in each form a
-// URL, body or JSON string may carry it, as the call log does. Only a vault that does not exist yet has nothing
-// to redact; any other failure to read the credentials is an error, so callers never pass text through unchecked.
-// The secrets are read again only after a write to a table that holds one, by any process.
+// Redactor returns a function that replaces, in any text, every credential the vault holds, however the text
+// spells it, as the call log does. Only a vault that does not exist yet has nothing to redact; any other failure
+// to read the credentials is an error, so callers never pass text through unchecked. The secrets are read again
+// only after a write to a table that holds one, by any process.
 func (s *Service) Redactor(ctx context.Context) (func(string) string, error) {
-	forms, err := s.secretFormsNow(ctx)
+	m, err := s.matcherNow(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return func(text string) string { return scrub(text, forms) }, nil
+	return m.redact, nil
 }
 
-// SecretTailTrimmer returns a function that drops from the end of a text a fragment that begins a secret, as a
-// text cut short may end with one.
+// SecretTailTrimmer returns a function for a text cut short: it drops from the end what the cut left of a
+// secret, in any spelling, and an escape it split.
 func (s *Service) SecretTailTrimmer(ctx context.Context) (func(string) string, error) {
-	forms, err := s.secretFormsNow(ctx)
+	m, err := s.matcherNow(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return func(text string) string { return string(dropSecretTail([]byte(text), forms)) }, nil
+	return func(text string) string { return m.trim(text, true) }, nil
 }
 
-func (s *Service) secretFormsNow(ctx context.Context) ([]string, error) {
+// NameRedactor is Redactor for header names, whose case may have changed since they were given.
+func (s *Service) NameRedactor(ctx context.Context) (func(string) string, error) {
+	m, err := s.matcherNow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.redactName, nil
+}
+
+func (s *Service) matcherNow(ctx context.Context) (*secretMatcher, error) {
 	open := vault.Open
 	if s.d.ReadOnly {
 		open = vault.OpenReadOnly
 	}
-	return s.redactor.forms(ctx, s.d.Env, open, s.hooks)
+	return s.redactor.matcher(ctx, s.d.Env, open, s.hooks)
 }
 
-// redactorCache holds the secret forms, with the store they came from and the secrets version they match.
+// redactorCache holds the secrets' matcher, with the store they came from and the secrets version they match.
 type redactorCache struct {
 	mu    sync.Mutex
 	store *vault.Store
 	// file is the database the store reads, so a vault replaced on disk is noticed too.
 	file    os.FileInfo
 	version int64
-	cached  []string
+	cached  *secretMatcher
 }
 
-func (c *redactorCache) forms(ctx context.Context, env vault.Env, open func(context.Context, vault.Env) (*vault.Store, error), hooks testHooks) ([]string, error) {
+func (c *redactorCache) matcher(ctx context.Context, env vault.Env, open func(context.Context, vault.Env) (*vault.Store, error), hooks testHooks) (*secretMatcher, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.store != nil && !c.sameFile(env) {
@@ -81,7 +90,7 @@ func (c *redactorCache) forms(ctx context.Context, env vault.Env, open func(cont
 		return nil, vaultError(err)
 	}
 	// Reading the version first means a write in between is seen as a change next time.
-	c.cached, c.version = secretForms(held), version
+	c.cached, c.version = newSecretMatcher(held), version
 	return c.cached, nil
 }
 
@@ -115,7 +124,7 @@ func (c *redactorCache) reset() {
 	c.close()
 }
 
-// ScrubSecrets replaces each of secrets in text, in every form a URL or body may carry it.
+// ScrubSecrets replaces each of secrets in text, however the text spells it.
 func ScrubSecrets(text string, secrets ...string) string {
-	return scrub(text, secretForms(secrets))
+	return newSecretMatcher(secrets).redact(text)
 }

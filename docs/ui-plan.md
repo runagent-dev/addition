@@ -184,7 +184,9 @@ surface. Every answer passes the credential scrubber like any other route.
 - Live tail: the event stream sends `call-log` after a commit that added call-log rows, beside the usual `change`.
 - Bodies are rendered as text only; nothing logged is ever parsed as markup.
 - The server's reads open the vault read-only (no migration, pruning, classification or file removal); it applies
-  those once when it starts. Each call-log row carries a small sealed summary (path, reason, attempts), outside
+  those once when it starts. Reads leave out calls past the retention that are not pruned yet.
+- The cursor is opaque. A call whose start a purge removed between two pages is listed on the next page when it
+  closes, so a client replaces a call it already shows. Each call-log row carries a small sealed summary (path, reason, attempts), outside
   the hash chain, so a listing never opens a body; rows from before it are summarised at that start.
 - The scrubber caches the vault's secrets until a write to a table that holds one bumps the vault's secrets version.
 

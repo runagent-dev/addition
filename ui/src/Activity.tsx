@@ -30,10 +30,17 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
   const [loadingMore, setLoadingMore] = useState(false);
   // latest numbers each first-page load; an answer, or a further page, from before the newest load is dropped.
   const latest = useRef(0);
+  // A live event during a load queues one follow-up instead of superseding it, so slow answers still show.
+  const busy = useRef(false);
+  const queued = useRef(false);
+  const tailing = useRef(tail);
+  tailing.current = tail;
 
   // load replaces the list with the newest first page, dropping the old cursor at once.
-  const load = useCallback(async (wanted: LogFilters, background: boolean) => {
+  const load = useCallback(async function load(wanted: LogFilters, background: boolean) {
     const seq = ++latest.current;
+    busy.current = true;
+    queued.current = false;
     setNext(null);
     try {
       const page = await getLog(wanted, undefined, background);
@@ -44,7 +51,11 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
     } catch (e) {
       if (seq === latest.current) setError(message(e));
     } finally {
-      if (seq === latest.current) setLoading(false);
+      if (seq === latest.current) {
+        setLoading(false);
+        busy.current = false;
+        if (queued.current && tailing.current) void load(wanted, true);
+      }
     }
   }, []);
 
@@ -52,10 +63,10 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
     void load(filters, false);
   }, [filters, load]);
 
-  const tailing = useRef(tail);
-  tailing.current = tail;
   useEffect(() => {
-    if (callsLogged > 0 && tailing.current) void load(filters, true);
+    if (callsLogged === 0 || !tailing.current) return;
+    if (busy.current) queued.current = true;
+    else void load(filters, true);
     // Only a newly logged call reloads here; a filter change has its own effect.
   }, [callsLogged]);
 
@@ -66,7 +77,7 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
     try {
       const page = await getLog(filters, next);
       if (seq !== latest.current) return;
-      setCalls((shown) => [...shown, ...page.calls]);
+      setCalls((shown) => appendPage(shown, page.calls));
       setNext(page.next);
     } catch (e) {
       if (seq === latest.current) setError(message(e));
@@ -134,6 +145,17 @@ export function ActivityPage({ callsLogged }: { callsLogged: number }) {
       <VerifyChain />
     </section>
   );
+}
+
+// appendPage adds a further page; a call listed again, as one that has since closed may be, replaces its row.
+function appendPage(shown: CallSummary[], page: CallSummary[]): CallSummary[] {
+  const again = new Map(page.map((call) => [call.call_id, call]));
+  const kept = shown.map((call) => {
+    const newer = again.get(call.call_id);
+    again.delete(call.call_id);
+    return newer ?? call;
+  });
+  return [...kept, ...again.values()];
 }
 
 function FilterInput(props: { label: string; value?: string; placeholder?: string; type?: string; onChange: (value: string) => void }) {
@@ -219,29 +241,47 @@ function VerifyChain() {
   );
 }
 
-// CallView shows one call, and fetches it again on each newly logged event while it has no closing event yet.
+// CallView shows one call, and fetches it again on each newly logged event while it has no closing event yet,
+// with one request in flight and at most one queued behind it.
 function CallView({ id, callsLogged, onBack }: { id: string; callsLogged: number; onBack: () => void }) {
   const [call, setCall] = useState<CallDetail>();
   const [error, setError] = useState<string>();
-  const [refreshes, setRefreshes] = useState(0);
+  const refresh = useRef(() => {});
   useEffect(() => {
     let current = true;
-    getCall(id, refreshes > 0).then(
-      (answer) => current && setCall(answer),
-      (e) => current && setError(message(e)),
-    );
+    let busy = false;
+    let queued = false;
+    let closed = false;
+    const fetchCall = async (background: boolean) => {
+      busy = true;
+      queued = false;
+      try {
+        const answer = await getCall(id, background);
+        if (!current) return;
+        closed = answer.outcome !== "incomplete";
+        setCall(answer);
+      } catch (e) {
+        if (current) setError(message(e));
+      } finally {
+        busy = false;
+        if (current && queued && !closed) void fetchCall(true);
+      }
+    };
+    refresh.current = () => {
+      if (busy) queued = true;
+      else if (!closed) void fetchCall(true);
+    };
+    void fetchCall(false);
     return () => {
       current = false;
     };
-  }, [id, refreshes]);
+  }, [id]);
 
-  const inFlight = useRef(true);
-  inFlight.current = !call || call.outcome === "incomplete";
   const seen = useRef(callsLogged);
   useEffect(() => {
     if (callsLogged === seen.current) return;
     seen.current = callsLogged;
-    if (inFlight.current) setRefreshes((n) => n + 1);
+    refresh.current();
   }, [callsLogged]);
   return (
     <section className="card activity">
