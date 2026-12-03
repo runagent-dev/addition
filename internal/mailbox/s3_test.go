@@ -1,9 +1,11 @@
 package mailbox_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -40,10 +42,16 @@ type fakeS3 struct {
 	seen    []string
 	page    int
 	fail    func(r *http.Request) int
+	// versions counts each object's writes, as a versioned bucket keeps them.
+	versions map[string]int
+	// unconditional ignores If-None-Match, as some S3-compatible stores do.
+	unconditional bool
+	// dropToken truncates a listing without saying where it goes on.
+	dropToken bool
 }
 
 func newFakeS3(t *testing.T, bucket string, virtual bool) (*fakeS3, *httptest.Server) {
-	f := &fakeS3{t: t, bucket: bucket, virtual: virtual, objects: map[string][]byte{}, page: 2}
+	f := &fakeS3{t: t, bucket: bucket, virtual: virtual, objects: map[string][]byte{}, page: 2, versions: map[string]int{}}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return f, srv
@@ -75,7 +83,16 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch {
 	case r.Method == http.MethodPut && key != "":
+		if _, exists := f.objects[key]; exists && r.Header.Get("If-None-Match") == "*" && !f.unconditional {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		f.objects[key] = body
+		f.versions[key]++
+	case r.Method == http.MethodHead && key != "":
+		if _, ok := f.objects[key]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
 	case r.Method == http.MethodGet && key != "":
 		data, ok := f.objects[key]
 		if !ok {
@@ -136,6 +153,9 @@ func (f *fakeS3) list(w http.ResponseWriter, q url.Values) {
 	}
 	if end < len(keys) {
 		out.IsTruncated, out.NextContinuationToken = true, keys[end]
+		if f.dropToken {
+			out.NextContinuationToken = ""
+		}
 	}
 	_ = xml.NewEncoder(w).Encode(out)
 }
@@ -278,10 +298,13 @@ func TestS3PutListGetPathStyle(t *testing.T) {
 
 func TestS3VirtualHostStyle(t *testing.T) {
 	ctx := context.Background()
-	fake, srv := newFakeS3(t, "vbucket", true)
-	endpoint := "http://localhost:" + strings.TrimPrefix(srv.URL, "http://127.0.0.1:")
-	box := openS3(t, "s3://vbucket?endpoint="+url.QueryEscape(endpoint)+"&region="+s3Region+"&style=virtual",
-		dialOnly(strings.TrimPrefix(srv.URL, "http://")))
+	fake := &fakeS3{t: t, bucket: "vbucket", virtual: true, objects: map[string][]byte{}, page: 2, versions: map[string]int{}}
+	srv := httptest.NewTLSServer(fake)
+	t.Cleanup(srv.Close)
+	endpoint := "https://s3.example.test:" + strings.TrimPrefix(srv.URL, "https://127.0.0.1:")
+	client := dialOnly(strings.TrimPrefix(srv.URL, "https://"))
+	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // the fake's certificate names no host
+	box := openS3(t, "s3://vbucket?endpoint="+url.QueryEscape(endpoint)+"&region="+s3Region+"&style=virtual", client)
 	name, err := box.Put(ctx, group, []byte("virtual"))
 	if err != nil {
 		t.Fatal(err)
@@ -346,6 +369,13 @@ func TestS3LocationsAreParsedAndPlainHTTPOnlyOnLoopback(t *testing.T) {
 		{"s3://Bad_Bucket?region=us-east-1", false, ""},
 		{"s3://bucket?region=us-east-1&style=sideways", false, ""},
 		{"s3://bucket?region=us-east-1&secret=x", false, ""},
+		{"s3://bucket?region=us-east-1&endpoint=%zz", false, ""},
+		{"s3://bucket?region=us-east-1&region=eu-west-1", false, ""},
+		{"s3://bucket?region=us-east-1;endpoint=x", false, ""},
+		{"s3://my.dotted.bucket?region=us-east-1", true, "s3.us-east-1.amazonaws.com"},
+		{"s3://my.dotted.bucket?region=us-east-1&style=virtual", false, ""},
+		{"s3://bucket?region=us-east-1&style=virtual&endpoint=http%3A%2F%2Flocalhost%3A9000", false, ""},
+		{"s3://bucket?region=us-east-1&style=virtual&endpoint=http%3A%2F%2F127.0.0.1%3A9000", false, ""},
 	} {
 		loc, err := mailbox.ParseS3(tc.raw)
 		if (err == nil) != tc.ok {
@@ -382,3 +412,115 @@ func TestMailboxKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestS3PutIsIdempotentOnAVersionedBucket(t *testing.T) {
+	ctx := context.Background()
+	for _, unconditional := range []bool{false, true} {
+		fake, srv := newFakeS3(t, "vault-mailbox", false)
+		fake.unconditional = unconditional
+		box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+		name, err := box.Put(ctx, group, []byte("once"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := box.Put(ctx, group, []byte("once")); err != nil {
+			t.Fatalf("re-uploading the same blob = %v", err)
+		}
+		fake.mu.Lock()
+		versions := fake.versions[group+"/"+name]
+		fake.mu.Unlock()
+		if versions != 1 {
+			t.Errorf("unconditional=%v: the object has %d versions after a re-upload", unconditional, versions)
+		}
+	}
+}
+
+func TestS3ATruncatedListingWithoutAContinuationIsAnError(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	for i := range 3 {
+		if _, err := box.Put(ctx, group, fmt.Appendf(nil, "b%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake.dropToken = true
+	if names, _, err := box.List(ctx, group, ""); err == nil {
+		t.Fatalf("a truncated listing with no way on ended as %v", names)
+	}
+}
+
+// echoing answers every request with a redirect whose malformed Location carries the access key, or with a
+// broken response that does.
+func echoing(t *testing.T, broken bool) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !broken {
+			w.Header().Set("Location", "http://[::1%zz/"+s3KeyID)
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		conn, buf, _ := w.(http.Hijacker).Hijack()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nBad Header " + s3KeyID + "\r\n\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestErrorsNeverCarryWhatTheServerSent(t *testing.T) {
+	ctx := context.Background()
+	for _, broken := range []bool{false, true} {
+		srv := echoing(t, broken)
+		box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+		if _, err := box.Get(ctx, group, strings.Repeat("0", 64)); err == nil || strings.Contains(err.Error(), s3KeyID) {
+			t.Errorf("S3, broken=%v: %v", broken, err)
+		}
+		remote, err := mailbox.OpenRemote(srv.URL, mailbox.RemoteOptions{Client: srv.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remote.Get(ctx, group, strings.Repeat("0", 64)); err == nil || strings.Contains(err.Error(), s3KeyID) {
+			t.Errorf("mailbox serve, broken=%v: %v", broken, err)
+		}
+	}
+}
+
+func TestASignedRequestIsNeverReplayedByTheTransport(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	nonces := map[string]int{}
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		nonces[r.Header.Get(mailbox.HeaderNonce)]++
+		requests++
+		n := requests
+		mu.Unlock()
+		if n == 2 { // the second request, on a reused connection, loses its answer
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte(`{"names":[],"next":"0","more":false}`))
+	}))
+	t.Cleanup(srv.Close)
+	remote, err := mailbox.OpenRemote(srv.URL, mailbox.RemoteOptions{Client: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, _, err := remote.List(ctx, group, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for nonce, n := range nonces {
+		if n > 1 {
+			t.Fatalf("nonce %s was sent %d times: the transport replayed a signed request", nonce, n)
+		}
+	}
+}
+
+var _ = bufio.NewReader

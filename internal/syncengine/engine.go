@@ -120,18 +120,20 @@ type Joining struct {
 }
 
 const (
-	keyConfig    = "config"
-	keyChanges   = "changes"
-	keyHead      = "head"
-	keyInvites   = "invites"
-	keyProofs    = "proofs"
-	keyExposed   = "exposed"
-	keyHeard     = "heard"
-	keyObserved  = "observed"
-	keyRepublish = "republished"
-	keyRefused   = "refused"
-	keyClaim     = "claim"
-	keyMove      = "move"
+	keyConfig     = "config"
+	keyChanges    = "changes"
+	keyHead       = "head"
+	keyInvites    = "invites"
+	keyProofs     = "proofs"
+	keyExposed    = "exposed"
+	keyHeard      = "heard"
+	keyObserved   = "observed"
+	keyRepublish  = "republished"
+	keyRefused    = "refused"
+	keyClaim      = "claim"
+	keyMove       = "move"
+	keyMoveLock   = "move-lock"
+	keyLeftBehind = "left-behind"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.

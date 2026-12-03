@@ -32,6 +32,8 @@ import (
 const (
 	// SetupLifetime is how long a setup code works, once.
 	SetupLifetime = time.Hour
+	// ReplayMargin is how far past the newest accepted date a restarted server refuses requests.
+	ReplayMargin = 5 * time.Second
 	// ReplayWindow is how far a request's date may be from the server's clock.
 	ReplayWindow = 5 * time.Minute
 	// MaxInviteLifetime caps how long an invite token the primary registers lives.
@@ -51,6 +53,11 @@ type Limits struct {
 	Groups     int
 	// Invites caps one group's live invites.
 	Invites int
+	// ReaderBlobs caps what one read-only signer (a removed or pending device, an invite) may store in a group.
+	ReaderBlobs int
+	// PerIPConcurrent caps one client address's requests in flight; InFlightBytes the bodies all of them hold.
+	PerIPConcurrent int
+	InFlightBytes   int64
 }
 
 func (l Limits) withDefaults() Limits {
@@ -68,6 +75,15 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.Invites == 0 {
 		l.Invites = 32
+	}
+	if l.ReaderBlobs == 0 {
+		l.ReaderBlobs = 16
+	}
+	if l.PerIPConcurrent == 0 {
+		l.PerIPConcurrent = 8
+	}
+	if l.InFlightBytes == 0 {
+		l.InFlightBytes = 32 << 20
 	}
 	return l
 }
@@ -96,17 +112,24 @@ type bucket struct {
 
 // Server is the handler. One lock serialises requests: a personal mailbox sees a handful of devices.
 type Server struct {
-	cfg     Config
-	limits  Limits
-	disk    *disk
-	started time.Time
-	hosts   map[string]bool
+	cfg    Config
+	limits Limits
+	disk   *disk
+	hosts  map[string]bool
 
 	mu      sync.Mutex
 	groups  map[string]*group
 	setup   *setupCode
 	nonces  map[string]time.Time
 	buckets map[string]*bucket
+	// floor is the newest date a run before this one may have accepted: nothing at or before it is taken.
+	floor time.Time
+	// ceiling is what this run has persisted: always past every date it accepted.
+	ceiling time.Time
+
+	flightMu sync.Mutex
+	inFlight int64
+	perIP    map[string]int
 }
 
 func New(cfg Config) (*Server, error) {
@@ -123,9 +146,13 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mailbox serve cannot use its directory: %w", err)
 	}
-	s := &Server{cfg: cfg, limits: cfg.Limits.withDefaults(), disk: d, started: cfg.Now(), groups: map[string]*group{},
-		nonces: map[string]time.Time{}, buckets: map[string]*bucket{},
+	s := &Server{cfg: cfg, limits: cfg.Limits.withDefaults(), disk: d, groups: map[string]*group{},
+		nonces: map[string]time.Time{}, buckets: map[string]*bucket{}, perIP: map[string]int{},
 		hosts: map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}}
+	if s.floor, err = d.replayFloor(); err != nil {
+		return nil, fmt.Errorf("mailbox serve cannot read its replay record: %w", err)
+	}
+	s.ceiling = s.floor
 	for _, h := range cfg.AllowHosts {
 		s.hosts[strings.ToLower(strings.TrimSuffix(h, "."))] = true
 	}
@@ -263,8 +290,9 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	default:
 		c.route = "list"
 	}
+	addr := clientAddr(r)
 	s.mu.Lock()
-	allowed := s.take(clientAddr(r), 1)
+	allowed := s.take(addr, 1)
 	s.mu.Unlock()
 	if !allowed {
 		return 0, nil, errBusy
@@ -273,6 +301,18 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 	if r.Method == http.MethodPut {
 		limit = mailbox.MaxBlob
 	}
+	if r.ContentLength > limit {
+		return 0, nil, errTooLarge
+	}
+	reserve := limit
+	if r.ContentLength >= 0 {
+		reserve = r.ContentLength
+	}
+	release, ok := s.admit(addr, reserve)
+	if !ok {
+		return 0, nil, errBusy
+	}
+	defer release()
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return 0, nil, errBadRequest
@@ -288,6 +328,26 @@ func (s *Server) handle(r *http.Request, c *call) (int, []byte, error) {
 		s.take(clientAddr(r), authFailureCost)
 	}
 	return status, out, err
+}
+
+// admit holds a place for one request's body: one of its address's concurrent slots and reserve bytes of
+// what all bodies in flight may hold. It reports false when either is spent.
+func (s *Server) admit(addr string, reserve int64) (func(), bool) {
+	s.flightMu.Lock()
+	defer s.flightMu.Unlock()
+	if s.perIP[addr] >= s.limits.PerIPConcurrent || s.inFlight+reserve > s.limits.InFlightBytes {
+		return nil, false
+	}
+	s.perIP[addr]++
+	s.inFlight += reserve
+	return func() {
+		s.flightMu.Lock()
+		defer s.flightMu.Unlock()
+		s.inFlight -= reserve
+		if s.perIP[addr]--; s.perIP[addr] <= 0 {
+			delete(s.perIP, addr)
+		}
+	}, true
 }
 
 func (s *Server) hostAllowed(host string) bool {
@@ -330,8 +390,8 @@ func (s *Server) take(addr string, n float64) bool {
 
 var noncePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// freshness checks the request's date and nonce: inside the window, not before this server started (so
-// a restart that forgot the nonces it saw cannot take one again), and a nonce not seen.
+// freshness checks the request's date and nonce: inside the window, past the floor a previous run left (so a
+// restart that forgot the nonces it saw cannot take one again), and a nonce not seen.
 func (s *Server) freshness(r *http.Request, c *call) error {
 	date, err := strconv.ParseInt(r.Header.Get(mailbox.HeaderDate), 10, 64)
 	if err != nil {
@@ -340,7 +400,7 @@ func (s *Server) freshness(r *http.Request, c *call) error {
 	c.date, c.nonce = date, r.Header.Get(mailbox.HeaderNonce)
 	at := time.UnixMilli(date)
 	now := s.cfg.Now()
-	if at.Before(s.started) || at.Before(now.Add(-ReplayWindow)) || at.After(now.Add(ReplayWindow)) || !noncePattern.MatchString(c.nonce) {
+	if !at.After(s.floor) || at.Before(now.Add(-ReplayWindow)) || at.After(now.Add(ReplayWindow)) || !noncePattern.MatchString(c.nonce) {
 		return errUnauthorized
 	}
 	if _, seen := s.nonces[c.nonce]; seen {
@@ -349,7 +409,17 @@ func (s *Server) freshness(r *http.Request, c *call) error {
 	return nil
 }
 
+// remember keeps the nonce for the window and, before the request is served, persists a ceiling past its
+// date, so a restart that forgot the nonces refuses every date this run may have taken.
 func (s *Server) remember(c *call) error {
+	at := time.UnixMilli(c.date)
+	if !at.Before(s.ceiling) {
+		ceiling := at.Add(ReplayMargin)
+		if err := s.disk.saveReplayCeiling(ceiling); err != nil {
+			return err
+		}
+		s.ceiling = ceiling
+	}
 	now := s.cfg.Now()
 	if len(s.nonces) >= maxNonces/2 {
 		for n, at := range s.nonces {
@@ -467,7 +537,7 @@ func (s *Server) serve(r *http.Request, c *call) (int, []byte, error) {
 	}
 }
 
-// authorize checks each credential the request carries against the group's chain.
+// authorize checks each credential the request carries against the group's winning line.
 func (s *Server) authorize(g *group, res membership.Resolution, c *call, device, recovery, inviteHex string) access {
 	head := res.Head()
 	var a access
@@ -475,7 +545,7 @@ func (s *Server) authorize(g *group, res membership.Resolution, c *call, device,
 	if device != "" {
 		id, sigText, _ := strings.Cut(device, " ")
 		sig, err := base64.StdEncoding.DecodeString(sigText)
-		if key, known := signingKey(res, id); err == nil && known && mailbox.VerifyRequest(key, s.signed(c, id), sig) {
+		if key, known := lineKey(res, id); err == nil && known && mailbox.VerifyRequest(key, s.signed(c, id), sig) {
 			a.device = id
 			signers = append(signers, "device "+short(id))
 			m, member := head.Member(id)
@@ -517,19 +587,17 @@ func (s *Server) authorize(g *group, res membership.Resolution, c *call, device,
 	return a
 }
 
-// signingKey is the key of any device a valid change ever listed.
-func signingKey(res membership.Resolution, id string) (ed25519.PublicKey, bool) {
-	if !membership.ValidDeviceID(id) {
-		return nil, false
+// quotaKey names a read-only signer for its quota; "-" is a member with full access, which has none.
+func (a access) quotaKey() string {
+	switch {
+	case a.full:
+		return "-"
+	case a.device != "":
+		return "device:" + a.device
+	case a.invite != nil:
+		return "invite:" + a.invite.Hash
 	}
-	for _, ch := range res.Valid() {
-		for _, m := range ch.Members {
-			if m.ID == id {
-				return ed25519.PublicKey(m.Signing), true
-			}
-		}
-	}
-	return nil, false
+	return "-"
 }
 
 func (s *Server) create(ctx context.Context, c *call, setup string) (int, []byte, error) {
@@ -540,14 +608,14 @@ func (s *Server) create(ctx context.Context, c *call, setup string) (int, []byte
 		return 0, nil, err
 	}
 	c.signer = "setup"
-	if mailbox.Name(c.body) != c.name || blobKind(c.body) != kindChange {
+	if mailbox.Name(c.body) != c.name {
 		return 0, nil, errBadRequest
 	}
-	ch, ok := parseChange(c.body)
-	if !ok || ch.Hash() != c.group {
+	info, err := inspect(c.group, nil, c.body)
+	if err != nil || info.kind != kindChange || info.change.Hash() != c.group {
 		return 0, nil, errBadRequest
 	}
-	if _, err := membership.Resolve(c.group, []membership.Change{ch}, ""); err != nil {
+	if _, err := membership.Resolve(c.group, []membership.Change{info.change}, ""); err != nil {
 		return 0, nil, errBadRequest
 	}
 	ids, err := s.disk.groupIDs()
@@ -557,34 +625,40 @@ func (s *Server) create(ctx context.Context, c *call, setup string) (int, []byte
 	if len(ids) >= s.limits.Groups {
 		return 0, nil, errFull
 	}
-	g := &group{id: c.group, kinds: map[string]string{}}
-	if _, err := s.disk.store(ctx, g, kindChange, c.body); err != nil {
+	g, err := s.disk.create(c.group, c.body)
+	if err != nil {
 		return 0, nil, err
 	}
-	s.setup.used = true
+	s.setup.used = true // in the same step as the group: a crash before it forgets the code with the process
 	s.groups[g.id] = g
 	return http.StatusCreated, nil, nil
 }
 
+// list shows a member everything and a read-only signer the membership changes alone, each with a cursor
+// that counts only what it shows.
 func (s *Server) list(g *group, a access, c *call) (int, []byte, error) {
+	view := g.names
+	if !a.full {
+		view = nil
+		for _, n := range g.names {
+			if g.kinds[n] == kindChange {
+				view = append(view, n)
+			}
+		}
+	}
 	after := 0
 	if c.query != "" {
 		q, err := parseQuery(c.query)
 		if err != nil {
 			return 0, nil, errBadRequest
 		}
-		if after, err = strconv.Atoi(q); err != nil || after < 0 || after > len(g.names) {
+		if after, err = strconv.Atoi(q); err != nil || after < 0 || after > len(view) {
 			return 0, nil, errBadRequest
 		}
 	}
-	end := min(len(g.names), after+listPage)
-	names := []string{}
-	for _, n := range g.names[after:end] {
-		if a.full || g.kinds[n] == kindChange {
-			names = append(names, n)
-		}
-	}
-	out, _ := json.Marshal(map[string]any{"names": names, "next": strconv.Itoa(end), "more": end < len(g.names)})
+	end := min(len(view), after+listPage)
+	names := append([]string{}, view[after:end]...)
+	out, _ := json.Marshal(map[string]any{"names": names, "next": strconv.Itoa(end), "more": end < len(view)})
 	return http.StatusOK, out, nil
 }
 
@@ -618,51 +692,55 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 	if g.has(c.name) {
 		return http.StatusOK, nil, nil // the same bytes again: a retry after a lost answer
 	}
-	kind := blobKind(c.body)
-	inviteUsed := false
-	switch kind {
+	info, err := inspect(g.id, &res, c.body)
+	if err != nil {
+		return 0, nil, errBadRequest
+	}
+	if _, stored := g.identities[info.identity]; stored {
+		return http.StatusOK, nil, nil // the same change or op in other wrapping: one copy is kept
+	}
+	spendsInvite := false
+	switch info.kind {
 	case kindChange:
-		ch, ok := parseChange(c.body)
-		if !ok {
-			return 0, nil, errBadRequest
-		}
-		next, err := membership.Resolve(g.id, append(slices.Clone(g.changes), ch), "")
-		if err != nil || !slices.ContainsFunc(next.Valid(), func(v membership.Change) bool { return v.Hash() == ch.Hash() }) {
+		next, err := membership.Resolve(g.id, append(slices.Clone(g.changes), info.change), "")
+		if err != nil || !slices.ContainsFunc(next.Valid(), func(v membership.Change) bool { return v.Hash() == info.change.Hash() }) {
 			return 0, nil, errBadRequest
 		}
 	case kindOp:
 		if !a.full {
 			return 0, nil, errForbidden
 		}
+		if st, onLine := res.At(info.op.MHash); onLine && st.Moved != nil {
+			return 0, nil, errForbidden // the group moved: it takes no more writes
+		}
 	case kindJoin:
 		if !a.full {
-			if a.invite == nil || a.invite.Join != "" {
+			if a.invite == nil || a.invite.Join != "" && a.invite.Join != c.name {
 				return 0, nil, errForbidden
 			}
-			inviteUsed = true
+			spendsInvite = true
 		}
 	case kindAccept:
 		switch {
 		case a.full:
 		case a.invite != nil:
-			if a.invite.Accept != "" {
+			if a.invite.Accept != "" && a.invite.Accept != c.name {
 				return 0, nil, errForbidden
 			}
-			inviteUsed = true
-		case !s.mayAccept(res, a, c.body):
+			spendsInvite = true
+		case a.pending == nil || info.accept.Device != a.pending.ID:
 			return 0, nil, errForbidden
 		}
-	default:
-		return 0, nil, errBadRequest
+	}
+	signer := a.quotaKey()
+	if signer != "-" && g.bySigner[signer] >= s.limits.ReaderBlobs {
+		return 0, nil, errFull
 	}
 	if g.bytes+int64(len(c.body)) > s.limits.GroupBytes {
 		return 0, nil, errFull
 	}
-	if _, err := s.disk.store(ctx, g, kind, c.body); err != nil {
-		return 0, nil, err
-	}
-	if inviteUsed {
-		if kind == kindJoin {
+	if spendsInvite { // spent durably first: a crash after it leaves a retry of these same bytes possible, nothing else
+		if info.kind == kindJoin {
 			a.invite.Join = c.name
 		} else {
 			a.invite.Accept = c.name
@@ -671,16 +749,10 @@ func (s *Server) put(ctx context.Context, g *group, res membership.Resolution, a
 			return 0, nil, err
 		}
 	}
-	return http.StatusCreated, nil, nil
-}
-
-// mayAccept reports whether a pending device posts its own signed acceptance.
-func (s *Server) mayAccept(res membership.Resolution, a access, body []byte) bool {
-	if a.pending == nil {
-		return false
+	if _, err := s.disk.store(ctx, g, info.kind, signer, c.body); err != nil {
+		return 0, nil, err
 	}
-	acc, ok := parseAccept(body)
-	return ok && acc.Group == res.Head().Group && acc.Device == a.pending.ID && acc.Verify(a.pending.Signing)
+	return http.StatusCreated, nil, nil
 }
 
 type inviteRequest struct {

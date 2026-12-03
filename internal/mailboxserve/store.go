@@ -13,11 +13,13 @@ import (
 	"path"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
+	"github.com/runagent-dev/addition/internal/syncrypto"
 )
 
 // On disk a group is the folder mailbox's layout, <dir>/<group>/<blob>, plus two files a folder mailbox
@@ -46,14 +48,18 @@ type invite struct {
 // group is what the server keeps of one group: its blobs in arrival order, their kinds, its membership
 // chain and its invites.
 type group struct {
-	id      string
-	names   []string
-	kinds   map[string]string
-	bytes   int64
-	changes []membership.Change
-	res     *membership.Resolution
-	invites []invite
-	modTime time.Time
+	id    string
+	names []string
+	kinds map[string]string
+	// identities maps what a blob is (a change's hash, an op's header hash) to the one name it is stored under.
+	identities map[string]string
+	// bySigner counts what each read-only signer stored, for its quota.
+	bySigner map[string]int
+	bytes    int64
+	changes  []membership.Change
+	res      *membership.Resolution
+	invites  []invite
+	modTime  time.Time
 }
 
 func blobKind(data []byte) string {
@@ -111,10 +117,47 @@ func (g *group) resolution() (membership.Resolution, bool) {
 
 func (g *group) has(name string) bool { _, ok := g.kinds[name]; return ok }
 
-func (g *group) add(name, kind string, data []byte) {
+func newGroup(id string) *group {
+	return &group{id: id, kinds: map[string]string{}, identities: map[string]string{}, bySigner: map[string]int{}}
+}
+
+// identityOf is what a stored blob is, read without checking it: the server checked it when it took it.
+func identityOf(data []byte) string {
+	switch blobKind(data) {
+	case kindChange:
+		if c, ok := parseChange(data); ok {
+			return "change " + c.Hash()
+		}
+	case kindOp:
+		var b opBlob
+		if json.Unmarshal(data, &b) == nil {
+			return "op " + syncrypto.Hash(headerDomain, b.Header.Header.marshal())
+		}
+	case kindJoin:
+		var b joinBlob
+		if json.Unmarshal(data, &b) == nil {
+			return "join " + b.Request.Device + " " + b.Request.Invite
+		}
+	case kindAccept:
+		if a, ok := parseAccept(data); ok {
+			return "accept " + a.Hash()
+		}
+	}
+	return ""
+}
+
+func (g *group) add(name, kind, signer string, data []byte) {
 	g.names = append(g.names, name)
 	g.kinds[name] = kind
 	g.bytes += int64(len(data))
+	if id := identityOf(data); id != "" {
+		if _, seen := g.identities[id]; !seen {
+			g.identities[id] = name
+		}
+	}
+	if signer != "" && signer != "-" {
+		g.bySigner[signer]++
+	}
 	if kind == kindChange {
 		if c, ok := parseChange(data); ok {
 			g.changes = append(g.changes, c)
@@ -127,6 +170,15 @@ func (g *group) add(name, kind string, data []byte) {
 type disk struct {
 	dir    string
 	folder *mailbox.Folder
+	// fail is for tests: it can fail a write at a named step ("blob", "index", "invites").
+	fail func(step string) error
+}
+
+func (d *disk) failAt(step string) error {
+	if d.fail == nil {
+		return nil
+	}
+	return d.fail(step)
 }
 
 func openDisk(dir string) (*disk, error) {
@@ -162,7 +214,7 @@ func (d *disk) groupIDs() ([]string, error) {
 // load reads a group: its index, then any blob on disk the index lacks (a crash between storing a blob
 // and indexing it, or a blob put there by hand), checked against its name.
 func (d *disk) load(ctx context.Context, id string) (*group, error) {
-	g := &group{id: id, kinds: map[string]string{}}
+	g := newGroup(id)
 	root, err := os.OpenRoot(d.dir)
 	if err != nil {
 		return nil, err
@@ -171,16 +223,20 @@ func (d *disk) load(ctx context.Context, id string) (*group, error) {
 	if raw, err := root.ReadFile(path.Join(id, indexFile)); err == nil {
 		sc := bufio.NewScanner(bytes.NewReader(raw))
 		for sc.Scan() {
-			name, _, _ := strings.Cut(sc.Text(), " ")
-			if !mailbox.ValidName(name) || g.has(name) {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 2 || !mailbox.ValidName(fields[0]) || g.has(fields[0]) {
 				continue
 			}
-			data, err := d.folder.Get(ctx, id, name)
+			signer := ""
+			if len(fields) > 2 {
+				signer = fields[2]
+			}
+			data, err := d.folder.Get(ctx, id, fields[0])
 			if err != nil {
 				continue
 			}
 			if kind := blobKind(data); kind != "" {
-				g.add(name, kind, data)
+				g.add(fields[0], kind, signer, data)
 			}
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -221,31 +277,38 @@ func (d *disk) reconcile(ctx context.Context, g *group) error {
 		if kind == "" {
 			continue
 		}
-		if err := d.appendIndex(g.id, n, kind); err != nil {
+		if err := d.appendIndex(g.id, n, kind, "-"); err != nil {
 			return err
 		}
-		g.add(n, kind, data)
+		g.add(n, kind, "-", data)
 	}
 	return nil
 }
 
-// store writes a blob durably (the folder mailbox's rules), then records its place in the order.
-func (d *disk) store(ctx context.Context, g *group, kind string, data []byte) (string, error) {
+// store writes a blob durably (the folder mailbox's rules), then records its place in the order and who
+// stored it ("-" for a member with full access).
+func (d *disk) store(ctx context.Context, g *group, kind, signer string, data []byte) (string, error) {
+	if err := d.failAt("blob"); err != nil {
+		return "", err
+	}
 	name, err := d.folder.Put(ctx, g.id, data)
 	if err != nil {
 		return "", err
 	}
-	if err := d.appendIndex(g.id, name, kind); err != nil {
+	if err := d.failAt("index"); err != nil {
 		return "", err
 	}
-	g.add(name, kind, data)
+	if err := d.appendIndex(g.id, name, kind, signer); err != nil {
+		return "", err
+	}
+	g.add(name, kind, signer, data)
 	if info, err := os.Stat(path.Join(d.dir, g.id)); err == nil {
 		g.modTime = info.ModTime()
 	}
 	return name, nil
 }
 
-func (d *disk) appendIndex(id, name, kind string) error {
+func (d *disk) appendIndex(id, name, kind, signer string) error {
 	root, err := os.OpenRoot(d.dir)
 	if err != nil {
 		return err
@@ -255,7 +318,7 @@ func (d *disk) appendIndex(id, name, kind string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(name + " " + kind + "\n"); err != nil {
+	if _, err := f.WriteString(name + " " + kind + " " + signer + "\n"); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -269,8 +332,75 @@ func (d *disk) appendIndex(id, name, kind string) error {
 	return syncDir(root, id)
 }
 
+// create makes a group in one step: its first blob and index are written in a temporary directory that is
+// synced and renamed into place, so a crash leaves either nothing or the whole group.
+func (d *disk) create(id string, data []byte) (*group, error) {
+	root, err := os.OpenRoot(d.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	suffix := make([]byte, 8)
+	_, _ = rand.Read(suffix)
+	tmp := ".tmp-group-" + hex.EncodeToString(suffix)
+	if err := root.Mkdir(tmp, 0o700); err != nil {
+		return nil, err
+	}
+	name := mailbox.Name(data)
+	err = func() error {
+		if err := d.failAt("blob"); err != nil {
+			return err
+		}
+		if err := writeFileSynced(root, path.Join(tmp, name), data); err != nil {
+			return err
+		}
+		if err := d.failAt("index"); err != nil {
+			return err
+		}
+		if err := writeFileSynced(root, path.Join(tmp, indexFile), []byte(name+" "+kindChange+" -\n")); err != nil {
+			return err
+		}
+		if err := syncDir(root, tmp); err != nil {
+			return err
+		}
+		if err := root.Rename(tmp, id); err != nil {
+			return err
+		}
+		return syncDir(root, ".")
+	}()
+	if err != nil {
+		_ = root.RemoveAll(tmp)
+		return nil, err
+	}
+	g := newGroup(id)
+	g.add(name, kindChange, "-", data)
+	if info, err := root.Stat(id); err == nil {
+		g.modTime = info.ModTime()
+	}
+	return g, nil
+}
+
+func writeFileSynced(root *os.Root, name string, data []byte) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // saveInvites replaces the group's invites file: a temporary file, synced, renamed, its directory synced.
 func (d *disk) saveInvites(g *group) error {
+	if err := d.failAt("invites"); err != nil {
+		return err
+	}
 	data, err := json.Marshal(g.invites)
 	if err != nil {
 		return err
@@ -306,6 +436,44 @@ func (d *disk) saveInvites(g *group) error {
 		return err
 	}
 	return syncDir(root, g.id)
+}
+
+const replayFile = ".replay"
+
+// replayFloor is the replay ceiling the last run persisted, zero when none.
+func (d *disk) replayFloor() (time.Time, error) {
+	raw, err := os.ReadFile(path.Join(d.dir, replayFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	ms, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return time.Time{}, errors.New("the replay record is malformed")
+	}
+	return time.UnixMilli(ms), nil
+}
+
+func (d *disk) saveReplayCeiling(at time.Time) error {
+	root, err := os.OpenRoot(d.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	suffix := make([]byte, 8)
+	_, _ = rand.Read(suffix)
+	tmp := ".tmp-replay-" + hex.EncodeToString(suffix)
+	if err := writeFileSynced(root, tmp, []byte(strconv.FormatInt(at.UnixMilli(), 10))); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := root.Rename(tmp, replayFile); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	return syncDir(root, ".")
 }
 
 func (d *disk) remove(ctx context.Context, id string) error { return d.folder.DeleteGroup(ctx, id) }

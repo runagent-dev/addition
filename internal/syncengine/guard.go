@@ -534,6 +534,9 @@ func noteExposureTx(ctx context.Context, tx *vault.Tx, res membership.Resolution
 	changed := false
 	for _, cand := range candidates {
 		h := cand.header
+		if h.Group != res.Head().Group {
+			continue // epochs are numbered per group: another group's say nothing here
+		}
 		for _, r := range removals {
 			// A removed device's own op past its cutoff is refused, but the device wrote it, so it knows what it holds.
 			ownLate := slices.Contains(r.devices, h.Device) && h.Seq > r.cutoff[h.Device]

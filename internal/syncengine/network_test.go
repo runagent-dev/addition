@@ -66,7 +66,10 @@ func TestARemovedDeviceReadsTheChainFromMailboxServe(t *testing.T) {
 	if pushed, err := b.eng.Push(ctx); err != nil || pushed != 0 {
 		t.Fatalf("a removed device pushed %d, %v", pushed, err)
 	}
-	forged := []byte(`{"t":"op","late":true}`)
+	res, keys, _ := b.keys()
+	mine := w.opBlobs(b.id())
+	last := mine[len(mine)-1].Header.Header
+	forged := b.forgeOp(last.Seq+1, last.Hash(), res.Head(), keys[1], defaultBody(b.id(), w.clock.Now().UnixMilli(), b.id()))
 	if _, err := b.box.Put(ctx, w.group(a), forged); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("mailbox serve took a write from a removed device: %v", err)
 	}

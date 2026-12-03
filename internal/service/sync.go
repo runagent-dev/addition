@@ -89,6 +89,7 @@ var syncErrorCodes = []struct {
 	{syncengine.ErrNoMove, "no-move", ExitUsage},
 	{syncengine.ErrMovePublished, "move-published", ExitUsage},
 	{syncengine.ErrMoveSuperseded, "membership-moved", ExitUsage},
+	{syncengine.ErrMoveBusy, "move-in-progress", ExitUsage},
 }
 
 func syncError(err error) *Error {
@@ -533,7 +534,7 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		if !stale {
 			return s.continueJoin(ctx, tty, eng)
 		}
-		_, _ = fmt.Fprintln(tty, "The earlier join request expired or was cancelled; type a new invite code.")
+		_, _ = fmt.Fprintln(tty, "The earlier join request expired or was cancelled, or the group moved; type a new invite code from the primary.")
 		if err := eng.AbandonJoin(ctx); err != nil {
 			return nil, syncError(err)
 		}
@@ -547,10 +548,11 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		if err != nil {
 			return nil, syncError(err)
 		}
-		if _, err := eng.Pull(ctx); err != nil { // the mailbox, not the cached chain, says whether this device was removed
+		ready, err := eng.ReadyToRejoin(ctx)
+		if err != nil {
 			return nil, syncError(err)
 		}
-		if role, err := roleOf(ctx, eng); err != nil || role != syncengine.RoleRemoved && role != syncengine.RoleMoved {
+		if !ready {
 			return nil, syncError(syncengine.ErrConfigured)
 		}
 	}
@@ -582,11 +584,6 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, syncError(err)
 	}
 	return s.continueJoin(ctx, tty, eng)
-}
-
-func roleOf(ctx context.Context, eng *syncengine.Engine) (string, error) {
-	st, err := eng.Status(ctx)
-	return st.Role, err
 }
 
 func (s *Service) continueJoin(ctx context.Context, tty io.Writer, eng *syncengine.Engine) (*PairingState, error) {

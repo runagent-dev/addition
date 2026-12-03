@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base32"
 	"encoding/hex"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -189,7 +190,12 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 		if moved, err := e.movedTo(ctx, cfg); err != nil || moved == nil || moved.Group != invite.group {
 			return ErrConfigured
 		}
-		stored = chain{} // rejoining where the group moved: the old chain says nothing about the new one
+	}
+	// A chain of another group (one this device moved from, or a join it gave up) says nothing about this one,
+	// and the keys it listed this device under stay there: the device joins under a new id.
+	otherGroup := len(stored.changes) > 0 && stored.changes[0].Hash() != invite.group
+	if otherGroup {
+		stored = chain{}
 	}
 	e.inviteToken = mailbox.InviteToken(invite.secret)
 	defer func() { e.inviteToken = nil }()
@@ -218,7 +224,7 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	if err != nil {
 		return err
 	}
-	if fresh {
+	if fresh || otherGroup {
 		old, oldKeys, err := e.store.RotateDevice(ctx)
 		if err != nil {
 			return err
@@ -246,7 +252,7 @@ func (e *Engine) RequestJoin(ctx context.Context, code, location string) error {
 	}
 	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		joining := Config{Group: invite.group, Location: location, Joining: &Joining{Request: name, RequestedAt: e.now().UTC(), Token: e.inviteToken}}
-		if found && cfg.Group != invite.group {
+		if otherGroup {
 			if err := saveChain(ctx, tx, nil, ""); err != nil {
 				return err
 			}
@@ -560,16 +566,28 @@ func (e *Engine) StaleJoin(ctx context.Context) (bool, error) {
 	if err != nil || cfg.Joining == nil {
 		return false, err
 	}
+	expired := e.now().After(cfg.Joining.RequestedAt.Add(InviteLifetime))
+	if moved, err := e.movedTo(ctx, cfg); err == nil && moved != nil {
+		return true, nil // the group moved: an invite of the new one is needed
+	}
 	pairing, enrolled, err := e.MyPairing(ctx)
-	if err != nil || enrolled && !pairing.Confirmed {
+	if errors.Is(err, mailbox.ErrDenied) && expired {
+		return true, nil // a network mailbox lets an invite go when it expires
+	}
+	if err != nil {
 		return false, err
+	}
+	if moved, err := e.movedTo(ctx, cfg); err != nil || moved != nil {
+		return moved != nil, err
+	}
+	if enrolled && !pairing.Confirmed {
+		return false, nil
 	}
 	st, err := e.Status(ctx)
 	if err != nil {
 		return false, err
 	}
-	expired := !enrolled && e.now().After(cfg.Joining.RequestedAt.Add(InviteLifetime))
-	return st.Role == RoleRemoved || expired, nil
+	return st.Role == RoleRemoved || !enrolled && expired, nil
 }
 
 // AbandonJoin forgets this device's join request, keeping the chain it read, so a new invite code can be used.

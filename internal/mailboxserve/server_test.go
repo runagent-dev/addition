@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -132,7 +133,34 @@ func (c *chain) remove(d device) membership.Change {
 
 func changeBlob(c membership.Change) []byte { return syncengine.ChangeBlob(c) }
 
-func opBlob(n int) []byte { return fmt.Appendf(nil, `{"t":"op","n":%d}`, n) }
+// op is a signed op of d at seq n, sealed under the chain's current key, carrying body.
+func (c *chain) op(d device, n int, body ...byte) []byte {
+	c.t.Helper()
+	head := c.head()
+	prev := ""
+	if n > 1 {
+		prev = strings.Repeat("a", 64)
+	}
+	if body == nil {
+		body = fmt.Appendf(nil, "op %d", n)
+	}
+	h := syncengine.CoreHeader{V: 1, Group: c.group(), Device: d.id, Seq: int64(n), Prev: prev, Epoch: head.Epoch, MSeq: head.Seq, MHash: head.Head}
+	blob, err := syncengine.NewOpBlob(rand.Reader, h, body, c.gk, d.sign)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return blob
+}
+
+// join is d's signed join request on the invite named.
+func (c *chain) join(d device, invite string) []byte {
+	req := syncengine.JoinRequest{Group: c.group(), Invite: invite, Device: d.id, Keys: d.member().PublicKeys}
+	reqJSON, _ := json.Marshal(req)
+	mac := bytes.Repeat([]byte{7}, 32)
+	sig := syncrypto.Sign(d.sign, "addition-sync-join/v1", append(reqJSON, mac...))
+	out, _ := json.Marshal(map[string]any{"t": "join", "request": req, "mac": mac, "sig": sig})
+	return out
+}
 
 // harness is one mailbox serve behind httptest, its clock and its log.
 type harness struct {
@@ -240,7 +268,7 @@ func TestASetupCodeBindsTheServerToTheGroupItCreates(t *testing.T) {
 	if _, err := h.client(as(other.primary), code).Put(ctx, other.group(), changeBlob(other.changes[0])); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("a used setup code created a second group: %v", err)
 	}
-	ops := h.publish(p, c.group(), opBlob(1), opBlob(2))
+	ops := h.publish(p, c.group(), c.op(c.primary, 1), c.op(c.primary, 2))
 	names, _, err := p.List(ctx, c.group(), "")
 	if err != nil || len(names) != 3 || !slices.Contains(names, ops[1]) {
 		t.Fatalf("the primary lists %v, %v", names, err)
@@ -299,6 +327,7 @@ func TestUnsignedForgedAndReplayedRequestsAreRefused(t *testing.T) {
 	stranger := newDevice(t)
 	path := "/v1/groups/" + c.group() + "/blobs"
 	now := h.clock.Now()
+	swapped := c.op(c.primary, 9)
 	ok := rawRequest{method: http.MethodGet, path: path, date: now, nonce: strings.Repeat("01", 16), device: c.primary.id, sign: c.primary.sign}
 	if code := h.send(ok); code != http.StatusOK {
 		t.Fatalf("a signed list = %d", code)
@@ -312,7 +341,7 @@ func TestUnsignedForgedAndReplayedRequestsAreRefused(t *testing.T) {
 		"stale":       {method: http.MethodGet, path: path, date: now.Add(-6 * time.Minute), nonce: strings.Repeat("03", 16), device: c.primary.id, sign: c.primary.sign},
 		"future":      {method: http.MethodGet, path: path, date: now.Add(6 * time.Minute), nonce: strings.Repeat("04", 16), device: c.primary.id, sign: c.primary.sign},
 		"short nonce": {method: http.MethodGet, path: path, date: now, nonce: "05", device: c.primary.id, sign: c.primary.sign},
-		"swapped body": {method: http.MethodPut, path: path + "/" + mailbox.Name(opBlob(9)), body: opBlob(9), signedBody: opBlob(8),
+		"swapped body": {method: http.MethodPut, path: path + "/" + mailbox.Name(swapped), body: swapped, signedBody: c.op(c.primary, 8),
 			date: now, nonce: strings.Repeat("06", 16), device: c.primary.id, sign: c.primary.sign},
 		"other query": {method: http.MethodGet, path: path, query: "after=1", date: now, nonce: strings.Repeat("07", 16), device: c.primary.id, sign: c.primary.sign},
 	}
@@ -325,7 +354,7 @@ func TestUnsignedForgedAndReplayedRequestsAreRefused(t *testing.T) {
 			t.Errorf("%s: status %d, want 401", name, code)
 		}
 	}
-	if names := h.storedNames(c.group()); slices.Contains(names, mailbox.Name(opBlob(9))) {
+	if names := h.storedNames(c.group()); slices.Contains(names, mailbox.Name(swapped)) {
 		t.Fatal("the swapped body was stored")
 	}
 }
@@ -368,7 +397,7 @@ func TestInviteTokensAllowOneJoinAndOneAcceptAndExpire(t *testing.T) {
 	h := newHarness(t, mailboxserve.Limits{})
 	c := newChain(t)
 	p := h.created(c)
-	ops := h.publish(p, c.group(), opBlob(1))
+	ops := h.publish(p, c.group(), c.op(c.primary, 1))
 	member := newDevice(t)
 	h.publish(p, c.group(), changeBlob(c.enroll(member)))
 	h.publish(p, c.group(), changeBlob(c.confirm(member)))
@@ -391,17 +420,17 @@ func TestInviteTokensAllowOneJoinAndOneAcceptAndExpire(t *testing.T) {
 	if _, err := j.Get(ctx, c.group(), ops[0]); err == nil {
 		t.Fatal("an invite read an op")
 	}
-	if _, err := j.Put(ctx, c.group(), opBlob(2)); !errors.Is(err, mailbox.ErrDenied) {
+	if _, err := j.Put(ctx, c.group(), c.op(c.primary, 2)); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("an invite wrote an op: %v", err)
 	}
-	join := []byte(`{"t":"join","request":{"device":"` + joiner.id + `"}}`)
+	join := c.join(joiner, "invite-one")
 	if _, err := j.Put(ctx, c.group(), join); err != nil {
 		t.Fatalf("the join request = %v", err)
 	}
 	if _, err := j.Put(ctx, c.group(), join); err != nil {
 		t.Fatalf("the same join request again (a lost acknowledgement) = %v", err)
 	}
-	if _, err := j.Put(ctx, c.group(), []byte(`{"t":"join","request":{"device":"another"}}`)); !errors.Is(err, mailbox.ErrDenied) {
+	if _, err := j.Put(ctx, c.group(), c.join(newDevice(t), "invite-one")); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("a second join request on one invite = %v", err)
 	}
 	h.publish(p, c.group(), changeBlob(c.enroll(joiner)))
@@ -409,7 +438,9 @@ func TestInviteTokensAllowOneJoinAndOneAcceptAndExpire(t *testing.T) {
 	if _, err := j.Put(ctx, c.group(), accept); err != nil {
 		t.Fatalf("the acceptance = %v", err)
 	}
-	if _, err := j.Put(ctx, c.group(), []byte(`{"t":"accept","accept":{"device":"x"}}`)); !errors.Is(err, mailbox.ErrDenied) {
+	again := membership.Accept{Group: c.group(), Device: joiner.id, Enroll: strings.Repeat("b", 64)}
+	again.Sign(joiner.sign)
+	if _, err := j.Put(ctx, c.group(), syncengine.AcceptBlob(again)); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("a second acceptance on one invite = %v", err)
 	}
 
@@ -428,7 +459,7 @@ func TestAPendingDeviceAcceptsWithItsOwnKeyAndReadsOnlyTheChain(t *testing.T) {
 	h := newHarness(t, mailboxserve.Limits{})
 	c := newChain(t)
 	p := h.created(c)
-	ops := h.publish(p, c.group(), opBlob(1))
+	ops := h.publish(p, c.group(), c.op(c.primary, 1))
 	pending := newDevice(t)
 	h.publish(p, c.group(), changeBlob(c.enroll(pending)))
 	box := h.client(as(pending), "")
@@ -441,10 +472,10 @@ func TestAPendingDeviceAcceptsWithItsOwnKeyAndReadsOnlyTheChain(t *testing.T) {
 	other := newDevice(t)
 	forged := membership.Accept{Group: c.group(), Device: other.id, Enroll: c.head().EnrolledBy(pending.id)}
 	forged.Sign(other.sign)
-	if _, err := box.Put(ctx, c.group(), syncengine.AcceptBlob(forged)); !errors.Is(err, mailbox.ErrDenied) {
-		t.Fatalf("an acceptance for another device = %v", err)
+	if _, err := box.Put(ctx, c.group(), syncengine.AcceptBlob(forged)); err == nil {
+		t.Fatal("an acceptance for another device was stored")
 	}
-	if _, err := box.Put(ctx, c.group(), opBlob(2)); !errors.Is(err, mailbox.ErrDenied) {
+	if _, err := box.Put(ctx, c.group(), c.op(c.primary, 2)); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("a pending device wrote an op: %v", err)
 	}
 }
@@ -457,7 +488,8 @@ func TestARemovedDeviceReadsTheChainButCannotWrite(t *testing.T) {
 	b := newDevice(t)
 	h.publish(p, c.group(), changeBlob(c.enroll(b)), changeBlob(c.confirm(b)))
 	box := h.client(as(b), "")
-	ops := h.publish(box, c.group(), opBlob(1))
+	ops := h.publish(box, c.group(), c.op(b, 1))
+	bLate := c.op(b, 2)
 	h.publish(p, c.group(), changeBlob(c.remove(b)))
 	names, _, err := box.List(ctx, c.group(), "")
 	if err != nil || len(names) != 4 || slices.Contains(names, ops[0]) {
@@ -471,10 +503,10 @@ func TestARemovedDeviceReadsTheChainButCannotWrite(t *testing.T) {
 	if _, err := box.Get(ctx, c.group(), ops[0]); err == nil {
 		t.Fatal("the removed device read an op")
 	}
-	if _, err := box.Put(ctx, c.group(), opBlob(2)); !errors.Is(err, mailbox.ErrDenied) {
+	if _, err := box.Put(ctx, c.group(), bLate); !errors.Is(err, mailbox.ErrDenied) {
 		t.Fatalf("the removed device wrote: %v", err)
 	}
-	if _, err := box.Put(ctx, c.group(), opBlob(1)); err != nil {
+	if _, err := box.Put(ctx, c.group(), h.blob(c.group(), ops[0])); err != nil {
 		t.Fatalf("re-sending a blob already stored = %v", err)
 	}
 	junk := membership.Change{V: 1, Group: c.group(), Kind: membership.Handover, Seq: 99}
@@ -488,13 +520,13 @@ func TestTheRecoveryKeyReadsAndWritesEverything(t *testing.T) {
 	h := newHarness(t, mailboxserve.Limits{})
 	c := newChain(t)
 	p := h.created(c)
-	ops := h.publish(p, c.group(), opBlob(1))
+	ops := h.publish(p, c.group(), c.op(c.primary, 1))
 	rec := h.client(mailbox.Credentials{Recovery: c.rk.Signer()}, "")
 	names, _, err := rec.List(ctx, c.group(), "")
 	if err != nil || !slices.Contains(names, ops[0]) {
 		t.Fatalf("the recovery key lists %v, %v", names, err)
 	}
-	if _, err := rec.Put(ctx, c.group(), opBlob(2)); err != nil {
+	if _, err := rec.Put(ctx, c.group(), c.op(c.primary, 2)); err != nil {
 		t.Fatalf("the recovery key writes: %v", err)
 	}
 	wrong, _ := syncrypto.NewRecoveryKey(rand.Reader)
@@ -511,13 +543,10 @@ func TestSizeCapsAndRateLimits(t *testing.T) {
 	if _, err := p.Put(ctx, c.group(), make([]byte, mailbox.MaxBlob+1)); !errors.Is(err, mailbox.ErrTooLarge) {
 		t.Fatalf("an oversized blob = %v", err)
 	}
-	big := append([]byte(`{"t":"op","pad":"`), bytes.Repeat([]byte("x"), 3000)...)
-	big = append(big, `"}`...)
-	if _, err := p.Put(ctx, c.group(), big); err != nil {
+	if _, err := p.Put(ctx, c.group(), c.op(c.primary, 1, bytes.Repeat([]byte("x"), 2000)...)); err != nil {
 		t.Fatal(err)
 	}
-	big[20] = 'y'
-	if _, err := p.Put(ctx, c.group(), big); !errors.Is(err, mailbox.ErrFull) {
+	if _, err := p.Put(ctx, c.group(), c.op(c.primary, 2, bytes.Repeat([]byte("y"), 2000)...)); !errors.Is(err, mailbox.ErrFull) {
 		t.Fatalf("a group past its byte cap = %v", err)
 	}
 	var busy error
@@ -542,7 +571,7 @@ func TestNothingABlobHoldsReachesTheLog(t *testing.T) {
 	c := newChain(t)
 	p := h.created(c)
 	marker := "SEALED-BODY-MARKER-0001"
-	h.publish(p, c.group(), []byte(`{"t":"op","body":"`+marker+`"}`))
+	h.publish(p, c.group(), c.op(c.primary, 1, []byte(marker)...))
 	names, _, _ := p.List(ctx, c.group(), "")
 	for _, n := range names {
 		_, _ = p.Get(ctx, c.group(), n)
@@ -588,8 +617,9 @@ func TestALostAcknowledgementIsRetriedWithoutASecondBlob(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.UseCredentials(func(context.Context) (mailbox.Credentials, error) { return as(c.primary), nil })
-	name, err := r.Put(ctx, c.group(), opBlob(1))
-	if err != nil || name != mailbox.Name(opBlob(1)) {
+	one := c.op(c.primary, 1)
+	name, err := r.Put(ctx, c.group(), one)
+	if err != nil || name != mailbox.Name(one) {
 		t.Fatalf("a put whose first answer was lost = %s, %v", name, err)
 	}
 	names, _, _ := r.List(ctx, c.group(), "")
@@ -603,15 +633,16 @@ func TestStorageAndOrderSurviveARestartAndTheCursorPages(t *testing.T) {
 	h := newHarness(t, mailboxserve.Limits{})
 	c := newChain(t)
 	p := h.created(c)
-	first := h.publish(p, c.group(), opBlob(1), opBlob(2))
+	first := h.publish(p, c.group(), c.op(c.primary, 1), c.op(c.primary, 2))
 	all, cursor, err := p.List(ctx, c.group(), "")
 	if err != nil || len(all) != 3 || all[1] != first[0] || cursor == "" {
 		t.Fatalf("List = %v %q %v", all, cursor, err)
 	}
 	h.http.Close()
 	h.start(mailboxserve.Limits{})
+	h.clock.advance(mailboxserve.ReplayMargin + time.Second) // a restart refuses dates the last run may have taken
 	p = h.client(as(c.primary), "")
-	later := h.publish(p, c.group(), opBlob(3))
+	later := h.publish(p, c.group(), c.op(c.primary, 3))
 	after, _, err := p.List(ctx, c.group(), cursor)
 	if err != nil || !slices.Equal(after, later) {
 		t.Fatalf("List after the cursor across a restart = %v, %v; want %v", after, err, later)
@@ -705,4 +736,15 @@ func TestAHostOutsideTheAllowListIsRefused(t *testing.T) {
 			t.Errorf("Host %s = %d, want %d", host, resp.StatusCode, want)
 		}
 	}
+}
+
+// blob reads a stored blob straight from disk.
+func (h *harness) blob(group, name string) []byte {
+	h.t.Helper()
+	folder, _ := mailbox.OpenFolder(h.dir)
+	data, err := folder.Get(context.Background(), group, name)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return data
 }

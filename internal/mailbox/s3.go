@@ -1,7 +1,6 @@
 package mailbox
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -55,6 +55,15 @@ func ParseS3(raw string) (S3Location, error) {
 		return S3Location{}, ErrBadS3Location
 	}
 	loc := S3Location{Bucket: u.Host}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return S3Location{}, ErrBadS3Location
+	}
+	for k, vs := range q {
+		if len(vs) != 1 || k != "region" && k != "endpoint" && k != "style" {
+			return S3Location{}, ErrBadS3Location
+		}
+	}
 	if p := strings.Trim(u.Path, "/"); p != "" {
 		for _, seg := range strings.Split(p, "/") {
 			if seg == "." || seg == ".." || !prefixPattern.MatchString(seg) {
@@ -62,12 +71,6 @@ func ParseS3(raw string) (S3Location, error) {
 			}
 		}
 		loc.Prefix = p
-	}
-	q := u.Query()
-	for k := range q {
-		if k != "region" && k != "endpoint" && k != "style" {
-			return S3Location{}, ErrBadS3Location
-		}
 	}
 	loc.Region = q.Get("region")
 	if !regionPattern.MatchString(loc.Region) {
@@ -91,7 +94,7 @@ func ParseS3(raw string) (S3Location, error) {
 		loc.custom = true
 	} else {
 		loc.Endpoint = &url.URL{Scheme: "https", Host: "s3." + loc.Region + ".amazonaws.com"}
-		loc.Virtual = true
+		loc.Virtual = !strings.Contains(loc.Bucket, ".") // a dotted name breaks the wildcard certificate
 	}
 	switch loc.style = q.Get("style"); loc.style {
 	case "":
@@ -102,7 +105,20 @@ func ParseS3(raw string) (S3Location, error) {
 	default:
 		return S3Location{}, ErrBadS3Location
 	}
+	if loc.Virtual && strings.Contains(loc.Bucket, ".") && loc.Endpoint.Scheme == "https" {
+		return S3Location{}, ErrBadS3Location
+	}
+	if loc.Endpoint.Scheme == "http" && !loopbackHost(hostOnly(loc.Host())) {
+		return S3Location{}, ErrInsecureMailbox // plain http only to the loopback host requests really go to
+	}
 	return loc, nil
+}
+
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
 }
 
 // Host is the host requests go to.
@@ -155,8 +171,7 @@ func OpenS3(raw string, creds S3Credentials, o S3Options) (*S3, error) {
 	if !creds.Valid() {
 		return nil, ErrNoS3Credentials
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
-		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second}}
+	client := &http.Client{Transport: defaultTransport()}
 	if o.Client != nil {
 		copied := *o.Client
 		client = &copied
@@ -204,12 +219,29 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 		return "", ErrBadName
 	}
 	name := Name(blob)
-	status, _, err := s.do(ctx, http.MethodPut, s.target(s.key(group, name), ""), blob, 4<<10)
+	target := s.target(s.key(group, name), "")
+	// A blob is named by its content, so one already there is this one: checked, never written again, which
+	// on a versioned bucket would keep a second copy. If-None-Match covers a write racing this check.
+	if status, _, err := s.do(ctx, http.MethodHead, target, nil, 0, nil); err == nil && status == http.StatusOK {
+		return s.present(ctx, group, name)
+	}
+	status, _, err := s.do(ctx, http.MethodPut, target, blob, 4<<10, http.Header{"If-None-Match": {"*"}})
 	if err != nil {
 		return "", err
 	}
-	if status != http.StatusOK {
-		return "", s3Error(status)
+	switch status {
+	case http.StatusOK:
+		return name, nil
+	case http.StatusPreconditionFailed:
+		return s.present(ctx, group, name)
+	}
+	return "", s3Error(status)
+}
+
+// present confirms the object under a blob's name holds that blob.
+func (s *S3) present(ctx context.Context, group, name string) (string, error) {
+	if _, err := s.Get(ctx, group, name); err != nil {
+		return "", err
 	}
 	return name, nil
 }
@@ -236,7 +268,7 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 		if token != "" {
 			q["continuation-token"] = token
 		}
-		status, data, err := s.do(ctx, http.MethodGet, s.target("", awsQuery(q)), nil, 16<<20)
+		status, data, err := s.do(ctx, http.MethodGet, s.target("", awsQuery(q)), nil, 16<<20, nil)
 		if err != nil {
 			return nil, "", err
 		}
@@ -252,9 +284,12 @@ func (s *S3) List(ctx context.Context, group, _ string) ([]string, string, error
 				names = append(names, name)
 			}
 		}
-		if !page.IsTruncated || page.NextContinuationToken == "" {
+		if !page.IsTruncated {
 			slices.Sort(names)
 			return slices.Compact(names), "", nil
+		}
+		if page.NextContinuationToken == "" {
+			return nil, "", errors.New("mailbox: the bucket cut its listing short without saying where it goes on")
 		}
 		token = page.NextContinuationToken
 	}
@@ -265,7 +300,7 @@ func (s *S3) Get(ctx context.Context, group, name string) ([]byte, error) {
 	if !ValidName(group) || !ValidName(name) {
 		return nil, ErrBadName
 	}
-	status, data, err := s.do(ctx, http.MethodGet, s.target(s.key(group, name), ""), nil, MaxBlob+1)
+	status, data, err := s.do(ctx, http.MethodGet, s.target(s.key(group, name), ""), nil, MaxBlob+1, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +320,7 @@ func (s *S3) DeleteGroup(ctx context.Context, group string) error {
 		return err
 	}
 	for _, n := range names {
-		status, _, err := s.do(ctx, http.MethodDelete, s.target(s.key(group, n), ""), nil, 4<<10)
+		status, _, err := s.do(ctx, http.MethodDelete, s.target(s.key(group, n), ""), nil, 4<<10, nil)
 		if err != nil {
 			return err
 		}
@@ -311,7 +346,7 @@ func s3Error(status int) error {
 	return fmt.Errorf("mailbox: the bucket answered HTTP %d", status)
 }
 
-func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, limit int64) (int, []byte, error) {
+func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, limit int64, extra http.Header) (int, []byte, error) {
 	var lastErr error
 	for attempt := range remoteAttempts {
 		if attempt > 0 {
@@ -319,14 +354,14 @@ func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, lim
 				return 0, nil, err
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 		if err != nil {
 			return 0, nil, err
 		}
 		req.URL = u
-		req.ContentLength = int64(len(body))
-		if body == nil {
-			req.Body, req.GetBody, req.ContentLength = http.NoBody, nil, 0
+		nonReplayable(req, body)
+		for k, vs := range extra {
+			req.Header[k] = vs
 		}
 		SignS3Request(req, BodyHash(body), s.creds, s.loc.Region, s.now())
 		resp, err := s.client.Do(req)
@@ -334,13 +369,13 @@ func (s *S3) do(ctx context.Context, method string, u *url.URL, body []byte, lim
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
 			}
-			lastErr = fmt.Errorf("mailbox: %w", scrubURL(err))
+			lastErr = transportError(err)
 			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		_ = resp.Body.Close()
 		if err != nil {
-			lastErr = fmt.Errorf("mailbox: %w", scrubURL(err))
+			lastErr = transportError(err)
 			continue
 		}
 		if retryable(resp.StatusCode) {

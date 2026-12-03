@@ -90,8 +90,7 @@ func OpenRemote(raw string, o RemoteOptions) (*Remote, error) {
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
-		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second}}
+	client := &http.Client{Transport: defaultTransport()}
 	if o.Client != nil {
 		copied := *o.Client
 		client = &copied
@@ -104,6 +103,22 @@ func OpenRemote(raw string, o RemoteOptions) (*Remote, error) {
 		o.Random = rand.Reader
 	}
 	return &Remote{base: u, client: client, setup: o.Setup, now: o.Now, random: o.Random}, nil
+}
+
+// environmentProxy is the HTTPS_PROXY and NO_PROXY the environment names.
+var environmentProxy = http.ProxyFromEnvironment
+
+// mailboxProxy sends https through the environment's proxy as provider calls go, and plain http (loopback
+// only) never through one.
+func mailboxProxy(req *http.Request) (*url.URL, error) {
+	if req.URL.Scheme != "https" {
+		return nil, nil
+	}
+	return environmentProxy(req)
+}
+
+func defaultTransport() *http.Transport {
+	return &http.Transport{Proxy: mailboxProxy, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second}
 }
 
 func loopbackHost(host string) bool {
@@ -281,13 +296,13 @@ func (r *Remote) do(ctx context.Context, method, path, query string, body []byte
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
 			}
-			lastErr = fmt.Errorf("mailbox: %w", scrubURL(err))
+			lastErr = transportError(err)
 			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		_ = resp.Body.Close()
 		if err != nil {
-			lastErr = fmt.Errorf("mailbox: %w", scrubURL(err))
+			lastErr = transportError(err)
 			continue
 		}
 		if retryable(resp.StatusCode) {
@@ -303,10 +318,11 @@ func (r *Remote) request(ctx context.Context, method, path, query string, body [
 	u := *r.base
 	u.Path = r.base.Path + path
 	u.RawQuery = query
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
+	nonReplayable(req, body)
 	var creds Credentials
 	if r.creds != nil {
 		if creds, err = r.creds(ctx); err != nil {
@@ -340,17 +356,27 @@ func (r *Remote) request(ctx context.Context, method, path, query string, body [
 	return req, nil
 }
 
-// scrubURL drops the URL from a transport error; the address is the user's own, but errors stay short.
-func scrubURL(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return ue.Err
-	}
+// nonReplayable gives req a body the transport cannot rewind, so it never sends a signed request twice on
+// its own (it replays a GET it can rewind when a reused connection drops); each retry here is signed afresh.
+func nonReplayable(req *http.Request, body []byte) {
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.GetBody = nil
+	req.ContentLength = int64(len(body))
+}
+
+var (
+	errTimedOut       = errors.New("mailbox: the mailbox did not answer in time")
+	errConnectionLost = errors.New("mailbox: the connection to the mailbox failed")
+)
+
+// transportError says what went wrong without a word the server sent: a malformed answer or redirect can
+// echo anything, a key included.
+func transportError(err error) error {
 	var ne net.Error
-	if errors.As(err, &ne) {
-		return ne
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errTimedOut
 	}
-	return err
+	return errConnectionLost
 }
 
 func pause(ctx context.Context, d time.Duration) error {

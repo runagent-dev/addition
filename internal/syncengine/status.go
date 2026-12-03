@@ -59,6 +59,9 @@ type Status struct {
 	Removals []Removal `json:"removals"`
 	// Moved is where the group moved, once it did.
 	Moved *membership.Moved `json:"moved,omitempty"`
+	// LeftBehind counts ops of other devices from a group this vault moved from that the new group does not
+	// carry: kept on this device, no longer applied.
+	LeftBehind int `json:"left_behind,omitempty"`
 	// MovePending is a mailbox move this device left unfinished.
 	MovePending string `json:"move_pending,omitempty"`
 }
@@ -118,7 +121,7 @@ func (e *Engine) Readable(ctx context.Context, r Removal) (Readable, error) {
 		return out, err
 	}
 	for _, c := range held {
-		if c.header.Epoch > r.Held && !slices.Contains(r.Devices, c.header.Device) {
+		if c.header.Group != r.change.Group || c.header.Epoch > r.Held && !slices.Contains(r.Devices, c.header.Device) {
 			continue
 		}
 		switch {
@@ -150,6 +153,11 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 		Takeovers: head.Takeover, Halted: res.Halt != nil, Removed: []string{}, Misbehaving: []string{}, Exposed: []Exposure{}, Removals: removalsOf(res)}
 	st.Role = roleOf(head, id.device.ID, cfg)
 	st.Moved = head.Moved
+	var left []leftBehind
+	if _, err := getJSON(ctx, e.store, keyLeftBehind, &left); err != nil {
+		return st, err
+	}
+	st.LeftBehind = len(left)
 	if plan, found, err := loadMovePlan(ctx, e.store); err != nil {
 		return st, err
 	} else if found {

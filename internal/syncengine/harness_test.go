@@ -58,6 +58,10 @@ type adversary struct {
 	lostAcks int
 	reverse  bool
 	failPuts bool
+	// failGets makes every Get fail as an unreachable mailbox would.
+	failGets bool
+	// onPut runs before each Put; an error fails it.
+	onPut func(blob []byte) error
 }
 
 func (a *adversary) List(ctx context.Context, group, cursor string) ([]string, string, error) {
@@ -77,7 +81,11 @@ func (a *adversary) List(ctx context.Context, group, cursor string) ([]string, s
 func (a *adversary) Get(ctx context.Context, group, name string) ([]byte, error) {
 	a.mu.Lock()
 	hidden := a.hidden[name] || a.hideAll
+	failing := a.failGets
 	a.mu.Unlock()
+	if failing {
+		return nil, errors.New("the mailbox stopped answering")
+	}
 	if hidden {
 		return nil, mailbox.ErrNotFound
 	}
@@ -86,10 +94,15 @@ func (a *adversary) Get(ctx context.Context, group, name string) ([]byte, error)
 
 func (a *adversary) Put(ctx context.Context, group string, blob []byte) (string, error) {
 	a.mu.Lock()
-	fail := a.failPuts
+	fail, onPut := a.failPuts, a.onPut
 	a.mu.Unlock()
 	if fail {
 		return "", errors.New("the mailbox refused the write")
+	}
+	if onPut != nil {
+		if err := onPut(blob); err != nil {
+			return "", err
+		}
 	}
 	name, err := a.Mailbox.Put(ctx, group, blob)
 	a.mu.Lock()

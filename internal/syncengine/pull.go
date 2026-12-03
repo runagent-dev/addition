@@ -93,6 +93,9 @@ func (e *Engine) pull(ctx context.Context, cfg Config, keysFor func(membership.R
 	if err := e.republishFormer(ctx, res); err != nil {
 		return report, err
 	}
+	if err := e.retireLeftGroups(ctx, res); err != nil {
+		return report, err
+	}
 	if err := e.noteExposure(ctx, res, seenCandidates(res, keysFor(res), ops)...); err != nil {
 		return report, err
 	}
@@ -320,8 +323,8 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 		}
 		return wait, nil
 	}
-	if st.Seq != h.MSeq || st.Epoch != h.Epoch || !st.Confirmed(h.Device) {
-		return refuse, nil
+	if st.Seq != h.MSeq || st.Epoch != h.Epoch || !st.Confirmed(h.Device) || st.Moved != nil {
+		return refuse, nil // a group that moved takes no op sealed on its move
 	}
 	gk, ok := keys[h.Epoch]
 	if !ok {

@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
+	"time"
 
 	"github.com/runagent-dev/addition/internal/mailbox"
 	"github.com/runagent-dev/addition/internal/membership"
@@ -21,6 +24,8 @@ var (
 	// ErrMoveSuperseded is a move whose moved change the old group's line no longer holds (a takeover won).
 	ErrMoveSuperseded = errors.New("the old group changed under the move (a takeover?); undo it with `addition sync move --abandon`")
 	ErrMoved          = errors.New("this group moved to another mailbox; rejoin it: `addition sync invite` and `addition sync approve` on the primary, `addition sync join` here")
+	// ErrMoveBusy is a second `sync move` on this device while one runs.
+	ErrMoveBusy = errors.New("another `addition sync move` is running on this device; wait for it, then run this again")
 )
 
 // Moved is a finished move: the new group and where it lives.
@@ -43,6 +48,8 @@ type movePlan struct {
 	Exchange  []byte `json:"x25519"`
 	Seed      []byte `json:"ed25519_seed"`
 	Published bool   `json:"published"`
+	// Switched is set once this vault follows the new group; the plan stays until its seed is uploaded.
+	Switched bool `json:"switched,omitempty"`
 }
 
 func (p movePlan) identity() (vault.Device, vault.DeviceKeys, error) {
@@ -69,6 +76,42 @@ func loadMovePlan(ctx context.Context, s valueStore) (movePlan, bool, error) {
 	var p movePlan
 	found, err := getJSON(ctx, s, keyMove, &p)
 	return p, found, err
+}
+
+type moveLock struct {
+	Nonce string    `json:"nonce"`
+	At    time.Time `json:"at"`
+}
+
+// lockMove takes this vault's one move lock under the writer lock, so a resume and an abandon of one move
+// never run at once; it lapses after claimLifetime, should a run die holding it.
+func (e *Engine) lockMove(ctx context.Context) (func(), error) {
+	raw := make([]byte, 16)
+	if _, err := io.ReadFull(e.random, raw); err != nil {
+		return nil, err
+	}
+	nonce := hex.EncodeToString(raw)
+	err := e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		var held moveLock
+		if ok, err := getJSON(ctx, tx, keyMoveLock, &held); err != nil {
+			return err
+		} else if ok && e.now().Sub(held.At) < claimLifetime {
+			return ErrMoveBusy
+		}
+		return putJSON(ctx, tx, keyMoveLock, moveLock{Nonce: nonce, At: e.now().UTC()})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		_ = e.store.WithImmediateTx(context.WithoutCancel(ctx), func(tx *vault.Tx) error {
+			var held moveLock
+			if ok, err := getJSON(ctx, tx, keyMoveLock, &held); err != nil || !ok || held.Nonce != nonce {
+				return err
+			}
+			return tx.DeleteSyncValue(ctx, keyMoveLock)
+		})
+	}, nil
 }
 
 // PendingMove is the destination of a move this device left unfinished.
@@ -100,6 +143,11 @@ func (e *Engine) Move(ctx context.Context, to mailbox.Mailbox, location string, 
 	if _, _, _, err := e.asPrimary(ctx); err != nil {
 		return Moved{}, err
 	}
+	unlock, err := e.lockMove(ctx)
+	if err != nil {
+		return Moved{}, err
+	}
+	defer unlock()
 	if _, err := e.Sync(ctx); err != nil {
 		return Moved{}, err
 	}
@@ -157,6 +205,11 @@ func (e *Engine) Move(ctx context.Context, to mailbox.Mailbox, location string, 
 
 // ResumeMove finishes a move an earlier run left unfinished.
 func (e *Engine) ResumeMove(ctx context.Context, to mailbox.Mailbox) (Moved, error) {
+	unlock, err := e.lockMove(ctx)
+	if err != nil {
+		return Moved{}, err
+	}
+	defer unlock()
 	plan, found, err := loadMovePlan(ctx, e.store)
 	if err != nil {
 		return Moved{}, err
@@ -164,7 +217,7 @@ func (e *Engine) ResumeMove(ctx context.Context, to mailbox.Mailbox) (Moved, err
 	if !found {
 		return Moved{}, ErrNoMove
 	}
-	if !plan.Published {
+	if !plan.Published && !plan.Switched {
 		if _, err := e.Pull(ctx); err != nil { // what the old group took meanwhile goes into the seed
 			return Moved{}, err
 		}
@@ -175,6 +228,11 @@ func (e *Engine) ResumeMove(ctx context.Context, to mailbox.Mailbox) (Moved, err
 // AbandonMove undoes a move whose moved change is not out: the new group is deleted from its mailbox and
 // the old group stays as it was.
 func (e *Engine) AbandonMove(ctx context.Context, to mailbox.Mailbox) error {
+	unlock, err := e.lockMove(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	plan, found, err := loadMovePlan(ctx, e.store)
 	if err != nil {
 		return err
@@ -182,15 +240,14 @@ func (e *Engine) AbandonMove(ctx context.Context, to mailbox.Mailbox) error {
 	if !found {
 		return ErrNoMove
 	}
-	if plan.Published {
+	if plan.Published || plan.Switched {
 		return ErrMovePublished
 	}
-	_, res, _, err := e.current(ctx)
-	if err != nil {
+	if published, err := e.moveIsOut(ctx, plan); err != nil || published {
+		if err == nil {
+			err = ErrMovePublished
+		}
 		return err
-	}
-	if m := res.Head().Moved; m != nil && m.Group == plan.Group {
-		return ErrMovePublished
 	}
 	if a, ok := to.(mailbox.Authenticated); ok {
 		a.UseCredentials(plan.credentials)
@@ -203,11 +260,36 @@ func (e *Engine) AbandonMove(ctx context.Context, to mailbox.Mailbox) error {
 	return e.store.DeleteSyncValue(ctx, keyMove)
 }
 
+// moveIsOut reads the old mailbox for the moved change: published only once a fetch of it succeeded, unknown
+// (an error, never a "no") when the mailbox could not be read.
+func (e *Engine) moveIsOut(ctx context.Context, plan movePlan) (bool, error) {
+	moved, err := membership.Parse(plan.Moved)
+	if err != nil {
+		return false, err
+	}
+	names, _, err := e.box.List(ctx, plan.OldGroup, "")
+	if err != nil {
+		return false, err
+	}
+	if slices.Contains(names, mailbox.Name(ChangeBlob(moved))) {
+		if _, err := e.box.Get(ctx, plan.OldGroup, mailbox.Name(ChangeBlob(moved))); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	_, res, _, err := e.current(ctx)
+	if err != nil {
+		return false, err
+	}
+	m := res.Head().Moved
+	return m != nil && m.Group == plan.Group, nil
+}
+
 func (e *Engine) finishMove(ctx context.Context, to mailbox.Mailbox, plan movePlan) (Moved, error) {
-	if a, ok := to.(mailbox.Authenticated); ok {
+	if a, ok := to.(mailbox.Authenticated); ok && !plan.Switched {
 		a.UseCredentials(plan.credentials)
 	}
-	if !plan.Published {
+	if !plan.Published && !plan.Switched {
 		if err := e.publishMove(ctx, to, plan); err != nil {
 			return Moved{}, err
 		}
@@ -216,15 +298,23 @@ func (e *Engine) finishMove(ctx context.Context, to mailbox.Mailbox, plan movePl
 			return Moved{}, err
 		}
 	}
-	if err := e.switchToMoved(ctx, plan); err != nil {
-		return Moved{}, err
+	if !plan.Switched {
+		if err := e.switchToMoved(ctx, plan); err != nil {
+			return Moved{}, err
+		}
 	}
 	e.box = to
 	if a, ok := to.(mailbox.Authenticated); ok {
 		a.UseCredentials(e.credentials)
 	}
 	pushed, err := e.Push(ctx)
-	return Moved{Group: plan.Group, Mailbox: plan.Location, Device: plan.Device, Pushed: pushed}, err
+	if err != nil {
+		return Moved{}, err // the plan stays: --resume uploads the rest of the seed
+	}
+	if err := e.store.DeleteSyncValue(ctx, keyMove); err != nil {
+		return Moved{}, err
+	}
+	return Moved{Group: plan.Group, Mailbox: plan.Location, Device: plan.Device, Pushed: pushed}, nil
 }
 
 // publishMove puts the new group's create in its mailbox, then the moved change in the old one.
@@ -320,6 +410,99 @@ func (e *Engine) switchToMoved(ctx context.Context, plan movePlan) error {
 		if err := saveChain(ctx, tx, []membership.Change{create}, plan.Group); err != nil {
 			return err
 		}
-		return tx.DeleteSyncValue(ctx, keyMove)
+		plan.Switched, plan.Published = true, true
+		return putJSON(ctx, tx, keyMove, plan)
+	})
+}
+
+// ReadyToRejoin reports whether this device may ask to join again: its group moved or removed it. What
+// this device already knows settles it without the mailbox, which a join that rotated this device's keys
+// halfway may no longer let it read.
+func (e *Engine) ReadyToRejoin(ctx context.Context) (bool, error) {
+	if st, err := e.Status(ctx); err != nil || st.Role == RoleRemoved || st.Role == RoleMoved {
+		return err == nil, err
+	}
+	if _, err := e.Pull(ctx); err != nil { // the mailbox, not the cached chain, says whether this device was removed
+		return false, err
+	}
+	st, err := e.Status(ctx)
+	return st.Role == RoleRemoved || st.Role == RoleMoved, err
+}
+
+// leftBehind is an op another device wrote in a group this vault moved from that the new group does not
+// carry: kept sealed on this device, no longer applied. Its writer re-publishes it when it rejoins.
+type leftBehind struct {
+	Group  string       `json:"group"`
+	Device string       `json:"device"`
+	Seq    int64        `json:"seq"`
+	Body   vault.OpBody `json:"body"`
+}
+
+// retireLeftGroups, once this device is a confirmed member, takes out of the log every op other devices
+// wrote in a group it moved from: the new group's own ops (the seed included) are what counts now. Those
+// the new group does not carry are kept aside, and status counts them.
+func (e *Engine) retireLeftGroups(ctx context.Context, res membership.Resolution) error {
+	head := res.Head()
+	return e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		own, err := ownIDs(ctx, tx)
+		if err != nil {
+			return err
+		}
+		me, err := tx.DeviceID(ctx)
+		if err != nil || !head.Confirmed(me) {
+			return err
+		}
+		latest, err := tx.LatestSyncHeaders(ctx)
+		if err != nil {
+			return err
+		}
+		retiring := map[string]string{}
+		for _, l := range latest {
+			if own[l.Device] {
+				continue
+			}
+			if h, err := parseStoredHeader(l); err == nil && h.Header.Group != head.Group {
+				retiring[l.Device] = h.Header.Group
+			}
+		}
+		if len(retiring) == 0 {
+			return nil
+		}
+		ops, err := tx.Ops(ctx)
+		if err != nil {
+			return err
+		}
+		carried := map[string]bool{}
+		for _, op := range ops {
+			if _, gone := retiring[op.Author]; !gone {
+				key, _ := json.Marshal(op.Body)
+				carried[string(key)] = true
+			}
+		}
+		var left []leftBehind
+		if _, err := getJSON(ctx, tx, keyLeftBehind, &left); err != nil {
+			return err
+		}
+		for _, op := range ops {
+			group, gone := retiring[op.Author]
+			if !gone {
+				continue
+			}
+			if key, _ := json.Marshal(op.Body); !carried[string(key)] {
+				left = append(left, leftBehind{Group: group, Device: op.Author, Seq: op.Seq, Body: op.Body})
+			}
+		}
+		for device := range retiring {
+			if _, err := tx.DropOps(ctx, device, func(int64) bool { return true }); err != nil {
+				return err
+			}
+			if err := tx.DropSyncHeaders(ctx, device, 1); err != nil {
+				return err
+			}
+		}
+		if err := putJSON(ctx, tx, keyLeftBehind, left); err != nil {
+			return err
+		}
+		return tx.Rebuild(ctx)
 	})
 }
