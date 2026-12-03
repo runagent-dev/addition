@@ -81,8 +81,10 @@ type rotationTarget struct {
 	ClientOps  []syncengine.OpRef     `json:"client_ops,omitempty"`
 	Home       bool                   `json:"home,omitempty"`
 	Revoking   []revokingConnectionID `json:"revoking,omitempty"`
-	// Sent records that a revocation request of this item returned, whatever it answered.
+	// Sent records that the provider confirmed this item's revocation, before revoked is committed.
 	Sent bool `json:"sent,omitempty"`
+	// HadRefresh records that the revoked credential had a refresh token: its reconnect must bring a new one.
+	HadRefresh bool `json:"had_refresh,omitempty"`
 }
 
 // revokingConnectionID is a connection a revocation in flight reaches: the item's own or a grant sibling's.
@@ -200,7 +202,7 @@ func exposureList(ctx context.Context, c *catalog.Catalog, st *vault.Store, remo
 // accountStep is the step for one connection the history holds; cred is its stored credential, if stored.
 func accountStep(p *catalog.Provider, h vault.HistoryEntry, stored, homedThere bool, cred vault.Credential) ExposureStep {
 	ref := h.Provider + ":" + h.Alias
-	reconnect := "`addition connect " + h.Provider + " --as " + h.Alias + "`"
+	reconnect := "`" + reconnectCommand(p, vault.Account{Provider: h.Provider, Alias: h.Alias}, h.Kind) + "`"
 	step := ExposureStep{Account: ref}
 	revocable := p != nil && p.OAuth2 != nil && p.OAuth2.RevokeURL != "" && p.OAuth2.RevocableToken(cred.AccessToken, cred.RefreshToken) != ""
 	switch {
@@ -451,7 +453,7 @@ func updateRotationPlan(ctx context.Context, st *vault.Store, change func(*vault
 func newRotationEntry(step ExposureStep) rotationEntry {
 	sum := sha256.Sum256([]byte(step.target.Key))
 	return rotationEntry{Target: step.target, RotationItem: RotationItem{
-		ID: hex.EncodeToString(sum[:4]), Account: step.Account, Client: step.Client, ClientID: step.ClientID, Identity: step.Identity,
+		ID: hex.EncodeToString(sum[:]), Account: step.Account, Client: step.Client, ClientID: step.ClientID, Identity: step.Identity,
 		Action: step.Action, URL: step.URL, Step: step.Step, State: rotationPending}}
 }
 
@@ -856,35 +858,49 @@ func (w *rotationWalk) perform(ctx context.Context, it rotationEntry) error {
 }
 
 // offerClientAdd adds the rotated client from its file, only for the root's current client: a retired one is
-// rotated or deleted in the console and nothing here uses it. A file of another client id replaces the current
-// client only on a typed yes.
+// rotated or deleted in the console and nothing here uses it. The file is read once; a file of another client id
+// replaces the current client only on a typed yes; and the write goes ahead only if the root's client is still the
+// one checked, else the person is asked again.
 func (w *rotationWalk) offerClientAdd(ctx context.Context, it rotationEntry) error {
-	current, err := w.st.GetOAuthClient(ctx, it.Client)
-	if errors.Is(err, vault.ErrNotFound) || err == nil && current.ClientID != it.ClientID {
-		w.say("  This client is no longer the one %s uses; nothing to add here.\n", it.Client)
-		return nil
-	}
-	if err != nil {
-		return vaultError(err)
-	}
-	path, ok := w.askExact("Path to the new client_secret.json to add it now (empty if it was added elsewhere): ")
-	if !ok || path == "" {
-		return nil
-	}
-	file := ClientFile{Name: path, Read: func() ([]byte, error) { return os.ReadFile(path) }}
-	client, err := readDesktopClient(file)
-	if err != nil {
-		w.say("  Not added: %s\n", message(err))
-		return nil
-	}
-	if client.ClientID != it.ClientID {
-		w.say("  That file holds another client (%s); adding it replaces %s for %s.\n", client.ClientID, it.ClientID, it.Client)
-		if !w.typedYes("Type yes to replace the client: ") {
+	for attempt := 0; attempt < 3; attempt++ {
+		current, err := w.st.GetOAuthClient(ctx, it.Client)
+		if errors.Is(err, vault.ErrNotFound) || err == nil && current.ClientID != it.ClientID {
+			w.say("  This client is no longer the one %s uses; nothing to add here.\n", it.Client)
 			return nil
 		}
-	}
-	if _, err := w.s.AddClient(ctx, it.Client, file); err != nil {
-		w.say("  Not added: %s\n", message(err))
+		if err != nil {
+			return vaultError(err)
+		}
+		path, ok := w.askExact("Path to the new client_secret.json to add it now (empty if it was added elsewhere): ")
+		if !ok || path == "" {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		file := ClientFile{Name: path, Read: func() ([]byte, error) { return data, readErr }}
+		client, err := readDesktopClient(file)
+		if err != nil {
+			w.say("  Not added: %s\n", message(err))
+			return nil
+		}
+		if client.ClientID != it.ClientID {
+			w.say("  That file holds another client (%s); adding it replaces %s for %s.\n", client.ClientID, it.ClientID, it.Client)
+			if !w.typedYes("Type yes to replace the client: ") {
+				return nil
+			}
+		}
+		if w.s.d.BeforeRotationClientAdd != nil {
+			w.s.d.BeforeRotationClientAdd()
+		}
+		_, err = w.s.addClient(ctx, it.Client, file, current.ClientID)
+		var e *Error
+		if errors.As(err, &e) && e.Code == "client-changed" {
+			w.say("  The %s client changed meanwhile; check it again.\n", it.Client)
+			continue
+		}
+		if err != nil {
+			w.say("  Not added: %s\n", message(err))
+		}
+		return nil
 	}
 	return nil
 }
@@ -1031,7 +1047,8 @@ func (w *rotationWalk) markRevoking(ctx context.Context, it rotationEntry, acct 
 			return false, errPlanChanged
 		}
 		item.State, item.Target.Revoking, item.Target.Sent = rotationRevoking, reach, false
-		return true, nil
+		item.Target.HadRefresh = cred.RefreshToken != ""
+		return true, lockRecords(ctx, tx, reach)
 	})
 	if err == nil {
 		w.plan = plan
@@ -1039,15 +1056,26 @@ func (w *rotationWalk) markRevoking(ctx context.Context, it rotationEntry, acct 
 	return err
 }
 
-// unrevoked puts an item whose revocation did not happen back to pending.
+// lockRecords keeps every account the revocation reaches from getting a new credential here until it settles.
+func lockRecords(ctx context.Context, tx *vault.Tx, reach []revokingConnectionID) error {
+	var records []string
+	for _, r := range reach {
+		records = append(records, r.Record)
+	}
+	return tx.SetRevokeLock(ctx, records)
+}
+
+// unrevoked puts an item whose revocation did not happen back to pending, with no sent marker, and lets its
+// accounts be connected again.
 func (w *rotationWalk) unrevoked(ctx context.Context, id string) error {
-	plan, err := updateRotationPlan(ctx, w.st, func(_ *vault.Tx, p *rotationPlan) (bool, error) {
+	ctx = context.WithoutCancel(ctx) // it records that nothing was revoked, whatever stopped the run
+	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		it := p.find(id)
 		if it == nil || it.State != rotationRevoking {
 			return false, nil
 		}
 		it.State, it.Target.Revoking, it.Target.Sent = rotationPending, nil, false
-		return true, nil
+		return true, tx.ClearRevokeLock(ctx)
 	})
 	if err == nil {
 		w.plan = plan
@@ -1066,6 +1094,22 @@ func (w *rotationWalk) resumeRevoke(ctx context.Context, it rotationEntry) (bool
 	p, _ := w.c.Provider(it.Target.Provider)
 	if planned && p != nil && p.OAuth2 != nil {
 		if token := p.OAuth2.RevocableToken(cred.AccessToken, cred.RefreshToken); token != "" {
+			acct, _, _, err := w.planned(ctx, it)
+			if err != nil {
+				return false, err
+			}
+			reach, err := w.reachOf(ctx, it, acct, cred)
+			if err != nil {
+				return false, err
+			}
+			if !sameReach(reach, it.Target.Revoking) { // the grant changed since it was confirmed: confirm it again
+				w.say("  The accounts under this grant changed since it was confirmed.\n")
+				if err := w.unrevoked(ctx, it.ID); err != nil {
+					return false, err
+				}
+				it.State = rotationPending
+				return w.revoke(ctx, it)
+			}
 			return w.send(ctx, it, p, token, it.Target.Revoking)
 		}
 	}
@@ -1092,16 +1136,22 @@ func (w *rotationWalk) send(ctx context.Context, it rotationEntry, p *catalog.Pr
 	if w.s.d.AfterRotationRevoke != nil {
 		w.s.d.AfterRotationRevoke()
 	}
+	if !oauth.Revoked(err) {
+		if unErr := w.unrevoked(ctx, it.ID); unErr != nil {
+			return false, unErr
+		}
+		if ctx.Err() != nil {
+			return false, interrupted()
+		}
+		w.failed++
+		w.say("  Not revoked: %s\n", message(oauthError(err)))
+		return false, nil
+	}
 	if markErr := w.markSent(context.WithoutCancel(ctx), it.ID); markErr != nil {
 		return false, markErr
 	}
 	if ctx.Err() != nil {
 		return false, interrupted()
-	}
-	if !oauth.Revoked(err) {
-		w.failed++
-		w.say("  Not revoked: %s\n", message(oauthError(err)))
-		return false, w.unrevoked(ctx, it.ID)
 	}
 	w.say("  Revoked %s.\n", it.Account)
 	return true, w.commitRevoked(ctx, it, reach)
@@ -1128,6 +1178,9 @@ func (w *rotationWalk) markSent(ctx context.Context, id string) error {
 func (w *rotationWalk) commitRevoked(ctx context.Context, it rotationEntry, reach []revokingConnectionID) error {
 	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
 		ctx := tx.Settle(ctx)
+		if err := tx.ClearRevokeLock(ctx); err != nil {
+			return false, err
+		}
 		if item := p.find(it.ID); item != nil && rotationRank[item.State] < rotationRank[rotationRevoked] {
 			item.State = rotationRevoked
 		}
@@ -1168,31 +1221,52 @@ func (w *rotationWalk) commitRevoked(ctx context.Context, it rotationEntry, reac
 func reconnectEntry(acct vault.Account, key string) rotationEntry {
 	ref := accountName(acct)
 	entry := newRotationEntry(ExposureStep{Account: ref, Identity: acct.Identity, Action: ActionReconnect,
-		Step:   "a grant revocation signed it out: reconnect with `addition connect " + acct.Provider + " --as " + acct.Alias + "`",
+		Step:   "a revocation signed it out: reconnect with `" + reconnectCommand(nil, acct, vault.KindOAuth2) + "`",
 		target: rotationTarget{Key: key, Provider: acct.Provider, Alias: acct.Alias, Record: acct.RecordID, Connection: acct.ConnectionID}})
 	entry.State = rotationRevoked
 	return entry
 }
 
 // revokeOldHome revokes the refresh token this device kept before the account's home moved. Under the writer
-// lock it checks the token is still kept and superseded and marks it revoking, so no rebuild hands it back while
-// the request is out; afterwards it drops it, and if the move was voided meanwhile the account here needs a reconnect.
+// lock it checks the token is still kept and superseded, and that its connection is not homed here again (a
+// voided move hands the token back instead), and marks it revoking, so no rebuild hands it back while the request
+// is out. A failed request takes the mark back and rebuilds, so a move voided meanwhile restores the token; a
+// revoked one is dropped, and only if its own connection is homed here again does that account need a reconnect.
 func (w *rotationWalk) revokeOldHome(ctx context.Context, it rotationEntry) error {
+	conn := it.Target.Connection
 	var kept vault.SupersededToken
-	err := w.setState(ctx, rotationRevoking, []string{it.ID}, func(tx *vault.Tx) error {
-		t, found, err := tx.MarkParkedRevoking(ctx, it.Target.Connection)
-		if err == nil && !found {
-			return errPlanChanged
+	undone := false
+	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+		item := p.find(it.ID)
+		if item == nil {
+			return false, nil
 		}
-		kept = t
-		return err
+		_, homeHere, err := connectionHomedHere(ctx, tx, it.Target.Record, conn)
+		if err != nil {
+			return false, err
+		}
+		if homeHere {
+			undone, item.State = true, rotationDone
+			return true, tx.RestoreParked(ctx, conn)
+		}
+		t, found, err := tx.MarkParkedRevoking(ctx, conn)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			undone, item.State = true, rotationDone
+			return true, nil
+		}
+		kept, item.State = t, rotationRevoking
+		return true, tx.SetRevokeLock(ctx, []string{t.Record})
 	})
-	if errors.Is(err, errPlanChanged) {
-		w.say("  The home move was undone, or the token is gone; nothing to revoke.\n")
-		return w.setState(ctx, rotationDone, []string{it.ID}, nil)
-	}
 	if err != nil {
 		return err
+	}
+	w.plan = plan
+	if undone {
+		w.say("  The home move was undone, or the token is gone; nothing to revoke.\n")
+		return nil
 	}
 	p, _ := w.c.Provider(kept.Provider)
 	revokeErr := oauth.ErrRevokeUnsupported
@@ -1200,29 +1274,45 @@ func (w *rotationWalk) revokeOldHome(ctx context.Context, it rotationEntry) erro
 		if w.s.d.BeforeRotationSend != nil {
 			w.s.d.BeforeRotationSend()
 		}
-		revokeErr = oauth.Revoke(ctx, w.s.d.HTTPClient, p, kept.Token)
-	}
-	if ctx.Err() != nil {
-		return interrupted()
+		if ctx.Err() == nil {
+			revokeErr = oauth.Revoke(ctx, w.s.d.HTTPClient, p, kept.Token)
+		}
 	}
 	if !oauth.Revoked(revokeErr) {
-		w.failed++
-		w.say("  Not revoked: %s\n", message(oauthError(revokeErr)))
-		if err := w.setState(ctx, rotationRevoking, nil, func(tx *vault.Tx) error { return tx.ClearParkedRevoking(ctx, it.Target.Connection) }); err != nil {
+		settled := context.WithoutCancel(ctx)
+		plan, err := updateRotationPlan(settled, w.st, func(tx *vault.Tx, p *rotationPlan) (bool, error) {
+			if item := p.find(it.ID); item != nil {
+				item.State = rotationPending
+			}
+			if err := tx.ClearRevokeLock(settled); err != nil {
+				return false, err
+			}
+			return true, tx.RestoreParked(settled, conn)
+		})
+		if err != nil {
 			return err
 		}
-		return w.unrevoked(ctx, it.ID)
+		w.plan = plan
+		if ctx.Err() != nil {
+			return interrupted()
+		}
+		w.failed++
+		w.say("  Not revoked: %s\n", message(oauthError(revokeErr)))
+		return nil
 	}
 	w.say("  Revoked the token this device kept.\n")
-	plan, err := updateRotationPlan(ctx, w.st, func(tx *vault.Tx, plan *rotationPlan) (bool, error) {
+	plan, err = updateRotationPlan(ctx, w.st, func(tx *vault.Tx, plan *rotationPlan) (bool, error) {
 		ctx := tx.Settle(ctx)
+		if err := tx.ClearRevokeLock(ctx); err != nil {
+			return false, err
+		}
 		if _, err := tx.DropSupersededRefreshToken(ctx, kept, true); err != nil {
 			return false, err
 		}
 		if item := plan.find(it.ID); item != nil {
 			item.State = rotationDone
 		}
-		acct, homeHere, err := accountHomedHere(ctx, tx, kept.Record)
+		acct, homeHere, err := connectionHomedHere(ctx, tx, kept.Record, kept.ConnectionID)
 		if err != nil || !homeHere {
 			return true, err
 		}
@@ -1244,14 +1334,15 @@ func (w *rotationWalk) revokeOldHome(ctx context.Context, it rotationEntry) erro
 	return err
 }
 
-// accountHomedHere finds the account of record and reports whether its refresh token's home is this device again.
-func accountHomedHere(ctx context.Context, tx *vault.Tx, record string) (vault.Account, bool, error) {
+// connectionHomedHere finds the account of record on connection and reports whether its refresh token's home is
+// this device: true only for that very connection, never a newer one under the same record.
+func connectionHomedHere(ctx context.Context, tx *vault.Tx, record, connection string) (vault.Account, bool, error) {
 	accounts, err := tx.ListAccounts(ctx, "")
 	if err != nil {
 		return vault.Account{}, false, err
 	}
 	for _, a := range accounts {
-		if a.RecordID != record {
+		if a.RecordID != record || a.ConnectionID != connection {
 			continue
 		}
 		cred, err := tx.GetCredential(ctx, a.ID)
@@ -1277,17 +1368,28 @@ func (w *rotationWalk) onPage(url, prompt string) bool {
 // reconnect connects the item's account again through the normal reconnect, on the planned connection: the
 // record, its subject and its scopes stay. Another device's reconnect meanwhile counts as done.
 func (w *rotationWalk) reconnect(ctx context.Context, it rotationEntry, method string) error {
+	if latest := w.plan.find(it.ID); latest != nil {
+		it = *latest // what the revocation recorded, such as whether a new refresh token is due
+	}
 	if it.Target.Alias == "" {
 		w.say("  Reconnect it yourself with `addition connect %s --as <alias>` if you use it.\n", it.Target.Provider)
 		return w.setState(ctx, rotationDone, []string{it.ID}, nil)
 	}
 	w.say("  Reconnecting %s:%s.\n", it.Target.Provider, it.Target.Alias)
 	_, err := w.s.Connect(ctx, ConnectOptions{App: it.Target.Provider, Alias: it.Target.Alias, Method: method, Notices: w.tty,
-		Expect: &ExpectedConnection{Record: it.Target.Record, Connection: it.Target.Connection}})
+		Expect: &ExpectedConnection{Record: it.Target.Record, Connection: it.Target.Connection}, RequireRefreshToken: it.Target.HadRefresh})
 	var e *Error
 	switch {
 	case errors.As(err, &e) && e.Code == "account-changed":
 		w.say("  It was reconnected or removed meanwhile; nothing more to do here.\n")
+	case errors.As(err, &e) && e.Code == "no-refresh-token":
+		page := ""
+		if p, ok := w.c.Provider(it.Target.Provider); ok {
+			page = appAccessPage(p)
+		}
+		w.say("  Not reconnected: the provider sent no new refresh token, and the revoked one is never reused. Remove the app's access %s so it asks for consent again, then run `addition sync rotate` again.\n",
+			where(page, "account page"))
+		return nil
 	case err != nil:
 		w.say("  Not reconnected: %s\n  Run `addition sync rotate` again to retry.\n", message(err))
 		return nil

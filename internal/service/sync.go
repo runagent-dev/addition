@@ -807,6 +807,21 @@ func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncRes
 			}
 		}
 	}
+	var itsExposures []syncengine.Exposure // what it wrote past its cutoff, or what was sealed late under its epochs
+	for _, x := range status.Exposed {
+		if slices.Contains(x.Removed, id) {
+			itsExposures = append(itsExposures, x)
+		}
+	}
+	exposed, err := exposedSteps(ctx, ss.catalog, ss.store, itsExposures)
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range exposed {
+		if !slices.ContainsFunc(steps, func(s ExposureStep) bool { return s.target.Key == x.target.Key }) {
+			steps = append(steps, x)
+		}
+	}
 	if _, err := refreshRotationPlan(ctx, ss.engine, ss.catalog, ss.store, status); err != nil {
 		return nil, err
 	}

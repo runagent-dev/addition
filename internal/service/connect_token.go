@@ -41,6 +41,9 @@ func (s *Service) connectWithToken(ctx context.Context, provider *catalog.Provid
 	if err := f.Expect.check(st.GetAccount(ctx, provider.ID, f.Alias)); err != nil {
 		return nil, err
 	}
+	if err := notRevoking(ctx, st, provider.ID, f.Alias); err != nil {
+		return nil, commitError(err)
+	}
 	token, err := s.readToken(ctx, provider, f)
 	if err != nil {
 		return nil, err
@@ -247,6 +250,9 @@ func storeTokenAccount(ctx context.Context, st *vault.Store, provider *catalog.P
 	result := ConnectResult{Provider: provider.ID, Alias: alias, Identity: who.Display, Scopes: []string{}, Method: catalog.MethodAPIKey}
 	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
 		if err := expect.check(tx.GetAccount(ctx, provider.ID, alias)); err != nil {
+			return err
+		}
+		if err := notRevoking(ctx, tx, provider.ID, alias); err != nil {
 			return err
 		}
 		acct, created, err := bindTokenAccount(ctx, tx, provider, alias, who)

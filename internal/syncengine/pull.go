@@ -352,6 +352,15 @@ func (e *Engine) judge(ctx context.Context, cfg Config, res membership.Resolutio
 			}
 			return err
 		}
+		if body.Kind == vault.OpConnection {
+			// A revocation in flight here reaches this account: a new credential for it waits until that settles.
+			if locked, err := tx.RevokeLocked(ctx, body.Record); err != nil || locked {
+				if err == nil {
+					err = errStale
+				}
+				return err
+			}
+		}
 		if err := tx.MergeOps(ctx, []vault.Op{op}, e.rotates); err != nil {
 			return err
 		}

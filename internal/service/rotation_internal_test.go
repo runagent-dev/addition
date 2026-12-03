@@ -107,3 +107,34 @@ func TestExposuresAreMatchedByConnectionNotRecord(t *testing.T) {
 		t.Errorf("two exposed connections of one record gave %d steps, %d items", len(steps), len(ids))
 	}
 }
+
+func TestItemIDsAreFullHashesOfTheirKeys(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 20000; i++ {
+		id := newRotationEntry(ExposureStep{target: rotationTarget{Key: accountKey("record", strings.Repeat("c", i%7)+string(rune('a'+i%26))+strings.Repeat("x", i/26))}}).ID
+		if len(id) != 64 {
+			t.Fatalf("id %q is not a full SHA-256", id)
+		}
+		if seen[id] {
+			t.Fatalf("two keys share the id %s", id)
+		}
+		seen[id] = true
+	}
+}
+
+// A page step's reconnect names the method when the account's is not the app's default.
+func TestPageStepsNameTheReconnectMethod(t *testing.T) {
+	c, st := exposureFixture(t)
+	ctx := context.Background()
+	acct, _ := st.CreateAccount(ctx, vault.Account{Provider: "github", Alias: "oauth", Identity: "o@example", Subject: "9"})
+	_ = st.PutCredential(ctx, acct.ID, vault.Credential{AccessToken: "gho_a"})
+	steps, err := exposureList(ctx, c, st, map[string]bool{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps {
+		if s.Account == "github:oauth" && !strings.Contains(s.Step, "addition connect github --as oauth --method oauth2") {
+			t.Errorf("github:oauth step = %q, want the OAuth method named", s.Step)
+		}
+	}
+}

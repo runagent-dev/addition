@@ -121,7 +121,8 @@ func TestRevokeTokenKindsAreDataAndDecideWhatIsSent(t *testing.T) {
 
 func TestRotationPagesMustBeOnPublicDNSNames(t *testing.T) {
 	for _, raw := range []string{"https://127.0.0.1/x", "https://[::1]/x", "https://localhost/x", "https://app.localhost/x",
-		"https://intranet/x", "https://exa_mple.com/x", "https://-bad.example/x", "https://10.0.0.1:8443/x"} {
+		"https://intranet/x", "https://exa_mple.com/x", "https://-bad.example/x", "https://10.0.0.1:8443/x",
+		"https://0x7f.1/x", "https://0177.0.0.1/x", "https://2130706433/x", "https://0x7f000001/x", "https://127.1/x", "https://a.0x7f/x"} {
 		if _, err := Load(providerFS(map[string]string{"base.yaml": baseProvider + "rotation:\n  app_access_url: \"" + raw + "\"\n"})); err == nil {
 			t.Errorf("%q was accepted", raw)
 		}

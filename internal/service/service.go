@@ -52,6 +52,8 @@ type Deps struct {
 	// BeforeRotationRevoke runs in `sync rotate` before it reads the connection it will revoke, BeforeRotationSend
 	// just before the request, and AfterRotationRevoke once the provider answered, before the answer is recorded.
 	BeforeRotationRevoke, BeforeRotationSend, AfterRotationRevoke func()
+	// BeforeRotationClientAdd runs in `sync rotate` once a client file was read and checked, before it is stored.
+	BeforeRotationClientAdd func()
 	// Caller reports who is running the command, for the call log; nil records nobody.
 	Caller func() Caller
 	// PollInterval is how often `log --follow` looks for new events.

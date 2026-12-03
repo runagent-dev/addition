@@ -118,8 +118,11 @@ func publicDNSName(host string) bool {
 		return false
 	}
 	labels := strings.Split(host, ".")
-	badLabel := func(l string) bool { return len(l) > 63 || !dnsLabel.MatchString(l) }
-	return !slices.ContainsFunc(labels, badLabel) && strings.Trim(labels[len(labels)-1], "0123456789") != ""
+	// Every label holds a letter and the top level is letters only, so no dotted, hex, octal or decimal IPv4 form passes.
+	badLabel := func(l string) bool {
+		return len(l) > 63 || !dnsLabel.MatchString(l) || !strings.ContainsAny(l, "abcdefghijklmnopqrstuvwxyz")
+	}
+	return !slices.ContainsFunc(labels, badLabel) && strings.Trim(labels[len(labels)-1], "abcdefghijklmnopqrstuvwxyz") == ""
 }
 
 // validateRotation checks the optional rotation mapping: provider pages a person is sent to.

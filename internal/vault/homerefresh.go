@@ -304,3 +304,40 @@ func (o ops) SupersededFor(ctx context.Context, connectionID string) (Superseded
 	}
 	return SupersededToken{ConnectionID: connectionID, Provider: p.Provider, Record: p.Record, Token: p.Token}, true, nil
 }
+
+// RestoreParked takes back MarkParkedRevoking and rebuilds, so a connection whose move was voided while its
+// revocation was pending gets its refresh token back.
+func (t *Tx) RestoreParked(ctx context.Context, connectionID string) error {
+	if err := t.ClearParkedRevoking(ctx, connectionID); err != nil {
+		return err
+	}
+	return t.rebuild(ctx)
+}
+
+// revokeLockKey holds the account records a revocation in flight reaches, on this device only.
+const revokeLockKey = "revoke-in-progress"
+
+// SetRevokeLock records the account records a revocation about to be sent reaches; nothing installs a new
+// credential for them here until ClearRevokeLock.
+func (o ops) SetRevokeLock(ctx context.Context, records []string) error {
+	data, err := json.Marshal(records)
+	if err != nil {
+		return err
+	}
+	return o.SetSyncValue(ctx, revokeLockKey, string(data))
+}
+
+func (o ops) ClearRevokeLock(ctx context.Context) error { return o.DeleteSyncValue(ctx, revokeLockKey) }
+
+// RevokeLocked reports whether a revocation in flight reaches the account record.
+func (o ops) RevokeLocked(ctx context.Context, record string) (bool, error) {
+	raw, found, err := o.SyncValue(ctx, revokeLockKey)
+	if err != nil || !found {
+		return false, err
+	}
+	var records []string
+	if err := json.Unmarshal([]byte(raw), &records); err != nil {
+		return false, fmt.Errorf("%w: the revocation lock is malformed", ErrCorrupt)
+	}
+	return slices.Contains(records, record), nil
+}

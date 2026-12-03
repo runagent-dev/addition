@@ -40,6 +40,33 @@ type ConnectOptions struct {
 	Expect *ExpectedConnection
 }
 
+type revokeLocks interface {
+	GetAccount(ctx context.Context, provider, alias string) (vault.Account, error)
+	RevokeLocked(ctx context.Context, record string) (bool, error)
+}
+
+// notRevoking refuses a connect of an account that a `sync rotate` revocation in flight reaches: the new grant
+// could be taken down with the old one.
+func notRevoking(ctx context.Context, locks revokeLocks, provider, alias string) error {
+	acct, err := locks.GetAccount(ctx, provider, alias)
+	if errors.Is(err, vault.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	locked, err := locks.RevokeLocked(ctx, acct.RecordID)
+	if err != nil {
+		return err
+	}
+	if locked {
+		return &Error{Code: "revocation-in-progress", Exit: ExitUsage, Message: fmt.Sprintf(
+			"`addition sync rotate` is revoking %s:%s; connect it once that finishes, or run `addition sync rotate` again to settle it",
+			acct.Provider, acct.Alias)}
+	}
+	return nil
+}
+
 // ExpectedConnection names one connection of an account.
 type ExpectedConnection struct {
 	Record     string
@@ -133,6 +160,9 @@ func (s *Service) Connect(ctx context.Context, f ConnectOptions) (ConnectOutcome
 	target.needRefresh, target.expect = f.RequireRefreshToken, f.Expect
 	if err := f.Expect.check(st.GetAccount(ctx, provider.ID, f.Alias)); err != nil {
 		return ConnectOutcome{}, err
+	}
+	if err := notRevoking(ctx, st, provider.ID, f.Alias); err != nil {
+		return ConnectOutcome{}, commitError(err)
 	}
 	if f.NoBrowser {
 		pending, err := s.startTwoStep(ctx, st, target, f.RedirectURI)
@@ -566,6 +596,9 @@ type savedAccount struct {
 func saveAccount(ctx context.Context, tx *vault.Tx, t connectTarget, auth oauth.Authorization, r ConnectResult, subject string) (savedAccount, error) {
 	existing, err := tx.GetAccount(ctx, r.Provider, r.Alias)
 	if err := t.expect.check(existing, err); err != nil {
+		return savedAccount{}, err
+	}
+	if err := notRevoking(ctx, tx, r.Provider, r.Alias); err != nil {
 		return savedAccount{}, err
 	}
 	if errors.Is(err, vault.ErrNotFound) {

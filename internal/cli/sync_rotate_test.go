@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -978,7 +979,10 @@ func TestARevocationInterruptedBeforeItsRequestIsNotTakenAsSent(t *testing.T) {
 	if rot := r.statusRotation(""); rot.item("acme:work").State != "revoking" {
 		t.Fatalf("acme:work = %q", rot.item("acme:work").State)
 	}
-	r.connect("work", "acme")
+	if res := r.run("connect", "acme", "--as", "work"); res.code != ExitUsage {
+		t.Errorf("a connect while the revocation is unsettled: exit %d, want 2 revocation-in-progress", res.code)
+	}
+	r.mustRun("accounts", "remove", "acme:work")
 	res, _ := r.walkWith(context.Background(), &person{page: "no", answers: map[string]string{"acme:work": "y", "*": "s"}})
 	if out := decodeJSON[rotationOut](t, res); out.state("acme:work") != "pending" {
 		t.Errorf("acme:work = %q, want pending", out.state("acme:work"))
@@ -1127,5 +1131,244 @@ func TestTheWalkRunsOfflineOnTheLocalPlan(t *testing.T) {
 	res, _ = s.walk(map[string]string{"*": "q"})
 	if res.code != ExitOK || !strings.Contains(s.tty.String(), "could not be reached") {
 		t.Errorf("stalled folder: exit %d %s, terminal %q", res.code, res.stderr, s.tty.String())
+	}
+}
+
+// A revocation the provider refused leaves no sent marker, even when the run is interrupted right after: once
+// the account moves on, the item is the page step, never taken as revoked.
+func TestARefusedInterruptedRevocationIsNeverTakenAsSent(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	r.google.mu.Lock()
+	r.google.revokeReply = func() (int, string) { return 503, "" }
+	r.google.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	r.deps.afterRotationRevoke = cancel
+	r.walkWith(ctx, &person{answers: map[string]string{"acme:work": "y", "*": "s"}})
+	r.deps.afterRotationRevoke = nil
+	if state := r.statusRotation("").item("acme:work").State; state != "pending" {
+		t.Fatalf("after a refused, interrupted revocation acme:work is %q", state)
+	}
+	r.google.mu.Lock()
+	r.google.revokeReply = nil
+	r.google.mu.Unlock()
+	r.connect("work", "acme")
+	res, _ := r.walkWith(context.Background(), &person{page: "no", answers: map[string]string{"acme:work": "y", "*": "s"}})
+	if out := decodeJSON[rotationOut](t, res); out.state("acme:work") != "pending" {
+		t.Errorf("acme:work = %q, want the page step still to do", out.state("acme:work"))
+	}
+	if got := r.revoked(); len(got) != 1 {
+		t.Errorf("revoked = %q, want only the refused attempt", got)
+	}
+}
+
+// A resumed grant revocation whose siblings changed since they were confirmed asks again, never sending the old list.
+func TestAResumedGrantWithNewSiblingsIsConfirmedAgain(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	ctx, cancel := context.WithCancel(context.Background())
+	r.deps.beforeRotationSend = cancel
+	r.walkWith(ctx, &person{grant: "yes", answers: map[string]string{"gmail:work": "y", "*": "q"}})
+	r.deps.beforeRotationSend = nil
+	r.connect("work", "google-calendar")
+	_, p := r.walk(map[string]string{"gmail:work": "y", "*": "q"})
+	confirmed := false
+	for _, asked := range p.asked {
+		confirmed = confirmed || strings.Contains(asked, "Type yes to revoke the grant") && strings.Contains(asked, "google-calendar:work")
+	}
+	if !confirmed {
+		t.Errorf("the changed grant was not confirmed again: %q", p.asked)
+	}
+	if got := r.revoked(); len(got) != 1 {
+		t.Errorf("revoked = %q", got)
+	}
+}
+
+// While a revocation is out, a connect of an account it reaches is refused with its own code.
+func TestAConnectRacingTheRevocationIsRefused(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	var raced result
+	r.deps.beforeRotationSend = func() {
+		r.deps.beforeRotationSend = nil
+		raced = r.run("connect", "acme", "--as", "work")
+	}
+	res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if raced.code != ExitUsage || !strings.Contains(raced.stderr, "revocation-in-progress") {
+		t.Errorf("the racing connect: exit %d %s", raced.code, raced.stderr)
+	}
+	if out := decodeJSON[rotationOut](t, res); out.state("acme:work") != "done" {
+		t.Errorf("acme:work = %q", out.state("acme:work"))
+	}
+	r.mustRun("connect", "acme", "--as", "work")
+}
+
+// `sync remove` lists what the walk lists: the removed device's own credentials past its cutoff included.
+func TestSyncRemoveListsTheRemovedDevicesOwnLateCredentials(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	s.pairOther()
+	if r := s.runAt(s.other, "connect", "gmail", "--as", "late"); r.code != ExitOK {
+		t.Fatalf("connect on the other machine: %s %s", r.stdout, r.stderr)
+	}
+	other := decodeSummary(t, s.runAt(s.other, "sync", "status").stdout)["device"].(string)
+	s.atTerminal()
+	s.mustRun("sync", "remove", other[:8])
+	s.mustRun("sync")
+	s.atTerminal()
+	out := decodeSummary(t, s.mustRun("sync", "remove", other[:8]).stdout)
+	if !strings.Contains(fmt.Sprint(out["exposed"]), "gmail:late") {
+		t.Errorf("sync remove does not list gmail:late: %v", out["exposed"])
+	}
+}
+
+// A reconnect after a revocation must bring a new refresh token; the revoked one is never kept.
+func TestTheReconnectMustBringANewRefreshToken(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	r.google.mu.Lock()
+	r.google.noRefreshToken = true
+	r.google.mu.Unlock()
+	res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if out := decodeJSON[rotationOut](t, res); out.state("acme:work") != "revoked" {
+		t.Errorf("acme:work = %q, want revoked and still to reconnect", out.state("acme:work"))
+	}
+	if !strings.Contains(r.tty.String(), "no new refresh token") {
+		t.Errorf("the terminal does not say why: %q", r.tty.String())
+	}
+	if acct := r.account("", "acme", "work"); acct.Status != "needs-reauth" {
+		t.Errorf("acme:work is %s with its revoked token", acct.Status)
+	}
+}
+
+// voidMoves drops every op of device on the old home and rebuilds, as a takeover that voids its writes would.
+func (r *rotateHarness) voidMoves(device string) {
+	ctx := context.Background()
+	st := openVaultAt(r.t, r.deps.env, r.home)
+	err := st.WithImmediateTx(ctx, func(tx *vault.Tx) error {
+		if _, err := tx.DropOps(ctx, device, func(int64) bool { return true }); err != nil {
+			return err
+		}
+		return tx.Rebuild(ctx)
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rotateHarness) movedHome() string {
+	r.t.Helper()
+	r.initSync()
+	r.pairOther()
+	if res := r.runAt(r.other, "sync", "home", "acme:work"); res.code != ExitOK {
+		r.t.Fatalf("sync home: %s %s", res.stdout, res.stderr)
+	}
+	r.mustRun("sync")
+	return decodeSummary(r.t, r.runAt(r.other, "sync", "status").stdout)["device"].(string)
+}
+
+func (r *rotateHarness) acmeRefresh() string {
+	ctx := context.Background()
+	st := openVaultAt(r.t, r.deps.env, r.home)
+	acct, _ := st.GetAccount(ctx, "acme", "work")
+	cred, _ := st.GetCredential(ctx, acct.ID)
+	return cred.RefreshToken
+}
+
+// A failed old-home revocation during which the move was voided gives the token back to the account.
+func TestAFailedOldHomeRevocationRestoresAVoidedMove(t *testing.T) {
+	r := newRotateHarness(t)
+	other := r.movedHome()
+	r.google.mu.Lock()
+	r.google.revokeReply = func() (int, string) { return 503, "" }
+	r.google.mu.Unlock()
+	r.deps.beforeRotationSend = func() { r.voidMoves(other) }
+	res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if res.code != ExitUpstreamServer {
+		t.Errorf("exit %d", res.code)
+	}
+	if got := r.acmeRefresh(); got != r.issued["acme"][0] {
+		t.Errorf("acme:work holds %q after the failed revocation, want its own token back", got)
+	}
+}
+
+// Home moved away and back: revoking the first home's old token leaves the newer connection alone.
+func TestRevokingAnOldHomeTokenLeavesANewerConnectionAlone(t *testing.T) {
+	r := newRotateHarness(t)
+	r.movedHome()
+	if res := r.run("sync", "home", "acme:work"); res.code != ExitOK {
+		t.Fatalf("sync home back: %s %s", res.stdout, res.stderr)
+	}
+	res, _ := r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if got := r.revoked(); !slices.Contains(got, r.issued["acme"][0]) {
+		t.Errorf("revoked = %q, want the first home's old token", got)
+	}
+	for _, it := range decodeJSON[rotationOut](t, res).Items {
+		if it.Action == "reconnect" {
+			t.Errorf("the newer connection was signed out: %+v", it)
+		}
+	}
+	if acct := r.account("", "acme", "work"); acct.Status != "active" {
+		t.Errorf("the newer connection is %s", acct.Status)
+	}
+}
+
+// A walk stopped mid old-home revocation, then a voided move: the next run hands the token back, revoking nothing.
+func TestAStaleOldHomeItemNeverRevokesAnActiveToken(t *testing.T) {
+	r := newRotateHarness(t)
+	other := r.movedHome()
+	r.deps.beforeRotationSend = func() { runtime.Goexit() } // the process dies with the request about to leave
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.walkWith(context.Background(), &person{answers: map[string]string{"acme:work": "y", "*": "s"}})
+	}()
+	<-done
+	r.deps.beforeRotationSend = nil
+	r.voidMoves(other)
+	r.walk(map[string]string{"acme:work": "y", "*": "s"})
+	if got := r.revoked(); len(got) != 0 {
+		t.Errorf("revoked = %q", got)
+	}
+	if got := r.acmeRefresh(); got != r.issued["acme"][0] {
+		t.Errorf("acme:work holds %q, want its own token back", got)
+	}
+}
+
+// The client file is read once and stored only while the root's client is the one it was checked against.
+func TestTheClientFileIsReadOnceAndStoredOnlyOnTheCheckedClient(t *testing.T) {
+	r := newRotateHarness(t)
+	r.removeOther()
+	file := r.newClientFile("GOCSPX-rotated-google-0004")
+	concurrent := r.clientFileFor("concurrent-client.apps.googleusercontent.com", "GOCSPX-concurrent-0001")
+	swapped, _ := os.ReadFile(r.clientFileFor("swapped-client.apps.googleusercontent.com", "GOCSPX-swapped-0001"))
+	r.deps.beforeRotationClientAdd = func() {
+		r.deps.beforeRotationClientAdd = nil
+		_ = os.WriteFile(file, swapped, 0o600)
+		r.mustRun("client", "add", "google", "--file", concurrent)
+	}
+	r.walkWith(context.Background(), &person{answers: map[string]string{"client:google": "y", "*": "s"},
+		paths: map[string]string{"client:google": file}})
+	if !strings.Contains(r.tty.String(), "changed meanwhile") {
+		t.Errorf("the concurrent change was not noticed: %q", r.tty.String())
+	}
+	clients := fmt.Sprint(decodeJSON[[]map[string]any](t, r.mustRun("client", "list")))
+	if strings.Contains(clients, "swapped-client") || !strings.Contains(clients, "concurrent-client") {
+		t.Errorf("clients = %s", clients)
+	}
+}
+
+// No sync command repeats a stray positional argument, which may be a pasted secret.
+func TestSyncCommandsNeverEchoAStrayArgument(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	s.atTerminal()
+	const stray = "xoxp-stray-argument-0001"
+	for _, args := range [][]string{{"sync", stray}, {"sync", "rotate", stray}, {"sync", "status", stray}, {"sync", "devices", stray},
+		{"sync", "conflicts", stray}, {"sync", "invite", stray}, {"sync", "init", stray}, {"sync", "join", stray}} {
+		res := s.run(args...)
+		if res.code != ExitUsage || strings.Contains(res.stdout+res.stderr, stray) {
+			t.Errorf("addition %v: exit %d, output %s %s", args[:len(args)-1], res.code, res.stdout, res.stderr)
+		}
 	}
 }
