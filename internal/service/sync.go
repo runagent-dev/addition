@@ -127,7 +127,9 @@ func (s *Service) openSync(ctx context.Context) (*syncSession, error) {
 	}
 	var eng *syncengine.Engine
 	if err == nil {
-		eng, err = s.newEngine(ctx, c, st, cfg.Location)
+		openCtx, cancel := s.commandContext(ctx, false) // opening the folder is mailbox work, bounded like the rest
+		eng, err = s.newEngine(openCtx, c, st, cfg.Location)
+		cancel()
 	}
 	if err != nil {
 		_ = st.Close()
@@ -233,7 +235,8 @@ func (s *Service) pushAfterWrite(ctx context.Context) (left int, pushed bool) {
 	return n, err == nil && countErr == nil
 }
 
-// commandContext bounds an explicit sync command, so a mailbox that stopped answering cannot hold it.
+// commandContext bounds an explicit sync command's mailbox work once its vault is open, so a mailbox that
+// stopped answering cannot hold it while a busy vault still gets its own wait.
 func (s *Service) commandContext(ctx context.Context, waits bool) (context.Context, context.CancelFunc) {
 	d := s.d.SyncCommandTimeout
 	if d == 0 {
@@ -256,8 +259,6 @@ type SyncInitResult struct {
 // SyncInit creates a sync group with this device as its primary, for a person at a terminal: the
 // recovery kit is shown there once, before anything is written.
 func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResult, error) {
-	ctx, cancel := s.commandContext(ctx, false)
-	defer cancel()
 	if err := s.RequireHuman("sync init"); err != nil {
 		return nil, err
 	}
@@ -279,6 +280,8 @@ func (s *Service) SyncInit(ctx context.Context, location string) (*SyncInitResul
 		return nil, err
 	}
 	defer st.Close()
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	if _, found, err := syncengine.LoadConfig(ctx, st); err != nil || found {
 		if err == nil {
 			err = syncengine.ErrConfigured
@@ -364,8 +367,6 @@ type InviteResult struct {
 }
 
 func (s *Service) SyncInvite(ctx context.Context) (*InviteResult, error) {
-	ctx, cancel := s.commandContext(ctx, false)
-	defer cancel()
 	if err := s.RequireHuman("sync invite"); err != nil {
 		return nil, err
 	}
@@ -379,6 +380,8 @@ func (s *Service) SyncInvite(ctx context.Context) (*InviteResult, error) {
 		return nil, err
 	}
 	defer ss.Close()
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	inv, err := ss.engine.Invite(ctx)
 	if err != nil {
 		return nil, syncError(err)
@@ -419,8 +422,6 @@ const (
 // takes a lost group over with the recovery kit. A machine with no vault gets one first, as `init` makes.
 // It waits for the other side as long as the invite lives, and can be run again to continue.
 func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, error) {
-	ctx, cancel := s.commandContext(ctx, true)
-	defer cancel()
 	if err := s.RequireHuman("sync join"); err != nil {
 		return nil, err
 	}
@@ -445,6 +446,8 @@ func (s *Service) SyncJoin(ctx context.Context, o JoinOptions) (*PairingState, e
 		return nil, err
 	}
 	defer st.Close()
+	ctx, cancel := s.commandContext(ctx, true)
+	defer cancel()
 	eng, err := s.newEngine(ctx, c, st, location)
 	if err != nil {
 		return nil, syncError(err)
@@ -646,8 +649,6 @@ func (s *Service) syncPoll() time.Duration {
 // SyncApprove, on the primary, enrolls a device that asked to join, shows the pairing words, and once
 // the new device accepted and the person confirms, seals the group key to it.
 func (s *Service) SyncApprove(ctx context.Context, device string) (*PairingState, error) {
-	ctx, cancel := s.commandContext(ctx, true)
-	defer cancel()
 	if err := s.RequireHuman("sync approve"); err != nil {
 		return nil, err
 	}
@@ -661,6 +662,8 @@ func (s *Service) SyncApprove(ctx context.Context, device string) (*PairingState
 		return nil, err
 	}
 	defer ss.Close()
+	ctx, cancel := s.commandContext(ctx, true)
+	defer cancel()
 	eng := ss.engine
 	var pending []syncengine.PendingJoin
 	err = s.waitFor(ctx, func() (bool, error) {
@@ -778,8 +781,6 @@ type RemoveSyncResult struct {
 
 // SyncRemove cuts a device off on the primary and lists everything it could have read, with the step for each.
 func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncResult, error) {
-	ctx, cancel := s.commandContext(ctx, false)
-	defer cancel()
 	if err := s.RequireHuman("sync remove"); err != nil {
 		return nil, err
 	}
@@ -788,6 +789,8 @@ func (s *Service) SyncRemove(ctx context.Context, device string) (*RemoveSyncRes
 		return nil, err
 	}
 	defer ss.Close()
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	id, err := ss.engine.ResolveDevice(ctx, device)
 	if err != nil {
 		return nil, syncError(err)
@@ -888,8 +891,6 @@ func exposedSteps(ctx context.Context, c *catalog.Catalog, st *vault.Store, expo
 
 // SyncPrimary hands the primary role to another device, or, with take, takes it with the recovery key.
 func (s *Service) SyncPrimary(ctx context.Context, device string, take bool) (*syncengine.Status, error) {
-	ctx, cancel := s.commandContext(ctx, false)
-	defer cancel()
 	if err := s.RequireHuman("sync primary"); err != nil {
 		return nil, err
 	}
@@ -898,6 +899,8 @@ func (s *Service) SyncPrimary(ctx context.Context, device string, take bool) (*s
 		return nil, err
 	}
 	defer ss.Close()
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	if take {
 		tty, closeTTY, err := s.terminal()
 		if err != nil {
@@ -930,13 +933,13 @@ func (s *Service) SyncPrimary(ctx context.Context, device string, take bool) (*s
 
 // SyncNow pushes the queue and pulls, now.
 func (s *Service) SyncNow(ctx context.Context) (*syncengine.Report, error) {
-	ctx, cancel := s.commandContext(ctx, false)
-	defer cancel()
 	ss, err := s.openSync(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer ss.Close()
+	ctx, cancel := s.commandContext(ctx, false)
+	defer cancel()
 	r, err := ss.engine.Sync(ctx)
 	if err != nil {
 		return nil, syncError(err)
