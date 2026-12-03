@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -191,5 +192,29 @@ func TestS3FallbackDeleteWaitsOutARateLimitedCheck(t *testing.T) {
 	}
 	if names, _, err := box.List(ctx, group, ""); err != nil || len(names) != 0 {
 		t.Fatalf("the current objects remain: %v, %v", names, err)
+	}
+}
+
+// A checked put asks its check right before the write itself, after the existence check, and writes nothing
+// when it fails.
+func TestS3CheckedPutAsksRightBeforeTheWrite(t *testing.T) {
+	fake, srv := newFakeS3(t, "vault-mailbox", false)
+	box := openS3(t, "s3://vault-mailbox?endpoint="+url.QueryEscape(srv.URL)+"&region="+s3Region, srv.Client())
+	refused := errors.New("the step's config moved")
+	_, err := box.PutChecked(context.Background(), group, []byte("guarded"), func(context.Context) error {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if !slices.ContainsFunc(fake.seen, func(r string) bool { return strings.HasPrefix(r, "HEAD ") }) {
+			t.Error("the check ran before the existence check")
+		}
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("a refused checked put = %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if slices.ContainsFunc(fake.seen, func(r string) bool { return strings.HasPrefix(r, "PUT ") }) {
+		t.Error("the blob was written although its check failed")
 	}
 }

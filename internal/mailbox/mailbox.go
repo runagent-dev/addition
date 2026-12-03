@@ -44,3 +44,9 @@ func Name(blob []byte) string {
 	sum := sha256.Sum256(blob)
 	return hex.EncodeToString(sum[:])
 }
+
+// CheckedPutter is a mailbox whose put takes more than one request: check runs right before the write
+// itself, and a failing check writes nothing.
+type CheckedPutter interface {
+	PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error)
+}

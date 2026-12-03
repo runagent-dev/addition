@@ -297,7 +297,7 @@ func (w *watch) schedulePush(now time.Time) {
 // step runs one push or pull on one reading of the config, bounded like an explicit sync command, then
 // reads the device's membership locally, even when the mailbox could not be reached. Only a stop (ctx
 // ended) or this device's removal ends the watch; any other failure waits and tries again.
-func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.Engine) (bool, error)) error {
+func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.Engine) error) error {
 	stepCtx, cancel := w.s.commandContext(ctx, false)
 	defer cancel()
 	pin, err := syncengine.PinNow(stepCtx, w.store)
@@ -310,11 +310,10 @@ func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.E
 		return w.waitForJoin()
 	}
 	w.waiting = false
-	acted := true
 	if err == nil {
-		acted, err = w.run1(stepCtx, pin, do, false)
+		err = w.run1(stepCtx, pin, do, false)
 		if errors.Is(err, mailbox.ErrDenied) && w.s.hasEnvironmentFallback(pin.Config.Location) {
-			acted, err = w.run1(stepCtx, pin, do, true) // the sealed copy was refused: once more on this process's own
+			err = w.run1(stepCtx, pin, do, true) // the sealed copy was refused: once more on this process's own
 		}
 	}
 	if ctx.Err() != nil {
@@ -331,9 +330,6 @@ func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.E
 		w.failures, w.retryAt = 0, time.Time{}
 	}
 	w.noteActivity()
-	if !acted && err == nil {
-		return nil
-	}
 	checkCtx, cancelCheck := context.WithTimeout(ctx, watchCheckTimeout) // the step's own may have run out
 	defer cancelCheck()
 	return w.checkLocally(checkCtx)
@@ -341,10 +337,10 @@ func (w *watch) step(ctx context.Context, do func(context.Context, *syncengine.E
 
 // run1 opens the step's engine and runs do on it; fromEnvironment opens a bucket with this process's own
 // credentials instead of the sealed copy.
-func (w *watch) run1(ctx context.Context, pin syncengine.Pin, do func(context.Context, *syncengine.Engine) (bool, error), fromEnvironment bool) (bool, error) {
+func (w *watch) run1(ctx context.Context, pin syncengine.Pin, do func(context.Context, *syncengine.Engine) error, fromEnvironment bool) error {
 	eng, err := w.engine(ctx, pin, fromEnvironment)
 	if err != nil {
-		return true, err
+		return err
 	}
 	return do(ctx, eng)
 }
@@ -404,18 +400,18 @@ func (w *watch) waitForJoin() error {
 }
 
 // push uploads this device's queued ops; a commit that queued none (a pull's own, say) costs one local read.
-func (w *watch) push(ctx context.Context, eng *syncengine.Engine) (bool, error) {
+func (w *watch) push(ctx context.Context, eng *syncengine.Engine) error {
 	if n, err := eng.Unpushed(ctx); err != nil || n == 0 {
 		if err == nil {
 			w.pushDue = time.Time{}
 		}
-		return false, err
+		return err
 	}
 	if err := w.upload(ctx, eng); err != nil {
-		return true, err
+		return err
 	}
 	w.pushDue = time.Time{}
-	return true, nil
+	return nil
 }
 
 // upload pushes and reports what the mailbox acknowledged, even when the push then failed.
@@ -430,26 +426,27 @@ func (w *watch) upload(ctx context.Context, eng *syncengine.Engine) error {
 }
 
 // pull pulls, reports it, then pushes whatever is queued, as `addition sync` does.
-func (w *watch) pull(ctx context.Context, eng *syncengine.Engine) (bool, error) {
+func (w *watch) pull(ctx context.Context, eng *syncengine.Engine) error {
 	report, err := eng.Pull(ctx)
 	if err != nil {
-		return true, err
+		return err
 	}
 	w.nextPull = w.s.now().Add(w.jitter(w.interval))
 	if err := w.out.emit(WatchEvent{Event: watchPulled, Report: &report}); err != nil {
-		return true, err
+		return err
 	}
 	if n, err := eng.Unpushed(ctx); err != nil || n == 0 {
 		if err == nil {
 			w.pushDue = time.Time{}
 		}
-		return true, err
+		return err
 	}
 	if err := w.upload(ctx, eng); err != nil {
-		return true, err
+		w.pushDue = w.s.now() // pushed again once the backoff allows, not at the next pull
+		return err
 	}
 	w.pushDue = time.Time{}
-	return true, nil
+	return nil
 }
 
 // failed reports a failed step and sets when to try again: an exponential backoff from the first failure,
@@ -464,8 +461,25 @@ func (w *watch) failed(err error) error {
 		wait = asked
 	}
 	w.retryAt = w.s.now().Add(wait)
+	return w.out.emit(WatchEvent{Event: watchError, Error: watchFailure(err), RetryInMS: wait.Milliseconds()})
+}
+
+// watchFailure is a failed step as its event shows it: the stable code and the fixed text that goes with it,
+// never the error's own text, which can carry a path or an operating system's words.
+func watchFailure(err error) *ErrorFrame {
 	failure := syncError(err)
-	return w.out.emit(WatchEvent{Event: watchError, Error: &ErrorFrame{Code: failure.Code, Message: failure.Message}, RetryInMS: wait.Milliseconds()})
+	for _, c := range syncErrorCodes {
+		if errors.Is(err, c.err) {
+			return &ErrorFrame{Code: failure.Code, Message: c.err.Error()}
+		}
+	}
+	switch failure.Code {
+	case "mailbox-timeout":
+		return &ErrorFrame{Code: failure.Code, Message: failure.Message}
+	case "sync-not-configured":
+		return &ErrorFrame{Code: failure.Code, Message: syncengine.ErrNotConfigured.Error()}
+	}
+	return &ErrorFrame{Code: failure.Code, Message: "this sync step failed; `addition sync` shows why"}
 }
 
 // jitter spreads d by up to a tenth either way, so devices that started together drift apart. d is at
@@ -506,7 +520,7 @@ func (w *watch) checkLocally(ctx context.Context) error {
 	}
 	if st.Takeover != "" && st.Takeover != w.takeover { // another winner, even under the same number
 		w.takeover = st.Takeover
-		if err := w.out.emit(WatchEvent{Event: watchTakeover, Takeovers: st.Takeovers, Primary: primaryOf(st),
+		if err := w.out.emit(WatchEvent{Event: watchTakeover, Takeovers: st.Takeovers, Primary: st.TakeoverPrimary,
 			Message: "the primary role was taken with the recovery key; every other device was removed and may rejoin"}); err != nil {
 			return err
 		}
@@ -607,15 +621,6 @@ func controlRune(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicod
 
 func plainText(s string) bool {
 	return !strings.ContainsFunc(s, func(r rune) bool { return r < 0x21 || r == 0x7f || r > 0x7e })
-}
-
-func primaryOf(st syncengine.Status) string {
-	for _, d := range st.Devices {
-		if d.Primary {
-			return d.ID
-		}
-	}
-	return ""
 }
 
 func newEntries(now, known []string) []string {

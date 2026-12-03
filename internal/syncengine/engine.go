@@ -76,8 +76,6 @@ type Engine struct {
 	pinned  *Config
 	pin     *Pin
 	pinHead headMark
-	// rateLimited is the 429 that cut a pinned engine's read short.
-	rateLimited error
 }
 
 type Options struct {
@@ -182,11 +180,12 @@ func (e *Engine) pinnedHeadMoved(ctx context.Context, s valueStore) (bool, error
 	if err != nil {
 		return false, err
 	}
-	if e.pinHead.known && e.pinHead.head == head {
+	_, locked := s.(*vault.Tx)
+	if locked && e.pinHead.known && e.pinHead.head == head {
 		return e.pinHead.moved, nil
 	}
 	moved, head, err := headMoved(ctx, s, e.pinned.Group)
-	if err == nil {
+	if err == nil && locked { // only a read under the writer lock sees the head and the chain together
 		e.pinHead = headMark{known: true, head: head, moved: moved}
 	}
 	return moved, err
@@ -220,8 +219,13 @@ func (p pinnedBox) Get(ctx context.Context, group, name string) ([]byte, error) 
 }
 
 func (p pinnedBox) Put(ctx context.Context, group string, blob []byte) (string, error) {
-	err := p.e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return p.e.checkPinned(ctx, tx) })
-	if err != nil {
+	check := func(ctx context.Context) error {
+		return p.e.store.WithImmediateTx(ctx, func(tx *vault.Tx) error { return p.e.checkPinned(ctx, tx) })
+	}
+	if checked, ok := p.Mailbox.(mailbox.CheckedPutter); ok { // asked again right before the write request
+		return checked.PutChecked(ctx, group, blob, check)
+	}
+	if err := check(ctx); err != nil {
 		return "", err
 	}
 	return p.Mailbox.Put(ctx, group, blob)
@@ -275,6 +279,9 @@ const (
 	keyLeftBehind   = "left-behind"
 	keyJoinPending  = "join-pending"
 	keyPastRemovals = "past-removals"
+	// keyFetched and keyFetchedIndex keep the blobs a rate-limited watch step fetched, by name, and their list.
+	keyFetched      = "fetched/"
+	keyFetchedIndex = "fetched-index/"
 )
 
 // LoadConfig reads the device's sync setup; found is false when sync is not set up.
@@ -453,8 +460,8 @@ func (e *Engine) fetch(ctx context.Context, group, name string, incomplete *int)
 		return nil, false, nil
 	case errors.Is(err, ErrConfigChanged):
 		return nil, false, err
-	case isRateLimit(err): // asking for more only spends more of the rate: stop and wait
-		return nil, false, err
+	case e.pin != nil && (isRateLimit(err) || errors.Is(err, mailbox.ErrDenied)):
+		return nil, false, err // a watch step waits as asked, or tries its own credentials
 	}
 	*incomplete++
 	return nil, false, nil
@@ -554,4 +561,46 @@ func (e *Engine) addChange(ctx context.Context, cfg Config, build func(res membe
 func isRateLimit(err error) bool {
 	var busy *mailbox.BusyError
 	return errors.As(err, &busy)
+}
+
+// fetchKept is fetch for a watch step that a rate limit may cut short: a blob it fetched before is read from
+// this device's keeping, and one it fetches now is kept, so the next step resumes where this one stopped,
+// whatever order the mailbox lists in. A foreground read fetches as always.
+func (e *Engine) fetchKept(ctx context.Context, group, name string, incomplete *int) ([]byte, bool, error) {
+	if e.pin == nil {
+		return e.fetch(ctx, group, name, incomplete)
+	}
+	if kept, found, err := e.store.SyncValue(ctx, keyFetched+name); err != nil || found {
+		return []byte(kept), found, err
+	}
+	data, ok, err := e.fetch(ctx, group, name, incomplete)
+	if err != nil || !ok {
+		return data, ok, err
+	}
+	var index []string
+	if _, err := getJSON(ctx, e.store, keyFetchedIndex+group, &index); err != nil {
+		return nil, false, err
+	}
+	if err := e.store.SetSyncValue(ctx, keyFetched+name, string(data)); err != nil {
+		return nil, false, err
+	}
+	if err := putJSON(ctx, e.store, keyFetchedIndex+group, append(index, name)); err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
+// forgetFetched drops what a watch step kept for group once a whole read went through.
+func (e *Engine) forgetFetched(ctx context.Context, group string) error {
+	var index []string
+	found, err := getJSON(ctx, e.store, keyFetchedIndex+group, &index)
+	if err != nil || !found {
+		return err
+	}
+	for _, name := range index {
+		if err := e.store.DeleteSyncValue(ctx, keyFetched+name); err != nil {
+			return err
+		}
+	}
+	return e.store.DeleteSyncValue(ctx, keyFetchedIndex+group)
 }

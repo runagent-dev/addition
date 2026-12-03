@@ -47,12 +47,14 @@ type Status struct {
 	Epoch      int64  `json:"epoch"`
 	Takeovers  int64  `json:"takeovers"`
 	// Takeover is the hash of the newest takeover on the line, so a different winner with the same number shows.
-	Takeover   string         `json:"takeover,omitempty"`
-	Halted     bool           `json:"halted"`
-	Unpushed   int            `json:"unpushed"`
-	LastPull   *time.Time     `json:"last_pull,omitempty"`
-	NewestSeen *time.Time     `json:"newest_change_seen,omitempty"`
-	Devices    []DeviceStatus `json:"devices"`
+	Takeover string `json:"takeover,omitempty"`
+	// TakeoverPrimary is the device that newest takeover made primary.
+	TakeoverPrimary string         `json:"takeover_primary,omitempty"`
+	Halted          bool           `json:"halted"`
+	Unpushed        int            `json:"unpushed"`
+	LastPull        *time.Time     `json:"last_pull,omitempty"`
+	NewestSeen      *time.Time     `json:"newest_change_seen,omitempty"`
+	Devices         []DeviceStatus `json:"devices"`
 	// Removed lists every device ever removed, so nobody re-invites one by mistake.
 	Removed []string `json:"removed"`
 	// Misbehaving are devices proven to have signed two different ops at one seq: remove them.
@@ -187,7 +189,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st.Role = roleOf(head, id.device.ID, cfg)
 	for _, c := range res.Line {
 		if c.Kind == membership.Takeover {
-			st.Takeover = c.Hash()
+			st.Takeover, st.TakeoverPrimary = c.Hash(), c.Primary
 		}
 	}
 	st.Moved = head.Moved

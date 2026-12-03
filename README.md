@@ -156,10 +156,13 @@ while your login keyring is unlocked for the user session (a headless server usu
 `master.key` in the data dir works as is; `ADDITION_MASTER_KEY` belongs in an `EnvironmentFile=` readable only by
 you, never inline in the unit, which `systemctl show` prints to anyone.
 
-With a bucket mailbox the watch uses the credentials sealed in the vault, which every explicit command renews from
-`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` or `--s3-credentials`. It reads its own environment
-only when there is no sealed copy, or once when the bucket refuses the sealed copy, and never stores what it read
-there.
+With a bucket mailbox the watch uses the credentials sealed in the vault. Only commands that open the mailbox
+renew that copy, from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` when they are set, or from
+`--s3-credentials <file>` where a command takes it (`sync init`, `sync join`, `sync move`): `addition sync` and the
+other sync commands that reach the mailbox (`invite`, `approve`, `remove`, `primary`, `devices`, `rotate`), and the
+account commands that sync around themselves (`call`, tools, `accounts`, `connect`). `sync status`, `sync conflicts`
+and `doctor` read only the vault and renew nothing. The watch reads its own environment only when there is no
+sealed copy, or once when the bucket refuses the sealed copy, and never stores what it read there.
 
 It exits 6 (`device-removed`) when the device was removed from its group, which is why the unit does not restart on
 6; on macOS a launchd agent running `addition sync watch` works too. Nothing is installed for you.

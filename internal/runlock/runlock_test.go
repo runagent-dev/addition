@@ -64,3 +64,27 @@ func TestALockNeverFollowsASymlink(t *testing.T) {
 		t.Errorf("the symlink's target now holds %q", data)
 	}
 }
+
+// A hard link planted at the lock's name is refused too: writing the owner would rewrite the file it links.
+func TestALockRefusesAHardLink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "addition.db")
+	if err := os.WriteFile(target, []byte("the vault"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "sync-watch.lock")
+	if err := os.Link(target, name); err != nil {
+		t.Skip("no hard links here:", err)
+	}
+	if f, err := runlock.TryLock(name); err == nil {
+		_ = runlock.WriteOwner(f, 4242)
+		runlock.Unlock(f)
+		t.Error("a hard link at the lock's name was taken as the lock")
+	}
+	if _, ok := runlock.Owner(name); ok {
+		t.Error("an owner was read through a hard link")
+	}
+	if data, _ := os.ReadFile(target); string(data) != "the vault" {
+		t.Errorf("the linked file now holds %q", data)
+	}
+}

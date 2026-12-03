@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/runagent-dev/addition/internal/mailbox"
+	"github.com/runagent-dev/addition/internal/membership"
 	"github.com/runagent-dev/addition/internal/vault"
 )
 
-// A rate limit met while fetching a backlog ends the pull at once with the wait the mailbox asked for,
-// rather than fetching on and calling the read incomplete.
+// A rate limit met while a watch step fetches a backlog ends its pull at once with the wait the mailbox
+// asked for, rather than fetching on and calling the read incomplete.
 func TestARateLimitDuringAPullStopsItWithTheWaitAsked(t *testing.T) {
 	w := newWorld(t)
 	a, b := w.node("a"), w.node("b")
@@ -33,7 +35,7 @@ func TestARateLimitDuringAPullStopsItWithTheWaitAsked(t *testing.T) {
 		return nil
 	}
 	b.box.mu.Unlock()
-	_, err := b.eng.Pull(context.Background())
+	_, err := b.pinnedEngine().Pull(context.Background())
 	if errors.Is(err, ErrIncomplete) {
 		t.Fatalf("a rate limit was taken for an incomplete read: %v", err)
 	}
@@ -288,4 +290,214 @@ func TestStatusNamesTheWinningTakeoverNotJustItsNumber(t *testing.T) {
 	if after.Takeovers != before[loser].Takeovers || after.Takeover == "" || after.Takeover == before[loser].Takeover {
 		t.Errorf("the losing device's view: takeover %d %q before, %d %q after", before[loser].Takeovers, before[loser].Takeover, after.Takeovers, after.Takeover)
 	}
+}
+
+// rateLimitAfter makes n's mailbox answer 429 once burst more blobs were fetched; first, when set, answers a
+// plain busy (a 503 the store kept giving) to the fetch it names.
+func rateLimitAfter(n *node, burst int, first map[int]error) {
+	n.box.mu.Lock()
+	defer n.box.mu.Unlock()
+	start := n.box.gets
+	n.box.onGet = func(got int) error {
+		if err := first[got-start]; err != nil {
+			return err
+		}
+		if got > start+burst {
+			return &mailbox.BusyError{RetryAfter: time.Second}
+		}
+		return nil
+	}
+}
+
+// A foreground pull keeps S1d's answer to a rate-limited fetch: an incomplete read.
+func TestAForegroundPullCallsARateLimitedFetchIncomplete(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	a.connect("github", "one", vault.Credential{AccessToken: "gho_one"})
+	a.sync()
+	rateLimitAfter(b, 0, nil)
+	if _, err := b.eng.Pull(context.Background()); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("pull = %v, want ErrIncomplete", err)
+	}
+}
+
+// A 429 anywhere in a watch step's read wins over an earlier 503, so its wait is kept.
+func TestARateLimitWinsOverAnEarlierFailedFetch(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	for i := range 4 {
+		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_%d", i)})
+	}
+	a.sync()
+	rateLimitAfter(b, 2, map[int]error{1: mailbox.ErrBusy})
+	_, err := b.pinnedEngine().Pull(context.Background())
+	if _, ok := mailbox.RetryAfter(err); !ok {
+		t.Fatalf("pull = %v, want the rate limit's wait", err)
+	}
+}
+
+// A watch step whose bucket refuses a blob read says so, so the watch can try its own credentials.
+func TestADeniedBlobReadIsReportedAsDenied(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	a.connect("github", "one", vault.Credential{AccessToken: "gho_one"})
+	a.sync()
+	b.box.mu.Lock()
+	b.box.onGet = func(int) error { return mailbox.ErrDenied }
+	b.box.mu.Unlock()
+	if _, err := b.pinnedEngine().Pull(context.Background()); !errors.Is(err, mailbox.ErrDenied) {
+		t.Fatalf("pull = %v, want ErrDenied", err)
+	}
+}
+
+// A rate-limited read applies nothing of what it fetched until it has read everything listed, so a removed
+// device's ops past its cutoff, listed before the removal, are never applied for a moment.
+func TestAPartialReadAppliesNoOpBeforeTheChangesListedAfterIt(t *testing.T) {
+	w := newWorldOn(t, backendServe)
+	a, b, c := w.node("a"), w.node("b"), w.node("c")
+	a.init()
+	w.pair(a, b)
+	w.pair(a, c)
+	for _, n := range []*node{a, b, c} {
+		n.sync()
+	}
+	known := w.blobs()
+	c.connect("github", "late", vault.Credential{AccessToken: "gho_late"})
+	c.sync()
+	for name := range w.blobs() {
+		if _, ok := known[name]; !ok {
+			a.box.hide(name) // a removes c without having seen these
+		}
+	}
+	_, err := a.eng.Remove(context.Background(), c.id())
+	a.must(err)
+	ctx := context.Background()
+	names, _, err := b.box.Mailbox.List(ctx, w.group(a), "")
+	b.must(err)
+	before := 0 // the unseen blobs listed ahead of the removal: the read stops right there
+	burst := -1
+	for _, name := range names {
+		if seen, _ := b.store.BlobSeen(ctx, name); seen {
+			continue
+		}
+		data, err := b.box.Mailbox.Get(ctx, w.group(a), name)
+		b.must(err)
+		if ch, err := parseChangeBlob(data); err == nil && ch.Kind == membership.Remove {
+			burst = before
+			break
+		}
+		before++
+	}
+	if burst < 2 {
+		t.Fatalf("the removal is listed before the removed device's ops (%d blobs ahead)", burst)
+	}
+	rateLimitAfter(b, burst, nil)
+	if _, err := b.pinnedEngine().Pull(ctx); err == nil {
+		t.Fatal("the rate limit did not cut the read short")
+	}
+	if _, _, ok := b.account("github", "late"); ok {
+		t.Fatal("an op past the removed device's cutoff was applied from a partial read")
+	}
+	for range 10 {
+		rateLimitAfter(b, burst, nil)
+		if _, err := b.pinnedEngine().Pull(ctx); err == nil {
+			break
+		}
+	}
+	if st := b.status(); !slices.Contains(st.Removed, c.id()) {
+		t.Fatal("the removal never arrived")
+	}
+	if _, _, ok := b.account("github", "late"); ok {
+		t.Error("the removed device's late op was applied")
+	}
+}
+
+// A rate-limited read resumes where it stopped, whatever order the mailbox lists in: a backlog of n blobs
+// takes about n/burst steps, not more because waiting ops are fetched again and again.
+func TestARateLimitedReadResumesWhereItStopped(t *testing.T) {
+	w := newWorld(t) // a folder lists by name, as a bucket does
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	b.sync()
+	seen := len(w.blobs())
+	for i := range 12 {
+		a.connect("github", fmt.Sprintf("acct%d", i), vault.Credential{AccessToken: fmt.Sprintf("gho_backlog_%d", i)})
+	}
+	a.sync()
+	const burst = 5
+	backlog := len(w.blobs()) - seen
+	ctx := context.Background()
+	for attempt := range backlog/burst + 2 {
+		rateLimitAfter(b, burst, nil)
+		if _, err := b.pinnedEngine().Pull(ctx); err == nil {
+			if _, _, ok := b.account("github", "acct11"); !ok {
+				t.Fatal("the read finished without the whole backlog")
+			}
+			return
+		} else if _, ok := mailbox.RetryAfter(err); !ok {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+	}
+	t.Fatalf("a backlog of %d blobs did not arrive in %d steps of %d", backlog, backlog/burst+2, burst)
+}
+
+// The moved state a guarded write checks is read under the writer lock with the write, never taken from an
+// earlier unlocked read that caught the head and the chain apart.
+func TestAGuardedWriteJudgesTheHeadUnderTheLock(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.node("a"), w.node("b")
+	a.init()
+	w.pair(a, b)
+	ctx := context.Background()
+	eng := b.pinnedEngine()
+	_, box, err := a.move(w.destination(backendFolder))
+	a.must(err)
+	a.box = box
+	_, err = b.eng.Pull(ctx)
+	b.must(err)
+	stored, err := loadChain(ctx, b.store)
+	b.must(err)
+	torn := stored.changes[:len(stored.changes)-1] // what an unlocked reader sees mid-commit: the new head, the old chain
+	raw := make([][]byte, 0, len(torn))
+	for _, c := range torn {
+		raw = append(raw, c.Marshal())
+	}
+	b.must(putJSON(ctx, b.store, keyChanges, raw))
+	_, _ = eng.Status(ctx)
+	b.must(saveChain(ctx, b.store, stored.changes, stored.head))
+	if _, err := eng.Pull(ctx); !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("a step on the moved group = %v, want ErrConfigChanged", err)
+	}
+}
+
+// The takeover event names who took over, even when that device handed the role on in the same pull.
+func TestStatusNamesTheDeviceThatTookOver(t *testing.T) {
+	ctx := context.Background()
+	w, a, b, _, rk := threeWithKey(t)
+	a.box.hideAll = true
+	b.must(b.eng.Take(ctx, rk))
+	d := w.node("d")
+	w.pair(b, d)
+	b.must(b.eng.Handover(ctx, d.id()))
+	a.box.reveal()
+	a.sync()
+	if st := a.status(); st.TakeoverPrimary != b.id() || primaryOfStatus(st) == b.id() {
+		t.Errorf("takeover primary %q, head primary %q; want %q took over and handed on", st.TakeoverPrimary, primaryOfStatus(st), b.id())
+	}
+}
+
+func primaryOfStatus(st Status) string {
+	for _, d := range st.Devices {
+		if d.Primary {
+			return d.ID
+		}
+	}
+	return ""
 }

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -386,4 +387,64 @@ func TestSyncWatchFallsBackToItsEnvironmentWhenTheSealedCredentialsAreRefused(t 
 	w.stop()
 	s.deps.env.LookupEnv = lookup
 	s.wantError(s.run("sync"), ExitPolicyDenied, "mailbox-denied") // the sealed copy is still the old one
+}
+
+// A removal another process records is noticed by the push its commit schedules, even with nothing to push.
+func TestSyncWatchChecksMembershipAfterANoOpPush(t *testing.T) {
+	r, other, _ := pairedWatchHarness(t)
+	w := startWatch(t, r.deps, r.other, nil, "--interval", "1h")
+	w.until(5, "a first pull", has("pulled"))
+	r.atTerminal()
+	r.mustRun("sync", "remove", other[:8])
+	r.runAt(r.other, "sync")
+	w.until(30, "the removal", has("removed"))
+}
+
+// An error event never carries a path or an operating system's own words.
+func TestSyncWatchErrorEventsCarryNoPathOrSystemText(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	w := startWatch(t, s.deps, s.home, func(d *deps) {
+		d.openMailbox = func(context.Context, string) (mailbox.Mailbox, error) {
+			return nil, &os.PathError{Op: "open", Path: "/secret/share/addition", Err: os.ErrPermission}
+		}
+	})
+	events := w.until(5, "an error", has("error"))
+	for _, e := range all(events, "error") {
+		if e.Error == nil || strings.Contains(e.Error.Message, "/secret") || strings.Contains(e.Error.Message, "permission denied") {
+			t.Errorf("error event = %+v", e.Error)
+		}
+	}
+}
+
+// putsFailOnce refuses the first upload only.
+type putsFailOnce struct {
+	mailbox.Mailbox
+	failed *atomic.Bool
+}
+
+func (p putsFailOnce) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	if p.failed.CompareAndSwap(false, true) {
+		return "", mailbox.ErrUnreachable
+	}
+	return p.Mailbox.Put(ctx, group, blob)
+}
+
+// A backlog whose first push fails is pushed again after the backoff, not at the next pull.
+func TestSyncWatchRetriesAFailedBacklogPushAfterTheBackoff(t *testing.T) {
+	s := newSyncHarness(t)
+	s.initSync()
+	st := openVaultAt(t, s.deps.env, s.home)
+	if err := st.RemoveAccount(context.Background(), "clickup", "main"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	var failed atomic.Bool
+	w := startWatch(t, s.deps, s.home, func(d *deps) {
+		d.openMailbox = func(ctx context.Context, location string) (mailbox.Mailbox, error) {
+			box, err := mailbox.OpenFolderContext(ctx, location)
+			return putsFailOnce{Mailbox: box, failed: &failed}, err
+		}
+	}, "--interval", "1h")
+	w.until(30, "the backlog pushed", has("pushed"))
 }

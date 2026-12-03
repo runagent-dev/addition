@@ -219,6 +219,12 @@ func (s *S3) target(key, query string) *url.URL {
 }
 
 func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error) {
+	return s.PutChecked(ctx, group, blob, nil)
+}
+
+// PutChecked is Put asking check right before each write request, after the existence check: a failing
+// check writes nothing.
+func (s *S3) PutChecked(ctx context.Context, group string, blob []byte, check func(context.Context) error) (string, error) {
 	if len(blob) > MaxBlob {
 		return "", ErrTooLarge
 	}
@@ -256,6 +262,11 @@ func (s *S3) Put(ctx context.Context, group string, blob []byte) (string, error)
 		if status != http.StatusNotFound { // not knowing whether it is there, never write it blind
 			lastErr = s3Error(status)
 			continue
+		}
+		if check != nil {
+			if err := check(ctx); err != nil {
+				return "", err
+			}
 		}
 		var conditional http.Header
 		if !s.unconditional.Load() {
